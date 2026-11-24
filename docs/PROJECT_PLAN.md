@@ -173,3 +173,19 @@ embedded payload, source parity, and SHA-256 checks.
 The 61 Node tests and the complete UI, edge, and sidebar Chrome suites passed.
 Chrome also verified the icon's white fill and one-row height in both themes.
 The installer and portable executable were not run natively for this release.
+
+## Public README and feature screenshots — 2026-11-24
+
+Replaced the accumulated development handoffs in the README with a short public
+introduction, current installer/portable download instructions, feature examples,
+and common shortcuts. Source build instructions are in a collapsed section.
+Added three screenshots of the tagged 0.1.4 renderer: formatted editing in Dark,
+calculator use in Light, and a linked worksheet table in Dark.
+
+Captured the actual interface in Chromium with the existing browser fallback;
+these are not native Windows window captures. The calculator evaluated
+`(6 * 25) + (12 * 4.50)` as `204` and inserted that result into the note. The
+worksheet formula `=SUM(B2:B4)` returned `204`; changing one cost from `54` to
+`60` updated the linked document total to `210`, then restored correctly. No
+renderer errors occurred. All three screenshots were visually reviewed.
+See [screenshot capture notes](screenshots/README.md).
