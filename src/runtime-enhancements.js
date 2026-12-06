@@ -77,10 +77,10 @@ function interceptTab(edit){
     event.preventDefault();event.stopImmediatePropagation();
     if(edit.mode==='raw'){
       if(typeof edit.rawTab==='function'){edit.rawTab(event.shiftKey);return;}
-      if(!event.shiftKey){edit.insertText('  ');return;}
+      if(!event.shiftKey){edit.insertText('\t');return;}
       const raw=edit.raw,from=raw.selectionStart;
       const start=raw.value.lastIndexOf('\n',from-1)+1;
-      const prefix=raw.value.slice(start).match(/^(\t| {1,2})/);
+      const prefix=raw.value.slice(start).match(/^(\t| {1,4})/);
       if(prefix){edit.recordRawUndo();edit.rawRedo=[];
         raw.setRangeText('',start,start+prefix[0].length,'preserve');
         raw.setSelectionRange(Math.max(start,from-prefix[0].length),Math.max(start,raw.selectionEnd-prefix[0].length));
@@ -97,12 +97,12 @@ function interceptTab(edit){
       if(code){
         const line=$from.parent.textContent;
         const offset=$from.parentOffset,start=line.lastIndexOf('\n',offset-1)+1;
-        const prefix=line.slice(start).match(/^(\t| {1,2})/);
+        const prefix=line.slice(start).match(/^(\t| {1,4})/);
         if(prefix)view.dispatch(state.tr.delete($from.start()+start,$from.start()+start+prefix[0].length).scrollIntoView());
       }else if(!edit.editor.commands.liftListItem('listItem'))edit.editor.commands.liftListItem('taskItem');
     }else if(code)view.dispatch(state.tr.insertText('\t').scrollIntoView());
     else if(!edit.editor.commands.sinkListItem('listItem')&&!edit.editor.commands.sinkListItem('taskItem'))
-      view.dispatch(state.tr.insertText('  ').scrollIntoView());
+      view.dispatch(state.tr.insertText('\t').scrollIntoView());
   },true);
 }
 

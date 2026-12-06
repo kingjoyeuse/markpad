@@ -15,6 +15,7 @@ import {createEvaluator} from '../core/workbook.js';
 import {CodeHighlight} from './code-highlight.js';
 import {mapDocumentPositions} from './source-position.js';
 import {htmlSourceExtensions} from './html-source.js';
+import {configureMarkdownTabs,computeCodeEnter,computeCodeClosingOutdent,computeCodeTab,findRawCodeFence} from '../core/code-indent.js';
 
 const MarkpadTaskItem=TaskItem.extend({
   addInputRules(){
@@ -34,6 +35,7 @@ export class DocumentEditor {
     this.onChange=onChange;this.onSelection=onSelection;this.onMode=onMode;
     this.richElement=document.querySelector('#rich-editor');this.raw=document.querySelector('#raw-editor');
     this.mode='formatted';this.originalSource='';this.richChanged=false;this.loading=false;this.rawUndo=[];this.rawRedo=[];
+    configureMarkdownTabs(MarkdownManager);
     this.editor=new Editor({element:this.richElement,extensions:[
       StarterKit.configure({underline:true,link:{openOnClick:false,autolink:false,markdownLinks:true,defaultProtocol:'https',isAllowedUri:(uri)=>/^(https?:\/\/|mailto:|#)/i.test(uri)}}),
       Markdown.configure({markedOptions:{gfm:true},indentation:{style:'space',size:2}}),
@@ -56,48 +58,106 @@ export class DocumentEditor {
       if((event.ctrlKey||event.metaKey)&&!event.altKey&&event.key.toLowerCase()==='z'){event.preventDefault();event.shiftKey?this.redo():this.undo();}
       else if((event.ctrlKey||event.metaKey)&&!event.altKey&&event.key.toLowerCase()==='y'){event.preventDefault();this.redo();}
       else if(event.key==='Tab'&&!event.ctrlKey&&!event.altKey){event.preventDefault();this.rawTab(event.shiftKey);}
+      else if(event.key==='Enter'&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey){
+        const fence=findRawCodeFence(this.raw.value,this.raw.selectionStart);
+        if(fence&&this.raw.selectionEnd<=fence.contentEnd){
+          const plan=computeCodeEnter(this.raw.value.slice(fence.contentStart,fence.contentEnd),this.raw.selectionStart-fence.contentStart,this.raw.selectionEnd-fence.contentStart,{allowExit:false});
+          event.preventDefault();this.recordRawUndo();this.rawRedo=[];
+          this.raw.setRangeText(plan.insert,fence.contentStart+plan.replaceFrom,fence.contentStart+plan.replaceTo,'end');
+          const cursor=fence.contentStart+plan.replaceFrom+plan.cursorOffset;
+          this.raw.setSelectionRange(cursor,cursor);this.onChange?.();this.onSelection?.();
+        }
+      }else if(['}',']',')'].includes(event.key)&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&this.raw.selectionStart===this.raw.selectionEnd){
+        const fence=findRawCodeFence(this.raw.value,this.raw.selectionStart);
+        if(fence){
+          const plan=computeCodeClosingOutdent(this.raw.value.slice(fence.contentStart,fence.contentEnd),this.raw.selectionStart-fence.contentStart,this.raw.selectionEnd-fence.contentStart,event.key);
+          if(plan){
+            event.preventDefault();this.recordRawUndo();this.rawRedo=[];
+            this.raw.setRangeText(plan.insert,fence.contentStart+plan.replaceFrom,fence.contentStart+plan.replaceTo,'end');
+            const cursor=fence.contentStart+plan.replaceFrom+plan.cursorOffset;
+            this.raw.setSelectionRange(cursor,cursor);this.onChange?.();this.onSelection?.();
+          }
+        }
+      }
     });
   }
-  /** Keep Tab inside the document, including code fences. */
+  /** Keep Tab inside the document and auto-indent inside fenced code blocks. */
   handleDocumentKeyDown(view,event){
-    if(event.key!=='Tab'||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return false;
-    event.preventDefault();
-    const state=view.state,$from=state.selection.$from;
+    if(event.isComposing||event.keyCode===229||event.ctrlKey||event.metaKey||event.altKey)return false;
+    const state=view.state,{$from,$to}=state.selection;
     let block=null;
     for(let depth=$from.depth;depth>=0;depth--){
-      if($from.node(depth).type.name==='codeBlock'){block={node:$from.node(depth),start:$from.start(depth)};break;}
+      if($from.node(depth).type.name==='codeBlock'){
+        const end=$from.end(depth);
+        if($to.pos<=end)block={node:$from.node(depth),start:$from.start(depth)};
+        break;
+      }
     }
-    if(block){
-      const text=block.node.textContent,relative=Math.max(0,state.selection.from-block.start);
-      if(event.shiftKey){
-        const lineStart=text.lastIndexOf('\n',relative-1)+1;
-        const prefix=text.slice(lineStart).match(/^(\t| {1,2})/);
-        if(prefix){
-          const tr=state.tr.delete(block.start+lineStart,block.start+lineStart+prefix[0].length);
-          view.dispatch(tr.scrollIntoView());
+    if(event.key==='Tab'){
+      event.preventDefault();
+      if(block){
+        if(!event.shiftKey&&(state.selection.empty||!block.node.textContent.slice(state.selection.from-block.start,state.selection.to-block.start).includes('\n'))){
+          view.dispatch(state.tr.insertText('\t').scrollIntoView());
+        }else{
+          const plan=computeCodeTab(block.node.textContent,state.selection.from-block.start,state.selection.to-block.start,{outdent:event.shiftKey});
+          if(plan){
+            const tr=state.tr.insertText(plan.insert,block.start+plan.replaceFrom,block.start+plan.replaceTo);
+            tr.setSelection(TextSelection.create(tr.doc,block.start+plan.selectionFrom,block.start+plan.selectionTo));
+            view.dispatch(tr.scrollIntoView());
+          }
         }
-      }else view.dispatch(state.tr.insertText('\t').scrollIntoView());
-    }else if(event.shiftKey){
-      if(!this.editor.commands.liftListItem('listItem')) this.editor.commands.liftListItem('taskItem');
-    }else if(!this.editor.commands.sinkListItem('listItem')&&!this.editor.commands.sinkListItem('taskItem')){
-      view.dispatch(state.tr.insertText('  ').scrollIntoView());
+      }else if(event.shiftKey){
+        if(!this.editor.commands.liftListItem('listItem')&&!this.editor.commands.liftListItem('taskItem')&&$from.parent.isTextblock){
+          let lineChildPos=0;
+          $from.parent.forEach((child,offset)=>{
+            if(offset>=$from.parentOffset)return;
+            if(child.type.name==='hardBreak')lineChildPos=offset+child.nodeSize;
+            else if(child.isText){
+              const nl=child.text.lastIndexOf('\n',Math.min(child.text.length,$from.parentOffset-offset)-1);
+              if(nl!==-1)lineChildPos=offset+nl+1;
+            }
+          });
+          const prefix=$from.parent.textBetween(lineChildPos,Math.min($from.parent.content.size,lineChildPos+4),'','\uFFFC').match(/^(?:\t| {1,4})/);
+          if(prefix){
+            const delStart=$from.start()+lineChildPos;
+            view.dispatch(state.tr.delete(delStart,delStart+prefix[0].length).scrollIntoView());
+          }
+        }
+      }else if(!this.editor.commands.sinkListItem('listItem')&&!this.editor.commands.sinkListItem('taskItem')){
+        view.dispatch(state.tr.insertText('\t').scrollIntoView());
+      }
+      return true;
     }
-    return true;
+    if(event.key==='Enter'&&!event.shiftKey&&block){
+      const plan=computeCodeEnter(block.node.textContent,state.selection.from-block.start,state.selection.to-block.start,{allowExit:true});
+      event.preventDefault();
+      if(plan.exitCodeBlock){
+        this.editor.chain().command(({tr})=>{if(plan.deleteTo>plan.deleteFrom)tr.delete(block.start+plan.deleteFrom,block.start+plan.deleteTo);return true;}).exitCode().run();
+      }else{
+        const tr=state.tr.insertText(plan.insert,block.start+plan.replaceFrom,block.start+plan.replaceTo);
+        tr.setSelection(TextSelection.create(tr.doc,block.start+plan.replaceFrom+plan.cursorOffset));
+        view.dispatch(tr.scrollIntoView());
+      }
+      return true;
+    }
+    if(['}',']',')'].includes(event.key)&&block&&state.selection.empty){
+      const plan=computeCodeClosingOutdent(block.node.textContent,state.selection.from-block.start,state.selection.to-block.start,event.key);
+      if(plan){
+        event.preventDefault();
+        const tr=state.tr.insertText(plan.insert,block.start+plan.replaceFrom,block.start+plan.replaceTo);
+        tr.setSelection(TextSelection.create(tr.doc,block.start+plan.replaceFrom+plan.cursorOffset));
+        view.dispatch(tr.scrollIntoView());
+        return true;
+      }
+    }
+    return false;
   }
   rawTab(outdent){
-    const source=this.raw.value,{selectionStart:start,selectionEnd:end}=this.raw;
-    const first=source.lastIndexOf('\n',start-1)+1;
-    // Multiple selected lines are handled as one undoable operation.
-    const last=end>start&&source[end-1]==='\n'?end-1:end;
-    const lineEnd=source.indexOf('\n',last),until=lineEnd===-1?source.length:lineEnd;
-    const selectionWholeLines=end>start&&(source.slice(start,end).includes('\n')||outdent);
-    if(!selectionWholeLines&&!outdent){this.insertText('  ');return;}
+    const plan=computeCodeTab(this.raw.value,this.raw.selectionStart,this.raw.selectionEnd,{outdent});
+    if(!plan)return;
     this.recordRawUndo();this.rawRedo=[];
-    const original=source.slice(first,until);
-    const lines=original.split('\n');
-    const updated=lines.map(line=>outdent?line.replace(/^(?:\t| {1,2})/,''):'  '+line).join('\n');
-    this.raw.setRangeText(updated,first,until,'preserve');
-    this.raw.setSelectionRange(first,first+updated.length);
+    this.raw.setRangeText(plan.insert,plan.replaceFrom,plan.replaceTo,'preserve');
+    this.raw.setSelectionRange(plan.selectionFrom,plan.selectionTo);
     this.raw.focus();this.onChange?.();this.onSelection?.();
   }
   trimRawHistory(){
