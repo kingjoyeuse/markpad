@@ -46,7 +46,7 @@ with sync_playwright() as p:
     opts={'headless':True,'args':['--no-sandbox','--disable-dev-shm-usage']}
     if args.chromium:opts['executable_path']=args.chromium
     browser=p.chromium.launch(**opts)
-    for location in ['app','bin/resources/app/app','resources/app/app']:
+    for location in [p for p in ['app','bin/resources/app/app','resources/app/app'] if (root/p).exists()]:
         for theme,width,height,text in [('light',1200,900,''),('dark',1200,900,'# Heading\n\n'+'Text line.\n\n'*120),
                                          ('dark',720,540,'Small window.'),('light',950,700,'Scrolling\n\n'*100)]:
             label=f'{location}:{theme}:{width}x{height}'

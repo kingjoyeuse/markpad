@@ -104,7 +104,7 @@ Markpad installation. `examples/linked-cells-demo.md` is a real generated exampl
 
 ## Verification
 
-See TABLES_LINKS_LOGO_VERIFICATION.md for executed checks. Chromium-on-Linux tests
+See archive/verification/TABLES_LINKS_LOGO_VERIFICATION.md for executed checks. Chromium-on-Linux tests
 use an isolated desktop bridge and are not Windows-native execution. The icon
 source and all ICO resolutions are checked; actual Windows appearance and the
 Windows EXE resource updater still require target-machine verification.
