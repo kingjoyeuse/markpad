@@ -2,7 +2,7 @@
 
 ## Project & layout
 
-Markpad (`kingjoyeuse/markpad`, version `0.1.4`) is Joy's Windows-first local Markdown notepad. The primary checkout is `C:\Repos\markpad`, and all scripts must work from any directory, including paths with spaces.
+Markpad (`kingjoyeuse/markpad`, version `0.1.5`) is Joy's Windows-first local Markdown notepad. The primary checkout is `C:\Repos\markpad`, and all scripts must work from any directory, including paths with spaces.
 
 Read `README.md`, `docs/PROJECT_DESIGN.md`, `docs/PROJECT_PLAN.md`, and `docs/RELEASING.md` before changing behavior. The user's latest instructions take precedence over design docs; `docs/archive/` is historical material only, and old checkboxes are never proof of verification.
 
@@ -13,7 +13,7 @@ The portable Windows runtime lives under `bin/` (`bin/Markpad.exe`, DLLs, `local
 Use Node.js 24 LTS (or compatible) and npm for source work; `bin/Markpad.exe` needs neither Node nor Python.
 
 - `npm ci`: install dev dependencies (`electron`, `esbuild`, Tiptap packages).
-- `npm test`: run the 61-test Node suite (`scripts/test.mjs`).
+- `npm test`: run the 70-test Node suite (`scripts/test.mjs`).
 - `npm run build`: rebuild `app/` (uses `esbuild` if installed, else `scripts/build-offline.mjs` with pinned `vendor/editor-runtime.js`; never copy old `app/` code).
 - `npm run build:portable`: rebuild `app/` and atomically sync `bin/resources/app/`.
 - `npm start` / `npm run package:win`: launch dev Electron or assemble a runtime under `dist/Markpad-win32-x64/`.
@@ -21,6 +21,7 @@ Use Node.js 24 LTS (or compatible) and npm for source work; `bin/Markpad.exe` ne
 - `python -B scripts/verify-releases.py`: verify `dist/releases/` ZIP CRCs, embedded payload/file hashes, PE icon/version resources, and `release-manifest.json` source hashes.
 - `Apply-Markpad-Icon.cmd`: run `scripts/Apply-Markpad-Icon.ps1` on Windows to re-embed `assets/markpad.ico` and update root `.lnk` shortcuts.
 - `Publish-Markpad.cmd`: push committed `main` source via `gh` CLI; `-Release` uploads release assets only after explicit user approval. Default new repo visibility is private; never silently change an existing repo's visibility or choose a license.
+- `.\scripts\backup-push.ps1 -Label <slug>`: push an encrypted `restic` snapshot to `rclone:gdrive:Backups/Markpad/restic-repo` (inspect with `scripts/backup-log.ps1`, restore to a fresh folder with `scripts/backup-restore.ps1`).
 
 Regenerate `vendor/editor-runtime.js` only when upgrading Tiptap/ProseMirror dependencies, and verify worker/editor schema compatibility afterward.
 
