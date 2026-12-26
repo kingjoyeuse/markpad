@@ -255,7 +255,9 @@
 #rich-editor.large-document .tiptap>:is(h1,h2,h3,h4,h5,h6,ul,ol,pre,blockquote,hr,.code-block-shell,.html-source-block){content-visibility:auto;contain-intrinsic-size:auto 48px}
 #rich-editor.large-document .tiptap>:is(.tableWrapper,table):not(.markpad-responsive-table):not(:has(>.markpad-responsive-table)){content-visibility:auto;contain-intrinsic-size:auto 140px}
 .tiptap .markpad-blocked-image{display:inline-block;padding:1px 6px;border:1px dashed var(--line);border-radius:4px;background:var(--chrome);color:var(--muted);font:12px Consolas,monospace;vertical-align:baseline}
-#document-alert{display:flex;flex-direction:column;gap:6px}
+#document-alert{display:flex;flex-direction:column;gap:6px;padding-right:calc(48px + var(--editor-scrollbar-width,0px))}
+#calc-vars{scrollbar-width:none}
+#calc-vars::-webkit-scrollbar{display:none}
 #document-alert .alert-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 #document-alert .alert-actions{display:flex;align-items:center;gap:6px;flex:none}
 #document-alert .alert-action{padding:3px 9px;font-size:11px;border:1px solid var(--line);background:var(--bg);color:var(--text);white-space:nowrap}
