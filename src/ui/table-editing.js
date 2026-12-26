@@ -163,24 +163,34 @@ class TableGhostView{
     return {dom,table,rect:table.getBoundingClientRect()};
   }
   visibleTableIndices(tables,topBound,bottomBound){
+    // Measure ONLY the outer wrapper DOM box (nodeDOM) so offscreen tables with
+    // content-visibility: auto never unlock Blink's DisplayLock during scroll.
     if(tables.length<=16){
-      const all=[];for(let i=0;i<tables.length;i++)all.push(i);return all;
+      const indices=[];
+      for(let i=0;i<tables.length;i++){
+        const dom=this.view.nodeDOM(tables[i].pos);
+        const rect=dom?.getBoundingClientRect?.();
+        if(rect&&rect.bottom>=topBound&&rect.top<=bottomBound)indices.push(i);
+      }
+      return indices;
     }
     // Tables in document order have monotonically non-decreasing top coordinates.
     // Binary search for the first table intersecting [topBound, bottomBound].
     let lo=0,hi=tables.length;
     while(lo<hi){
       const mid=(lo+hi)>>1;
-      const info=this.tableDomAndRect(tables[mid].pos);
-      if(!info||info.rect.bottom<topBound)lo=mid+1;
+      const dom=this.view.nodeDOM(tables[mid].pos);
+      const rect=dom?.getBoundingClientRect?.();
+      if(!rect||rect.bottom<topBound)lo=mid+1;
       else hi=mid;
     }
     const indices=[];
     for(let i=Math.max(0,lo-1);i<tables.length;i++){
-      const info=this.tableDomAndRect(tables[i].pos);
-      if(!info)continue;
-      if(info.rect.top>bottomBound)break;
-      if(info.rect.bottom>=topBound)indices.push(i);
+      const dom=this.view.nodeDOM(tables[i].pos);
+      const rect=dom?.getBoundingClientRect?.();
+      if(!rect)continue;
+      if(rect.top>bottomBound)break;
+      if(rect.bottom>=topBound)indices.push(i);
     }
     return indices;
   }

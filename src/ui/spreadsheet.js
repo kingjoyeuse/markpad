@@ -1,6 +1,6 @@
 import {
   createWorkbook, validateWorkbook, setCell, createEvaluator, sheetBounds,
-  parseCellAddress, cellAddress, columnName, shiftFormula, MAX_ROWS, MAX_COLUMNS,
+  parseCellAddress, cellAddress, columnName, shiftFormula, renameReferences, MAX_ROWS, MAX_COLUMNS,
   MAX_STORED_CELLS,
 } from '../core/workbook.js';
 import {selectAxis,axisContains,axisCount,axisIndices} from '../core/sheet-selection.js';
@@ -45,15 +45,6 @@ function parseTSV(input) {
 function quoteTSV(value) {
   const text = String(value ?? '');
   return /[\t\r\n"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-}
-
-function renameReferences(formula, oldName, newName) {
-  if (!formula.startsWith('=')) return formula;
-  return formula.replace(/"(?:[^"]|"")*"|'((?:[^']|'')+)'!|([A-Za-z_][A-Za-z0-9_. ]*)!/g, (match, quoted, plain) => {
-    if (match.startsWith('"')) return match;
-    const name = quoted === undefined ? plain : quoted.replaceAll("''", "'");
-    return name?.toLowerCase() === oldName.toLowerCase() ? `'${newName.replaceAll("'", "''")}'!` : match;
-  });
 }
 
 /** A small virtual grid. Only cells intersecting the viewport have DOM nodes. */
