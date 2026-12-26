@@ -1,5 +1,6 @@
 import {createEvaluator,cellAddress,columnName} from './workbook.js';
 import {formatNumber} from './numbers.js';
+import {isFenceOpen,isFenceClose} from './code-indent.js';
 
 export const CELL_LINK_PREFIX='#markpad-cell-';
 export function cellLinkId(href){const m=String(href||'').match(/^#markpad-cell-([a-zA-Z0-9_-]{1,80})$/);return m?.[1]||null;}
@@ -18,12 +19,14 @@ function decodeLabel(text){
 /** Recognize only our exact anchor links, outside fenced/inline code and comments.
  * Other Markdown and unrecognized/malformed link source are never rewritten. */
 export function findRawCellLinks(source){
-  const found=[];let offset=0,fence=null,inComment=false;
+  const found=[];let offset=0,fence=null,inComment=false,first=true;
   for(const line of String(source).split(/(?<=\n)/)){
-    const match=line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if(fence){if(match&&match[1][0]===fence[0]&&match[1].length>=fence.length&&line.slice(match[0].length).trim()==='')fence=null;offset+=line.length;continue;}
-    if(match){fence=match[1];offset+=line.length;continue;}
-    if(/^(?: {4}|\t)/.test(line)){offset+=line.length;continue;}
+    const checkLine=first&&line.startsWith('\uFEFF')?line.slice(1):line;
+    first=false;
+    if(fence){if(isFenceClose(checkLine,fence))fence=null;offset+=line.length;continue;}
+    const open=isFenceOpen(checkLine);
+    if(open){fence=open;offset+=line.length;continue;}
+    if(/^ {4}/.test(checkLine)){offset+=line.length;continue;}
     let code=0;
     for(let i=0;i<line.length;i++){
       if(inComment){const end=line.indexOf('-->',i);if(end<0)break;inComment=false;i=end+2;continue;}
@@ -31,8 +34,13 @@ export function findRawCellLinks(source){
       if(line[i]==='\\'){i++;continue;}
       if(line[i]==='`'){let n=1;while(line[i+n]==='`')n++;if(!code)code=n;else if(code===n)code=0;i+=n-1;continue;}
       if(code||line[i]!=='['||(i>0&&line[i-1]==='!'))continue;
-      let end=i+1;
-      for(;end<line.length;end++){if(line[end]==='\\'){end++;continue;}if(line[end]===']')break;}
+      let end=i+1,aborted=false;
+      for(;end<line.length;end++){
+        if(line[end]==='\\'){end++;continue;}
+        if(line[end]==='['){aborted=true;break;}
+        if(line[end]===']')break;
+      }
+      if(aborted||end>=line.length)continue;
       const target=line.slice(end).match(/^\]\(#markpad-cell-([a-zA-Z0-9_-]{1,80})\)/);
       if(!target)continue;
       found.push({id:target[1],from:offset+i+1,to:offset+end,text:decodeLabel(line.slice(i+1,end)).replace(/^\u200b$/,'')});i=end+target[0].length-1;
@@ -50,7 +58,7 @@ export function createLinkedInsertion(workbook,sheetId,rows,cols){
   if(!rows.length||!cols.length||rows.length*cols.length>10000)throw Error('Insert up to 10,000 cells at once.');
   if(!workbook.sheets.some(s=>s.id===sheetId))throw Error('Worksheet not found.');
   if(Object.keys(workbook.linkedCells||{}).length+rows.length*cols.length>10000)throw Error('This document has reached its 10,000 cell-link limit.');
-  const evaluate=createEvaluator(workbook),links={};
+  const evaluate=createEvaluator(workbook),links=Object.create(null);
   const matrix=rows.map(row=>cols.map(col=>{
     const id=globalThis.crypto?.randomUUID?.()||`cell-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     const address=cellAddress(row,col),lastText=formatNumber(evaluate(sheetId,address));
@@ -63,9 +71,12 @@ export function createLinkedInsertion(workbook,sheetId,rows,cols){
 }
 
 export function rawLinkReplacements(source,workbook){
+  const links=workbook?.linkedCells;
+  if(!links||typeof links!=='object')return [];
   const evaluate=createEvaluator(workbook);
   return findRawCellLinks(source).flatMap(occurrence=>{
-    const link=workbook.linkedCells?.[occurrence.id];if(!link)return [];
+    if(!Object.hasOwn(links,occurrence.id))return [];
+    const link=links[occurrence.id];if(!link)return [];
     const display=linkedDisplay(workbook,link,evaluate);
     return occurrence.text===display?[]:[{id:occurrence.id,from:occurrence.from,to:occurrence.to,text:escapeLinkedText(display||'\u200b')}];
   });

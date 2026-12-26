@@ -8,16 +8,20 @@ export class AxisGeometry{
   indexAt(pixel){let lo=0,hi=this.limit-1;pixel=Math.max(0,pixel);while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(this.offset(mid)<=pixel)lo=mid;else hi=mid-1;}return lo;}
 }
 
-// Quoted text is skipped. Sheet-qualified and unqualified A1 references, plus ranges.
-const refs= /"(?:[^"]|"")*"|(?:(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!)?(\$?[A-Z]{1,3}\$?[1-9]\d*)(?:\s*:\s*(\$?[A-Z]{1,3}\$?[1-9]\d*))?/gi;
+// Quoted text is skipped. Sheet-qualified (quoted with !/'' or unquoted with spaces)
+// and unqualified A1 references, plus ranges (including repeated sheet qualifiers).
+const refs = /"(?:[^"]|"")*"|((?:'((?:[^']|'')+)'|([A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?))!)?(\$?[A-Z]{1,3}\$?[1-9]\d*)(?:\s*:\s*((?:'((?:[^']|'')+)'|([A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?))!)?(\$?[A-Z]{1,3}\$?[1-9]\d*))?/gi;
 function parts(ref){const m=ref.match(/^(\$?)([A-Z]+)(\$?)(\d+)$/i);return {colLock:m[1],rowLock:m[3],...parseCellAddress(ref)};}
 function formatRef(ref){return `${ref.colLock}${columnName(ref.col)}${ref.rowLock}${ref.row+1}`;}
 function editedIndex(value,index,count,remove){return remove?value<index?value:value>=index+count?value-count:null:value>=index?value+count:value;}
 function rewrite(formula,origin,target,axis,index,count,remove){
  if(!formula.startsWith('='))return formula;
- return formula.replace(refs,(match,quoted,plain,first,last,offset,whole)=>{
+ return formula.replace(refs,(match,q1,quoted1,plain1,first,q2,quoted2,plain2,last,offset,whole)=>{
   if(match[0]==='"'||(offset>0&&/[\w.]/.test(whole[offset-1]))||/[\w.]/.test(whole[offset+match.length]||'')||/^\s*\(/.test(whole.slice(offset+match.length)))return match;
-  const sheetName=quoted!==undefined?quoted.replaceAll("''","'"):plain;
+  const sheet1=quoted1!==undefined?quoted1.replaceAll("''","'"):plain1;
+  const sheet2=quoted2!==undefined?quoted2.replaceAll("''","'"):plain2;
+  if(sheet1!==undefined&&sheet2!==undefined&&sheet1.toLowerCase()!==sheet2.toLowerCase())return match;
+  const sheetName=sheet1!==undefined?sheet1:sheet2;
   if(sheetName!==undefined?sheetName.toLowerCase()!==target.name.toLowerCase():origin.id!==target.id)return match;
   let a,b;try{a=parts(first);b=last?parts(last):null;}catch{return match;}
   const field=axis==='row'?'row':'col',limit=axis==='row'?MAX_ROWS:MAX_COLUMNS;
@@ -29,8 +33,9 @@ function rewrite(formula,origin,target,axis,index,count,remove){
     a[field]=reverse?right:left;b[field]=reverse?left:right;
   }else{a[field]=editedIndex(a[field],index,count,remove);if(b)b[field]=editedIndex(b[field],index,count,remove);}
   if(a[field]===null||a[field]>=limit||(b&&(b[field]===null||b[field]>=limit)))return '#REF!';
-  const qualifier=sheetName===undefined?'':match.slice(0,match.indexOf('!')+1);
-  return qualifier+formatRef(a)+(b?':'+formatRef(b):'');
+  const prefix1=q1||'';
+  const prefix2=q2||'';
+  return prefix1+formatRef(a)+(b?':'+prefix2+formatRef(b):'');
  });
 }
 
@@ -70,7 +75,7 @@ export function cycleReferenceLocks(ref){
 }
 export function referenceAtCaret(formula,caret){
  let result=null;
- for(const m of formula.matchAll(/"(?:[^"]|"")*"|'(?:[^']|'')*'(?=!)|\$?[A-Z]{1,3}\$?[1-9]\d*/gi)){
+ for(const m of formula.matchAll(/"(?:[^"]|"")*"|'(?:[^']|'')*'(?=!)|[A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?(?=!)|\$?[A-Z]{1,3}\$?[1-9]\d*/gi)){
   if(m[0][0]==='"'||m[0][0]==="'"||formula[m.index+m[0].length]==='!'||(m.index>0&&/[\w.]/.test(formula[m.index-1]))||/[\w.]/.test(formula[m.index+m[0].length]||'')||/^\s*\(/.test(formula.slice(m.index+m[0].length)))continue;
   if(caret>=m.index&&caret<=m.index+m[0].length)result={start:m.index,end:m.index+m[0].length,text:m[0]};
  }

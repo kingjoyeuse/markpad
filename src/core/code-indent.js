@@ -217,6 +217,26 @@ export function computeCodeTab(text, from, to, { outdent = false } = {}) {
   };
 }
 
+/** Return the CommonMark opening fence marker ('```', '~~~~', ...) or null. */
+export function isFenceOpen(line) {
+  const text = String(line ?? '');
+  const match = text.match(/^ {0,3}(`{3,}|~{3,})/);
+  if (!match) return null;
+  const fence = match[1];
+  if (fence[0] === '`' && text.indexOf('`', match[0].length) !== -1) return null;
+  return fence;
+}
+
+/** Return true when line closes the given CommonMark code fence. */
+export function isFenceClose(line, fence) {
+  if (typeof fence !== 'string' || fence.length < 3) return false;
+  const ch = fence[0];
+  if (ch !== '`' && ch !== '~') return false;
+  const text = String(line ?? '');
+  const match = text.match(/^ {0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/);
+  return Boolean(match && match[1][0] === ch && match[1].length >= fence.length);
+}
+
 /** Locate the enclosing fenced code block body range in Raw Markdown source. */
 export function findRawCodeFence(source, pos) {
   source = String(source || '');
@@ -229,19 +249,14 @@ export function findRawCodeFence(source, pos) {
     const line = lines[i];
     const lineStart = offset;
     const nextOffset = offset + line.length + 1;
-    const mark = line.match(/^ {0,3}(`{3,}|~{3,})/);
 
     if (!fence) {
-      if (mark && (mark[1][0] !== '`' || !line.slice(mark[0].length).includes('`'))) {
-        fence = mark[1];
+      const open = isFenceOpen(line);
+      if (open) {
+        fence = open;
         contentStart = nextOffset;
       }
-    } else if (
-      mark &&
-      mark[1][0] === fence[0] &&
-      mark[1].length >= fence.length &&
-      line.slice(mark[0].length).trim() === ''
-    ) {
+    } else if (isFenceClose(line, fence)) {
       if (lineStart > contentStart && pos >= contentStart && pos < lineStart) {
         return { contentStart, contentEnd: lineStart - 1 };
       }

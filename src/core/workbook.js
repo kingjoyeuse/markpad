@@ -55,22 +55,41 @@ export function setCell(workbook,sheetId,address,input) {
   return workbook;
 }
 
+const ERROR_ENTRY = Symbol('FormulaErrorCache');
+
 function evaluation(workbook) {
-  const cache=new Map(), visiting=new Set();
+  const cache=new Map(), visiting=new Map(), activeFrames=[];
   let remainingRangeCells=MAX_RANGE_CELLS;
   const findSheet=(idOrName,origin)=>idOrName == null ? origin : workbook.sheets.find(sheet=>sheet.id === idOrName || sheet.name.toLowerCase() === String(idOrName).toLowerCase());
+  const markEphemeral=()=>{ for (const frame of activeFrames) frame.ephemeral=true; };
   function get(sheet,address,depth=0) {
     if (!sheet) throw new FormulaError('#REF!', 'Sheet not found.');
-    if (depth > MAX_REFERENCE_DEPTH) throw new FormulaError('#NUM!', 'The formula reference chain is too long.');
+    if (depth > MAX_REFERENCE_DEPTH) {
+      markEphemeral();
+      throw new FormulaError('#NUM!', 'The formula reference chain is too long.');
+    }
     const canonical=canonicalAddress(address), key=`${sheet.id}!${canonical}`;
-    if (visiting.has(key)) throw new FormulaError('#CYCLE!', 'Circular reference.');
-    if (cache.has(key)) return cache.get(key);
-    const input=sheet.cells[canonical] ?? '';
+    if (visiting.has(key)) {
+      const targetIndex=visiting.get(key);
+      for (const frame of activeFrames) {
+        if (frame.index > targetIndex && targetIndex < frame.minAncestorCycle) frame.minAncestorCycle=targetIndex;
+      }
+      throw new FormulaError('#CYCLE!', 'Circular reference.');
+    }
+    if (cache.has(key)) {
+      const cached=cache.get(key);
+      if (cached && typeof cached === 'object' && ERROR_ENTRY in cached) throw cached[ERROR_ENTRY];
+      return cached;
+    }
+    const input=Object.hasOwn(sheet.cells,canonical) ? sheet.cells[canonical] : '';
     if (!input.startsWith('=')) {
       const value=input.startsWith("'") ? input.slice(1) : /^(?:TRUE|FALSE)$/i.test(input) ? input.toUpperCase() === 'TRUE' : parseNumberLiteral(input) ?? input;
       cache.set(key,value); return value;
     }
-    visiting.add(key);
+    const frame={key,index:activeFrames.length,minAncestorCycle:Infinity,ephemeral:false};
+    visiting.set(key,frame.index);
+    activeFrames.push(frame);
+    let settled=false;
     try {
       const value=evaluateExpression(input,{
         resolveReference:(reference,sheetName)=>get(findSheet(sheetName,sheet),reference,depth+1),
@@ -80,16 +99,40 @@ function evaluation(workbook) {
           const a=parseCellAddress(start), b=parseCellAddress(end);
           const rowStart=Math.min(a.row,b.row), rowEnd=Math.max(a.row,b.row);
           const colStart=Math.min(a.col,b.col), colEnd=Math.max(a.col,b.col);
-          remainingRangeCells -= (rowEnd-rowStart+1)*(colEnd-colStart+1);
-          if (remainingRangeCells<0) throw new FormulaError('#NUM!', 'The selected ranges are too large.');
+          const area=(rowEnd-rowStart+1)*(colEnd-colStart+1);
+          if (area>MAX_RANGE_CELLS) throw new FormulaError('#NUM!', 'The selected ranges are too large.');
+          remainingRangeCells -= area;
+          if (remainingRangeCells<0) {
+            markEphemeral();
+            throw new FormulaError('#NUM!', 'The selected ranges are too large.');
+          }
           const values=[];
           for (let row=rowStart;row<=rowEnd;row++) for (let col=colStart;col<=colEnd;col++) values.push(get(target,cellAddress(row,col),depth+1));
           return values;
         }
       });
       if (Array.isArray(value)) throw new FormulaError('#VALUE!', 'A cell formula must produce one value.');
-      cache.set(key,value); return value;
-    } finally { visiting.delete(key); }
+      settled=true;
+      const cacheable=!frame.ephemeral && frame.minAncestorCycle >= frame.index;
+      if (cacheable) cache.set(key,value);
+      return value;
+    } catch (error) {
+      if (!settled && error instanceof FormulaError) {
+        const cacheable=!frame.ephemeral && frame.minAncestorCycle >= frame.index;
+        if (cacheable) cache.set(key,{[ERROR_ENTRY]:error});
+      }
+      throw error;
+    } finally {
+      activeFrames.pop();
+      visiting.delete(key);
+      if (activeFrames.length) {
+        const parent=activeFrames[activeFrames.length-1];
+        if (frame.ephemeral) parent.ephemeral=true;
+        if (frame.minAncestorCycle < frame.index && frame.minAncestorCycle < parent.minAncestorCycle) {
+          parent.minAncestorCycle=frame.minAncestorCycle;
+        }
+      }
+    }
   }
   return (sheetId,address)=>{ remainingRangeCells=MAX_RANGE_CELLS; return get(findSheet(sheetId,null),address); };
 }
@@ -134,7 +177,7 @@ export function validateWorkbook(value) {
     }
     return {id:sheet.id,name:sheet.name,cells,...dimensions};
   });
-  const linked={};
+  const linked=Object.create(null);
   if(value.linkedCells!==undefined){
     if(!value.linkedCells||typeof value.linkedCells!=='object'||Array.isArray(value.linkedCells))throw Error('Invalid linked cells.');
     const entries=Object.entries(value.linkedCells);if(entries.length>10000)throw Error('Too many document cell links.');
@@ -146,21 +189,37 @@ export function validateWorkbook(value) {
   return {version:1,sheets,activeSheetId:ids.has(value.activeSheetId) ? value.activeSheetId : sheets[0].id,...(Object.keys(linked).length?{linkedCells:linked}:{})};
 }
 
+const SHIFT_REF_RE = /"(?:[^"]|"")*"|((?:'(?:[^']|'')+'|[A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?)!)?(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)/gi;
+
 /** Shift relative references when filling/copying, without touching quoted strings. */
 export function shiftFormula(formula,rowDelta,colDelta) {
   if (!String(formula).startsWith('=')) return String(formula);
   if (!Number.isInteger(rowDelta) || !Number.isInteger(colDelta)) throw new Error('Formula shifts must be integers.');
-  return String(formula).replace(/"(?:[^"]|"")*"|(?:'(?:[^']|'')+'!|[A-Za-z_][A-Za-z0-9_.]*!)?\$?[A-Z]{1,3}\$?[1-9]\d*/gi,(match,offset,whole)=>{
+  return String(formula).replace(SHIFT_REF_RE,(match,qualifier,colLock,colLetters,rowLock,rowDigits,offset,whole)=>{
     if (match.startsWith('"')) return match;
     // Avoid matching a reference-looking suffix inside a name, or LOG10(...).
     if (offset>0 && /[A-Za-z0-9_.]/.test(whole[offset-1])) return match;
     if (/^[A-Za-z_]/.test(whole[offset+match.length] || '') || /^\s*\(/.test(whole.slice(offset+match.length))) return match;
-    const parts=match.match(/^(.*?)(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)$/i);
-    if (!parts) return match;
     let point;
-    try { point=parseCellAddress(`${parts[3]}${parts[5]}`); } catch { return match; }
-    const row=point.row+(parts[4]?0:rowDelta), col=point.col+(parts[2]?0:colDelta);
+    try { point=parseCellAddress(`${colLetters}${rowDigits}`); } catch { return match; }
+    const row=point.row+(rowLock?0:rowDelta), col=point.col+(colLock?0:colDelta);
     if (row<0 || col<0 || row>=MAX_ROWS || col>=MAX_COLUMNS) return '#REF!';
-    return `${parts[1]}${parts[2]}${columnName(col)}${parts[4]}${row+1}`;
+    return `${qualifier || ''}${colLock}${columnName(col)}${rowLock}${row+1}`;
+  });
+}
+
+const RENAME_REF_RE = /"(?:[^"]|"")*"|(?:'((?:[^']|'')+)'|([A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?))!(?=\$?[A-Z]{1,3}\$?[1-9]\d*|#REF!)/gi;
+
+/** Rewrite sheet-qualified formula references when a worksheet is renamed. */
+export function renameReferences(formula, oldName, newName) {
+  const text = String(formula ?? '');
+  if (!text.startsWith('=')) return text;
+  const oldLower = String(oldName ?? '').toLowerCase();
+  const quotedNew = `'${String(newName ?? '').replaceAll("'", "''")}'!`;
+  return text.replace(RENAME_REF_RE, (match, quoted, plain, offset, whole) => {
+    if (match.startsWith('"')) return match;
+    if (plain !== undefined && offset > 0 && /[A-Za-z0-9_.]/.test(whole[offset - 1])) return match;
+    const name = quoted !== undefined ? quoted.replaceAll("''", "'") : plain;
+    return name?.toLowerCase() === oldLower ? quotedNew : match;
   });
 }

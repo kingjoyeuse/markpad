@@ -130,5 +130,14 @@ test('CRLF conversion retains spreadsheet data',()=>{
 });
 test('unsafe or duplicate metadata is rejected and sparse export is bounded',()=>{
   const workbook=createWorkbook(); assert.throws(()=>validateWorkbook({...workbook,sheets:[workbook.sheets[0],workbook.sheets[0]]}));
-  setCell(workbook,workbook.activeSheetId,'XFD1048576','1'); assert.throws(()=>serializeDocument('',workbook),/100,000/);
+  setCell(workbook,workbook.activeSheetId,'XFD1048576','1');
+  const markdown=serializeDocument('',workbook);
+  assert.ok(markdown.length < 4096,'Sparse export stays strictly bounded');
+  assert.match(markdown,/<!-- markpad:workbook:v2:start -->/);
+  assert.match(markdown,/\| Cell \| Value \|/);
+  assert.match(markdown,/\| XFD1048576 \| 1 \|/);
+  const parsed=parseDocument(markdown);
+  assert.deepEqual(parsed.warnings,[]);
+  assert.equal(parsed.body,'');
+  assert.deepEqual(parsed.workbook,workbook);
 });
