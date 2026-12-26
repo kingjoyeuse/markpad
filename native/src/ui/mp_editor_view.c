@@ -1464,7 +1464,7 @@ static int usp_draw_utf8(HDC hdc, HFONT font, int x, int y, const RECT *clip_rc,
     SCRIPT_TABDEF tabdef;
     int tab_stop = (tab_px > 0) ? tab_px : 32;
     tabdef.cTabStops  = 1;
-    tabdef.iScale     = 0;
+    tabdef.iScale     = 4;
     tabdef.pTabStops  = &tab_stop;
     tabdef.iTabOrigin = 0;
 
@@ -1508,7 +1508,7 @@ static int usp_measure_utf8_width(HDC hdc, HFONT font, const char *utf8, size_t 
     SCRIPT_TABDEF tabdef;
     int tab_stop = (tab_px > 0) ? tab_px : 32;
     tabdef.cTabStops  = 1;
-    tabdef.iScale     = 0;
+    tabdef.iScale     = 4;
     tabdef.pTabStops  = &tab_stop;
     tabdef.iTabOrigin = 0;
 
@@ -1548,7 +1548,7 @@ static int usp_byte_to_x(HDC hdc, HFONT font, const char *utf8, size_t len,
     SCRIPT_TABDEF tabdef;
     int tab_stop = (tab_px > 0) ? tab_px : 32;
     tabdef.cTabStops  = 1;
-    tabdef.iScale     = 0;
+    tabdef.iScale     = 4;
     tabdef.pTabStops  = &tab_stop;
     tabdef.iTabOrigin = 0;
 
@@ -1589,7 +1589,7 @@ static size_t usp_x_to_byte(HDC hdc, HFONT font, const char *utf8, size_t len,
     SCRIPT_TABDEF tabdef;
     int tab_stop = (tab_px > 0) ? tab_px : 32;
     tabdef.cTabStops  = 1;
-    tabdef.iScale     = 0;
+    tabdef.iScale     = 4;
     tabdef.pTabStops  = &tab_stop;
     tabdef.iTabOrigin = 0;
 
@@ -2119,12 +2119,14 @@ static void paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
         if (r->kind == MP_SPAN_CODE) {
             int pad = mp_os_scale(4, ed->dpi);
             int tw = usp_measure_utf8_width(hdc, rf, ed->text + r->src_start, (size_t)rlen, tab_px);
-            RECT chip = { x, y_top + 2, x + tw + pad * 2, y_top + line_h - 2 };
+            int ch_off = (line_h - ed->raw_line_h) / 2;
+            if (ch_off < 0) ch_off = 0;
+            RECT chip = { x, y_top + 1, x + tw + pad * 2, y_top + line_h - 3 };
             mp_draw_round_rect(hdc, &chip, mp_os_scale(3, ed->dpi),
                                ed->pal.surface_subtle, ed->pal.line);
-            paint_range_highlights(ed, hdc, rf, x + pad, y_top + 2, line_h - 4, tab_px,
+            paint_range_highlights(ed, hdc, rf, x + pad, y_top + 1, line_h - 4, tab_px,
                                    r->src_start, r->src_end);
-            usp_draw_utf8(hdc, rf, x + pad, y_top + 3, clip_rc, ed->pal.text,
+            usp_draw_utf8(hdc, rf, x + pad, y_top + ch_off + mp_os_scale(2, ed->dpi), clip_rc, ed->pal.text,
                           ed->text + r->src_start, (size_t)rlen, tab_px, NULL);
             if (!caret_drawn && ed->caret >= r->raw_start && ed->caret <= r->raw_end) {
                 size_t clamped = (ed->caret < r->src_start) ? r->src_start
@@ -3697,7 +3699,7 @@ MpEditorView *mp_editor_create(HWND parent, HINSTANCE hinst, const MpPalette *pa
     ed->blocks_dirty = true;
     ed->layout_dirty = true;
 
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN;
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     ed->hwnd = CreateWindowExW(0, MP_EDITOR_CLASS, L"", style,
                                0, 0, 100, 100, parent, NULL, hinst, ed);
     if (!ed->hwnd) {

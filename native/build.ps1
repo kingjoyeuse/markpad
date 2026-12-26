@@ -34,9 +34,9 @@ $Sources = @(
 )
 
 $Libs = @(
+    "-lusp10",
     "-lgdi32",
     "-luser32",
-    "-lusp10",
     "-lcomdlg32",
     "-lcomctl32",
     "-lshell32",

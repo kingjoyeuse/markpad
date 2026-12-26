@@ -131,7 +131,7 @@ static void test_load_undo_guard_and_crlf_bom(MpEditorView *ed) {
     assert(mp_editor_insert_text(ed, " = 42", 5, true));
     body = mp_editor_get_body(ed, &out_len);
     assert(strstr(body, "Line 1 = 42\r\n") != NULL);
-    assert(body[0] == (char)0xEF && body[1] == (char)0xBB && body[2] == (char)0xBF);
+    assert((unsigned char)body[0] == 0xEF && (unsigned char)body[1] == 0xBB && (unsigned char)body[2] == 0xBF);
     free(body);
 
     /* Undo restores loaded state cleanly; second Undo stays at loaded state */

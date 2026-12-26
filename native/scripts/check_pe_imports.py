@@ -89,11 +89,15 @@ def inspect_pe(exe_path: Path, max_major: int, max_minor: int, check_xp_syms: bo
             if cur_dll not in ALLOWED_XP_DLLS:
                 errors.append(f"Disallowed static DLL import: {m.group(1)}")
             continue
-        if check_xp_syms and cur_dll:
+        if cur_dll:
             sm = re.match(r"\s+[0-9a-fA-F]+\s+\d+\s+([A-Za-z0-9_@?]+)", line)
             if sm:
                 sym = sm.group(1)
-                if sym in FORBIDDEN_XP_SYMBOLS:
+                if cur_dll == "gdi32.dll" and sym.startswith("Script"):
+                    errors.append(
+                        f"Win8+-only Uniscribe forward in gdi32.dll: {sym} (link -lusp10 BEFORE -lgdi32 for WinXP/Win7)"
+                    )
+                if check_xp_syms and sym in FORBIDDEN_XP_SYMBOLS:
                     errors.append(f"WinVista/7/10-only static symbol in {cur_dll}: {sym}")
 
     size_bytes = exe_path.stat().st_size
