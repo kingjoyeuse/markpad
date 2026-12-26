@@ -1328,7 +1328,7 @@ MpWorkbook *mp_workbook_edit_axis(const MpWorkbook *wb, const char *sheet_id,
  * CommonMark Fence Helpers & Live Linked Cells
  * ============================================================================ */
 
-bool mp_is_fence_open(const char *line, size_t len, char *out_ch, size_t *out_count) {
+bool mp_wb_is_fence_open(const char *line, size_t len, char *out_ch, size_t *out_count) {
     if (!line) return false;
     size_t i = 0;
     size_t spaces = 0;
@@ -1349,7 +1349,7 @@ bool mp_is_fence_open(const char *line, size_t len, char *out_ch, size_t *out_co
     return true;
 }
 
-bool mp_is_fence_close(const char *line, size_t len, char fence_ch, size_t fence_count) {
+bool mp_wb_is_fence_close(const char *line, size_t len, char fence_ch, size_t fence_count) {
     if (!line || (fence_ch != '`' && fence_ch != '~') || fence_count < 3) return false;
     size_t i = 0;
     size_t spaces = 0;
@@ -1495,7 +1495,7 @@ bool mp_find_raw_cell_links(const char *source, size_t len,
         first_line = false;
 
         if (fence_ch) {
-            if (mp_is_fence_close(check, clen, fence_ch, fence_cnt)) {
+            if (mp_wb_is_fence_close(check, clen, fence_ch, fence_cnt)) {
                 fence_ch = 0;
                 fence_cnt = 0;
             }
@@ -1504,7 +1504,7 @@ bool mp_find_raw_cell_links(const char *source, size_t len,
         }
         char oc = 0;
         size_t ocnt = 0;
-        if (mp_is_fence_open(check, clen, &oc, &ocnt)) {
+        if (mp_wb_is_fence_open(check, clen, &oc, &ocnt)) {
             fence_ch = oc;
             fence_cnt = ocnt;
             offset = line_end;
@@ -2138,14 +2138,14 @@ static bool is_inside_fence(const char *prefix, size_t len) {
             }
         }
         if (fence_ch) {
-            if (mp_is_fence_close(line, line_len, fence_ch, fence_cnt)) {
+            if (mp_wb_is_fence_close(line, line_len, fence_ch, fence_cnt)) {
                 fence_ch = 0;
                 fence_cnt = 0;
             }
         } else {
             char oc = 0;
             size_t ocnt = 0;
-            if (mp_is_fence_open(line, line_len, &oc, &ocnt)) {
+            if (mp_wb_is_fence_open(line, line_len, &oc, &ocnt)) {
                 fence_ch = oc;
                 fence_cnt = ocnt;
             }

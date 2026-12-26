@@ -928,19 +928,19 @@ static void test_addresses_refs_and_axis_ops(void) {
 
 static void test_fences_and_linked_cells(void) {
     char fc = 0; size_t fn = 0;
-    assert(mp_is_fence_open("```", 3, &fc, &fn) && fc == '`' && fn == 3);
-    assert(mp_is_fence_open("   ````js", 9, &fc, &fn) && fc == '`' && fn == 4);
-    assert(mp_is_fence_open("~~~foo~~~", 9, &fc, &fn) && fc == '~' && fn == 3);
-    assert(!mp_is_fence_open("    ```js", 9, &fc, &fn));
-    assert(!mp_is_fence_open("\t```js", 6, &fc, &fn));
-    assert(!mp_is_fence_open("```foo```", 9, &fc, &fn));
-    assert(!mp_is_fence_open("```foo``` is inline", 19, &fc, &fn));
+    assert(mp_wb_is_fence_open("```", 3, &fc, &fn) && fc == '`' && fn == 3);
+    assert(mp_wb_is_fence_open("   ````js", 9, &fc, &fn) && fc == '`' && fn == 4);
+    assert(mp_wb_is_fence_open("~~~foo~~~", 9, &fc, &fn) && fc == '~' && fn == 3);
+    assert(!mp_wb_is_fence_open("    ```js", 9, &fc, &fn));
+    assert(!mp_wb_is_fence_open("\t```js", 6, &fc, &fn));
+    assert(!mp_wb_is_fence_open("```foo```", 9, &fc, &fn));
+    assert(!mp_wb_is_fence_open("```foo``` is inline", 19, &fc, &fn));
 
-    assert(mp_is_fence_close("```", 3, '`', 3));
-    assert(mp_is_fence_close("````", 4, '`', 3));
-    assert(!mp_is_fence_close("```", 3, '`', 4));
-    assert(!mp_is_fence_close("~~~", 3, '`', 3));
-    assert(!mp_is_fence_close("``` js", 6, '`', 3));
+    assert(mp_wb_is_fence_close("```", 3, '`', 3));
+    assert(mp_wb_is_fence_close("````", 4, '`', 3));
+    assert(!mp_wb_is_fence_close("```", 3, '`', 4));
+    assert(!mp_wb_is_fence_close("~~~", 3, '`', 3));
+    assert(!mp_wb_is_fence_close("``` js", 6, '`', 3));
 
     /* Unclosed '[' earlier on a line never swallows linked cell */
     MpRawCellLink *links = NULL; size_t cnt = 0;

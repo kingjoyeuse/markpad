@@ -163,8 +163,8 @@ MpWorkbook *mp_workbook_edit_axis(const MpWorkbook *wb, const char *sheet_id,
  * CommonMark Fence Helpers & Live Linked Cells
  * ============================================================================ */
 
-bool mp_is_fence_open(const char *line, size_t len, char *out_ch, size_t *out_count);
-bool mp_is_fence_close(const char *line, size_t len, char fence_ch, size_t fence_count);
+bool mp_wb_is_fence_open(const char *line, size_t len, char *out_ch, size_t *out_count);
+bool mp_wb_is_fence_close(const char *line, size_t len, char fence_ch, size_t fence_count);
 
 typedef struct {
     char   id[84];
