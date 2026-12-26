@@ -62,13 +62,14 @@ function hasSheetDataOrDimensions(wb){
 }
 function serializeWithWorkbook(body,wb=workbook,{forceLF=false}={}){
   const text=String(body??'');
+  const cleanText=text.startsWith('\uFEFF')?text.slice(1):text;
   const useCRLF=!forceLF&&Boolean(editor?.useCRLF);
   const sepProbe=
-    text===''?'':
-    text.endsWith('\r\n\r\n')?'x\r\n\r\n':
-    text.endsWith('\n\n')?'x\n\n':
-    text.endsWith('\r\n')?'x\r\n':
-    text.endsWith('\n')?'x\n':'x';
+    cleanText===''?'':
+    cleanText.endsWith('\r\n\r\n')?'x\r\n\r\n':
+    cleanText.endsWith('\n\n')?'x\n\n':
+    cleanText.endsWith('\r\n')?'x\r\n':
+    cleanText.endsWith('\n')?'x\n':'x';
   const key=`${workbookRevision}:${useCRLF?1:0}:${sepProbe}`;
   let appendix=workbookAppendixCache.get(key);
   if(appendix===undefined){
@@ -720,7 +721,9 @@ function wireUI(){
     event.preventDefault();
     for(const file of files){
       if(typeof platform.openDroppedFile==='function'){
-        Promise.resolve(platform.openDroppedFile(file)).catch(error=>notice('Could not open dropped file: '+error.message,6500));
+        Promise.resolve(platform.openDroppedFile(file))
+          .then(res=>{if(res&&res.ok===false&&res.error)notice(res.error,6500);})
+          .catch(error=>notice('Could not open dropped file: '+error.message,6500));
       }else if(typeof platform.importFile==='function'){
         Promise.resolve(platform.importFile(file)).catch(error=>notice('Could not open dropped file: '+error.message,6500));
       }
