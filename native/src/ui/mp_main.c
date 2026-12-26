@@ -2386,12 +2386,14 @@ static void mp_window_layout(MpWindow *w) {
         SetWindowPos(w->hwnd_sheet_tab, HWND_TOP, tab_x, sheet_tab_y, tab_w, tab_h, SWP_NOACTIVATE);
     }
 
-    /* Toast pill centered above statusbar / banner */
+    /* Toast pill centered cleanly above statusbar / banner, never overlapping #sheet-tab */
     if (w->hwnd_toast && w->toast_visible) {
-        int tw = mp_os_scale(280, dpi);
-        if (tw > doc_w - mp_os_scale(24, dpi)) tw = doc_w - mp_os_scale(24, dpi);
+        int safe_w = doc_w - tab_w - sb_inset - mp_os_scale(16, dpi);
+        if (safe_w < mp_os_scale(100, dpi)) safe_w = doc_w - mp_os_scale(16, dpi);
+        int tw = mp_os_scale(200, dpi);
+        if (tw > safe_w) tw = safe_w;
         int th = mp_os_scale(28, dpi);
-        int tx = (doc_w - tw) / 2;
+        int tx = (safe_w - tw) / 2 + mp_os_scale(6, dpi);
         int ty = ws_bot - banner_h - th - mp_os_scale(12, dpi);
         if (tx < 8) tx = 8;
         if (ty < ws_top + 8) ty = ws_top + 8;

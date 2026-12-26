@@ -1668,17 +1668,37 @@ static int editor_pad_y(const MpEditorView *ed) {
     return mp_os_scale(20, ed->dpi);
 }
 
+static int heading_single_line_h(const MpEditorView *ed, int level) {
+    int bh = ed->body_line_h;
+    if (level == 1) return (bh * 18) / 10;
+    if (level == 2) return (bh * 14) / 10;
+    if (level == 3) return (bh * 12) / 10;
+    return bh;
+}
+
 static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
     int bh = ed->body_line_h;
     int ch = ed->raw_line_h;
     switch (b->kind) {
         case MP_VBLK_BLANK:
             return bh / 2;
-        case MP_VBLK_HEADING:
-            if (b->heading_level == 1) return (bh * 22) / 10 + mp_os_scale(14, ed->dpi);
-            if (b->heading_level == 2) return (bh * 17) / 10 + mp_os_scale(14, ed->dpi);
-            if (b->heading_level == 3) return (bh * 14) / 10 + mp_os_scale(8, ed->dpi);
-            return bh + mp_os_scale(8, ed->dpi);
+        case MP_VBLK_HEADING: {
+            int hh = heading_single_line_h(ed, b->heading_level);
+            int base_cw = (ed->raw_char_w > 0 ? ed->raw_char_w : 8);
+            int cw = (b->heading_level == 1) ? ((base_cw * 20) / 10)
+                   : (b->heading_level == 2) ? ((base_cw * 15) / 10)
+                   : (b->heading_level == 3) ? ((base_cw * 13) / 10) : base_cw;
+            if (cw < 6) cw = 6;
+            int avail = ed->client_w - editor_pad_x(ed) * 2;
+            if (avail < 80) avail = 80;
+            int cpl = avail / cw;
+            if (cpl < 6) cpl = 6;
+            size_t clen = (b->src_end > b->content_offset) ? (b->src_end - b->content_offset) : 0;
+            size_t wlines = (clen == 0) ? 1 : ((clen + (size_t)cpl - 1) / (size_t)cpl);
+            if (wlines > 16) wlines = 16;
+            int pad = (b->heading_level <= 2) ? mp_os_scale(14, ed->dpi) : mp_os_scale(8, ed->dpi);
+            return (int)wlines * hh + pad;
+        }
         case MP_VBLK_HR:
             return mp_os_scale(22, ed->dpi);
         case MP_VBLK_CODE: {
@@ -2748,7 +2768,7 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                 break;
             }
             case MP_VBLK_HEADING: {
-                int lh = b->height - mp_os_scale(8, ed->dpi);
+                int lh = heading_single_line_h(ed, b->heading_level);
                 COLORREF col = (b->heading_level >= 5) ? ed->pal.muted : ed->pal.text;
                 paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
                                   x_left, y + 4, lh, max_x, b->heading_level, col, client_rc, true);
