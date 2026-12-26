@@ -22,6 +22,8 @@
 
 #define TIMER_CHECKPOINT 101
 #define TIMER_TOAST      102
+#define TIMER_STATS      103
+#define LARGE_DOC_DEBOUNCE_BYTES (512u * 1024u)
 
 /* Menu Command IDs */
 enum {
@@ -176,6 +178,10 @@ struct MpWindow {
     uint64_t          edit_gen;
     uint64_t          saved_bytes;
     uint64_t          prospective_bytes;
+    uint64_t          wb_bytes_cache;
+    bool              wb_bytes_dirty;
+    bool              suppress_find_refresh;
+    bool              syncing_live_links;
     MpWorkbook       *workbook;
 
     /* Cached editor status & find state */
@@ -361,11 +367,35 @@ static bool mp_window_serialize_full(MpWindow *w, MpBuf *out) {
 
 static void mp_window_recompute_prospective_bytes(MpWindow *w) {
     if (!w || !w->editor) return;
-    MpBuf full;
-    if (mp_window_serialize_full(w, &full)) {
-        w->prospective_bytes = (uint64_t)full.len;
+    size_t body_bytes = mp_editor_get_body_byte_len(w->editor);
+    if (!w->workbook || !mp_workbook_has_content(w->workbook)) {
+        w->prospective_bytes = (uint64_t)body_bytes;
+        w->wb_bytes_cache = 0;
+        w->wb_bytes_dirty = false;
+        return;
     }
-    mp_buf_free(&full);
+    if (body_bytes <= 262144u) {
+        MpBuf full;
+        if (mp_window_serialize_full(w, &full)) {
+            w->prospective_bytes = (uint64_t)full.len;
+            w->wb_bytes_cache = (full.len >= body_bytes) ? (uint64_t)(full.len - body_bytes) : 0;
+            w->wb_bytes_dirty = false;
+        }
+        mp_buf_free(&full);
+        return;
+    }
+    /* Large document (>256 KB) with active workbook: O(1) body length + cached workbook suffix delta */
+    if (w->wb_bytes_dirty) {
+        MpBuf probe;
+        mp_buf_init(&probe);
+        int use_crlf = mp_editor_use_crlf(w->editor) ? 1 : 0;
+        if (mp_doc_serialize_workbook("x", 1, w->workbook, use_crlf, &probe)) {
+            w->wb_bytes_cache = (probe.len > 1) ? (uint64_t)(probe.len - 1) : 0;
+            w->wb_bytes_dirty = false;
+        }
+        mp_buf_free(&probe);
+    }
+    w->prospective_bytes = (uint64_t)body_bytes + w->wb_bytes_cache;
 }
 
 static bool mp_window_write_checkpoint(MpWindow *w, bool mark_closed, char *err_buf, size_t err_cap) {
@@ -679,7 +709,8 @@ static void mp_window_update_find_highlights(MpWindow *w, bool scroll_to_current
     }
 }
 
-static void mp_window_refresh_find(MpWindow *w, bool jump_to_nearest) {
+static void mp_window_refresh_find_from(MpWindow *w, bool jump_to_nearest,
+                                        bool use_min_offset, size_t min_offset) {
     if (!w || !w->editor || !w->find_bar) return;
     mp_find_result_free(&w->find_res);
     mp_find_result_init(&w->find_res);
@@ -709,17 +740,25 @@ static void mp_window_refresh_find(MpWindow *w, bool jump_to_nearest) {
     free(query);
 
     if (w->find_res.count > 0) {
-        size_t sel_from = 0, sel_to = 0;
-        mp_editor_get_selection_range(w->editor, &sel_from, &sel_to);
+        size_t search_from = min_offset;
+        if (!use_min_offset) {
+            size_t sel_from = 0, sel_to = 0;
+            mp_editor_get_selection_range(w->editor, &sel_from, &sel_to);
+            search_from = sel_from;
+        }
         w->find_current = 0;
         for (size_t i = 0; i < w->find_res.count; i++) {
-            if (w->find_res.items[i].start >= sel_from) {
+            if (w->find_res.items[i].start >= search_from) {
                 w->find_current = (int)i;
                 break;
             }
         }
     }
     mp_window_update_find_highlights(w, jump_to_nearest && w->find_res.count > 0);
+}
+
+static void mp_window_refresh_find(MpWindow *w, bool jump_to_nearest) {
+    mp_window_refresh_find_from(w, jump_to_nearest, false, 0);
 }
 
 static void mp_window_open_find(MpWindow *w, bool show_replace) {
@@ -760,11 +799,14 @@ static void mp_window_edit_link(MpWindow *w) {
     }
     char *out_label = NULL;
     char *out_href  = NULL;
-    if (mp_dialog_edit_link(w->hwnd, &g_app.pal, &w->fonts,
+    HWND self_hwnd = w->hwnd;
+    if (mp_dialog_edit_link(self_hwnd, &g_app.pal, &w->fonts,
                             init_label ? init_label : "",
                             init_href ? init_href : "",
                             false, &out_label, &out_href)) {
-        mp_editor_apply_link(w->editor, out_label ? out_label : "", out_href ? out_href : "");
+        if (IsWindow(self_hwnd) && !g_app.quitting && w->editor) {
+            mp_editor_apply_link(w->editor, out_label ? out_label : "", out_href ? out_href : "");
+        }
         free(out_label);
         free(out_href);
     }
@@ -779,7 +821,35 @@ static void mp_window_edit_link(MpWindow *w) {
 static void mp_window_replace_workbook(MpWindow *w, MpWorkbook *wb) {
     if (w->workbook) mp_workbook_free(w->workbook);
     w->workbook = wb ? wb : mp_workbook_create();
+    w->wb_bytes_dirty = true;
     if (w->sheet_pane) mp_sheet_pane_set_workbook(w->sheet_pane, w->workbook);
+}
+
+static void mp_window_sync_live_links(MpWindow *w, const char *skip_id) {
+    if (!w || !w->workbook || !w->editor || w->syncing_live_links) return;
+    if (w->workbook->linked_count == 0) return;
+
+    w->syncing_live_links = true;
+    MpWbEval *ev = mp_workbook_eval_create(w->workbook);
+    if (ev) {
+        for (size_t i = 0; i < w->workbook->linked_count; i++) {
+            MpLinkedCell *lc = &w->workbook->linked_cells[i];
+            if (!lc->id || !lc->sheet_id || !lc->address) continue;
+            if (skip_id && strcmp(lc->id, skip_id) == 0) continue;
+            MpVal val = mp_workbook_eval_context(ev, lc->sheet_id, lc->address);
+            MpBuf disp;
+            mp_buf_init(&disp);
+            mp_val_format(&val, &disp);
+            mp_val_free(&val);
+            const char *txt = (disp.data && disp.len > 0) ? disp.data : "";
+            mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id, lc->address, txt);
+            mp_editor_update_live_link_text(w->editor, lc->id, txt);
+            mp_buf_free(&disp);
+        }
+        mp_workbook_eval_free(ev);
+    }
+    w->wb_bytes_dirty = true;
+    w->syncing_live_links = false;
 }
 
 static bool mp_window_load_document_bytes(MpWindow *w, const char *raw_utf8, size_t raw_len,
@@ -842,8 +912,27 @@ static bool mp_window_load_document_bytes(MpWindow *w, const char *raw_utf8, siz
     return true;
 }
 
+static MpWindow *mp_app_find_window_by_path(const wchar_t *wpath) {
+    if (!wpath || !wpath[0]) return NULL;
+    for (size_t i = 0; i < g_app.window_count; i++) {
+        MpWindow *ew = g_app.windows[i];
+        if (ew && ew->file_path && _wcsicmp(ew->file_path, wpath) == 0) {
+            return ew;
+        }
+    }
+    return NULL;
+}
+
 static bool mp_window_open_path(MpWindow *w, const wchar_t *wpath, bool allow_create) {
     if (!w || !wpath || !wpath[0]) return false;
+
+    /* Activate existing window if this file path is already open elsewhere */
+    MpWindow *existing = mp_app_find_window_by_path(wpath);
+    if (existing && existing != w) {
+        if (IsIconic(existing->hwnd)) ShowWindow(existing->hwnd, SW_RESTORE);
+        SetForegroundWindow(existing->hwnd);
+        return true;
+    }
 
     MpBuf content;
     mp_buf_init(&content);
@@ -927,6 +1016,10 @@ static bool mp_window_open_recovery_id(MpWindow *w, const char *id) {
             mp_recovery_entry_free(&entry);
             return false;
         }
+        /* Clean up the unused temporary deferred slot created by WM_CREATE */
+        char cerr[128];
+        mp_recovery_close(&g_app.store, target->doc_id, NULL, cerr, sizeof(cerr));
+        mp_recovery_forget(&g_app.store, target->doc_id, cerr, sizeof(cerr));
     } else {
         /* Forget/close the temporary blank record we're replacing */
         char cerr[128];
@@ -991,7 +1084,9 @@ static bool mp_window_save(MpWindow *w, bool save_as) {
                 now_fp.exists && strcmp(now_fp.hash, w->disk_fp.hash) != 0) {
                 w->externally_modified = true;
                 mp_window_update_status(w, false);
-                MpConflictChoice ch = mp_dialog_external_conflict(w->hwnd, w->doc_name);
+                HWND self_hwnd = w->hwnd;
+                MpConflictChoice ch = mp_dialog_external_conflict(self_hwnd, &g_app.pal, &w->fonts, w->doc_name);
+                if (!IsWindow(self_hwnd) || g_app.quitting) return false;
                 if (ch == MP_CONFLICT_CANCEL) return false;
                 if (ch == MP_CONFLICT_SAVE_COPY) {
                     save_as = true;
@@ -1003,10 +1098,11 @@ static bool mp_window_save(MpWindow *w, bool save_as) {
     }
 
     if (save_as) {
+        HWND self_hwnd = w->hwnd;
         wchar_t *suggested = w->file_path ? wstrdup(w->file_path) : utf8_to_wide(w->doc_name ? w->doc_name : "Untitled.md");
-        bool picked = mp_dialog_save_file(w->hwnd, suggested, target_path);
+        bool picked = mp_dialog_save_file(self_hwnd, suggested, target_path);
         free(suggested);
-        if (!picked) return false;
+        if (!picked || !IsWindow(self_hwnd) || g_app.quitting) return false;
     }
 
     uint64_t snap_gen = w->edit_gen;
@@ -1051,8 +1147,17 @@ static bool mp_window_save(MpWindow *w, bool save_as) {
 }
 
 static void mp_window_open_dialog(MpWindow *w) {
+    HWND self_hwnd = w->hwnd;
     wchar_t path[MP_RECOVERY_MAX_PATH];
-    if (!mp_dialog_open_file(w->hwnd, path)) return;
+    if (!mp_dialog_open_file(self_hwnd, path)) return;
+    if (!IsWindow(self_hwnd) || g_app.quitting) return;
+
+    MpWindow *existing = mp_app_find_window_by_path(path);
+    if (existing) {
+        if (IsIconic(existing->hwnd)) ShowWindow(existing->hwnd, SW_RESTORE);
+        SetForegroundWindow(existing->hwnd);
+        return;
+    }
 
     MpRecoveryMeta cur_meta;
     memset(&cur_meta, 0, sizeof(cur_meta));
@@ -1080,14 +1185,17 @@ static void mp_window_new_document(MpWindow *w) {
 }
 
 static void mp_window_show_recents(MpWindow *w) {
+    HWND self_hwnd = w->hwnd;
     for (;;) {
+        if (!IsWindow(self_hwnd) || g_app.quitting) return;
         MpRecoveryListItem *items = NULL;
         size_t count = 0;
         if (!mp_recovery_list(&g_app.store, &items, &count)) return;
         char sel_id[40];
-        MpRecentDialogAction act = mp_dialog_show_recents(w->hwnd, &g_app.pal, &w->fonts,
+        MpRecentDialogAction act = mp_dialog_show_recents(self_hwnd, &g_app.pal, &w->fonts,
                                                           items, count, w->doc_id, sel_id);
         mp_recovery_list_free(items, count);
+        if (!IsWindow(self_hwnd) || g_app.quitting) return;
 
         if (act == MP_RECENT_OPEN && sel_id[0]) {
             mp_window_open_recovery_id(w, sel_id);
@@ -2299,17 +2407,34 @@ static void cb_editor_change(void *ud) {
     MpWindow *w = (MpWindow *)ud;
     if (!w) return;
     w->edit_gen++;
+    bool was_dirty = w->dirty;
     w->dirty = true;
-    mp_window_update_title(w);
-    mp_window_update_status(w, true);
+    if (!was_dirty) mp_window_update_title(w);
     mp_window_schedule_checkpoint(w);
-    if (mp_find_bar_is_open(w->find_bar)) mp_window_refresh_find(w, false);
+
+    size_t body_bytes = w->editor ? mp_editor_get_body_byte_len(w->editor) : 0;
+    if (body_bytes > LARGE_DOC_DEBOUNCE_BYTES) {
+        /* Keep Fast-Raw / large-doc typing <1 ms/keystroke: O(1) byte update + debounced stats/find */
+        mp_window_recompute_prospective_bytes(w);
+        if (w->hwnd_status) InvalidateRect(w->hwnd_status, NULL, FALSE);
+        SetTimer(w->hwnd, TIMER_STATS, 180, NULL);
+    } else {
+        mp_window_update_status(w, true);
+        if (!w->suppress_find_refresh && mp_find_bar_is_open(w->find_bar)) {
+            mp_window_refresh_find(w, false);
+        }
+    }
 }
 
 static void cb_editor_selection(void *ud) {
     MpWindow *w = (MpWindow *)ud;
     if (!w) return;
-    mp_window_update_status(w, false);
+    size_t body_bytes = w->editor ? mp_editor_get_body_byte_len(w->editor) : 0;
+    if (body_bytes > LARGE_DOC_DEBOUNCE_BYTES) {
+        SetTimer(w->hwnd, TIMER_STATS, 100, NULL);
+    } else {
+        mp_window_update_status(w, false);
+    }
 }
 
 static void cb_editor_scroll(void *ud) {
@@ -2323,13 +2448,16 @@ static void cb_editor_zoom(void *ud, int delta_pct) {
 
 static void cb_editor_live_cell_edited(void *ud, const char *link_id, const char *new_text) {
     MpWindow *w = (MpWindow *)ud;
-    if (!w || !w->workbook || !link_id) return;
+    if (!w || !w->workbook || !link_id || w->syncing_live_links) return;
     for (size_t i = 0; i < w->workbook->linked_count; i++) {
         MpLinkedCell *lc = &w->workbook->linked_cells[i];
         if (lc->id && strcmp(lc->id, link_id) == 0 && lc->sheet_id && lc->address) {
             MpErrCode err = MP_ERR_NONE;
             mp_workbook_set_cell(w->workbook, lc->sheet_id, lc->address, new_text ? new_text : "", &err);
             mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id, lc->address, new_text ? new_text : "");
+            w->wb_bytes_dirty = true;
+            /* Sync peer links pointing to the same cell and dependent formula cells */
+            mp_window_sync_live_links(w, link_id);
             if (w->sheet_pane) mp_sheet_pane_refresh(w->sheet_pane);
             w->edit_gen++;
             w->dirty = true;
@@ -2395,8 +2523,13 @@ static void cb_find_replace_one(void *ud, const char *replacement) {
     if (w->find_current < 0 || (size_t)w->find_current >= w->find_res.count) w->find_current = 0;
     const MpFindMatch *m = &w->find_res.items[w->find_current];
     const char *rep = replacement ? replacement : "";
-    if (mp_editor_replace_range(w->editor, m->start, m->end, rep, strlen(rep))) {
-        mp_window_refresh_find(w, true);
+    size_t rep_len = strlen(rep);
+    size_t after_pos = m->start + rep_len;
+    w->suppress_find_refresh = true;
+    bool ok = mp_editor_replace_range(w->editor, m->start, m->end, rep, rep_len);
+    w->suppress_find_refresh = false;
+    if (ok) {
+        mp_window_refresh_find_from(w, true, true, after_pos);
     }
 }
 
@@ -2404,7 +2537,9 @@ static void cb_find_replace_all(void *ud, const char *replacement) {
     MpWindow *w = (MpWindow *)ud;
     if (!w || !w->editor || w->find_res.count == 0) return;
     const char *rep = replacement ? replacement : "";
+    w->suppress_find_refresh = true;
     size_t replaced = mp_editor_replace_all(w->editor, w->find_res.items, w->find_res.count, rep, strlen(rep));
+    w->suppress_find_refresh = false;
     char msg[64];
     snprintf(msg, sizeof(msg), "Replaced %lu match%s", (unsigned long)replaced, replaced == 1 ? "" : "es");
     mp_window_show_toast(w, msg);
@@ -2434,6 +2569,8 @@ static void cb_calc_insert(void *ud, const char *formatted_utf8) {
 static void cb_sheet_changed(void *ud) {
     MpWindow *w = (MpWindow *)ud;
     if (!w) return;
+    w->wb_bytes_dirty = true;
+    mp_window_sync_live_links(w, NULL);
     w->edit_gen++;
     w->dirty = true;
     mp_window_update_title(w);
@@ -2810,6 +2947,14 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 if (w->hwnd_toast) ShowWindow(w->hwnd_toast, SW_HIDE);
                 return 0;
             }
+            if (wParam == TIMER_STATS) {
+                KillTimer(hwnd, TIMER_STATS);
+                mp_window_update_status(w, true);
+                if (!w->suppress_find_refresh && mp_find_bar_is_open(w->find_bar)) {
+                    mp_window_refresh_find(w, false);
+                }
+                return 0;
+            }
             break;
         case WM_DROPFILES: {
             if (!w) break;
@@ -2858,7 +3003,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
         case WM_SETTINGCHANGE:
             if (g_app.theme_pref == MP_THEME_SYSTEM) {
-                mp_window_apply_theme_all();
+                bool sys_dark = mp_os_system_prefers_dark();
+                if (sys_dark != g_app.pal.is_dark) {
+                    mp_window_apply_theme_all();
+                }
             }
             return 0;
         case WM_LBUTTONDOWN: {
@@ -2907,7 +3055,13 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             break;
         case WM_CLOSE: {
             if (!w) break;
+            /* Never destroy a window while a modal dialog owns it (unless full app exit) */
+            if (!IsWindowEnabled(hwnd) && !g_app.quitting) {
+                MessageBeep(MB_OK);
+                return 0;
+            }
             KillTimer(hwnd, TIMER_CHECKPOINT);
+            KillTimer(hwnd, TIMER_STATS);
             if (w->sheet_pane) mp_sheet_pane_commit_editing(w->sheet_pane);
 
             /* Durable final-close checkpoint: if write FAILS, keep window open! */
@@ -2931,6 +3085,7 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (w) {
                 KillTimer(hwnd, TIMER_CHECKPOINT);
                 KillTimer(hwnd, TIMER_TOAST);
+                KillTimer(hwnd, TIMER_STATS);
                 app_unregister_window(w);
                 if (w->editor)     mp_editor_destroy(w->editor);
                 if (w->find_bar)   mp_find_bar_destroy(w->find_bar);

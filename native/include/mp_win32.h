@@ -217,6 +217,7 @@ int           mp_editor_scrollbar_width(const MpEditorView *ed);
 
 /* Returns current Markdown body (preserving BOM & CRLF). Caller frees via free(). */
 char         *mp_editor_get_body(MpEditorView *ed, size_t *out_len);
+size_t        mp_editor_get_body_byte_len(const MpEditorView *ed);
 void          mp_editor_get_status(const MpEditorView *ed, MpEditorStatus *out);
 
 /* Selection & insertion (remembered caret/selection preserved even when sidebars are focused!). */
@@ -349,7 +350,8 @@ typedef enum {
     MP_CONFLICT_SAVE_COPY = 2
 } MpConflictChoice;
 
-MpConflictChoice mp_dialog_external_conflict(HWND owner, const char *file_name);
+MpConflictChoice mp_dialog_external_conflict(HWND owner, const MpPalette *pal, const MpFonts *fonts,
+                                             const char *file_name);
 
 /* Resource IDs */
 #define IDI_MARKPAD_APP 101

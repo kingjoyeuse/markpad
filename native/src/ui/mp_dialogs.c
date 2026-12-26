@@ -126,6 +126,16 @@ static LRESULT CALLBACK modal_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 st->result = 0;
             }
             return 0;
+        case WM_DESTROY:
+        case WM_NCDESTROY:
+            if (st) {
+                if (!st->done) {
+                    st->done = true;
+                    st->result = 0;
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -196,23 +206,44 @@ static int run_modal_dialog(HWND owner, const wchar_t *title, int w96, int h96,
     UpdateWindow(dlg);
 
     MSG msg;
-    while (!st.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            /* Preserve WM_QUIT for outer wWinMain loop (never swallow on File -> Exit!) */
+            PostQuitMessage((int)msg.wParam);
             st.done = true;
             st.result = 0;
             break;
         }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if (gm < 0) {
+            st.done = true;
+            st.result = 0;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&
+            (msg.hwnd == dlg || IsChild(dlg, msg.hwnd))) {
+            st.done = true;
+            st.result = 0;
+            break;
+        }
+        if (IsWindow(dlg) && IsDialogMessageW(dlg, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if (!IsWindow(dlg)) {
+            st.done = true;
+            break;
         }
     }
 
-    if (reenable_owner) {
+    if (reenable_owner && owner && IsWindow(owner)) {
         EnableWindow(owner, TRUE);
         SetForegroundWindow(owner);
     }
-    DestroyWindow(dlg);
+    if (IsWindow(dlg)) {
+        DestroyWindow(dlg);
+    }
     if (st.bg_brush) DeleteObject(st.bg_brush);
     if (st.edit_brush) DeleteObject(st.edit_brush);
     if (owns_fonts) mp_fonts_free(&st.fonts);
@@ -847,10 +878,11 @@ static LRESULT conflict_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
 }
 
-MpConflictChoice mp_dialog_external_conflict(HWND owner, const char *file_name) {
+MpConflictChoice mp_dialog_external_conflict(HWND owner, const MpPalette *pal, const MpFonts *fonts,
+                                             const char *file_name) {
     ConflictCtx cc;
     cc.file_name = file_name;
-    int res = run_modal_dialog(owner, L"File Changed on Disk", 450, 160, NULL, NULL, &cc, conflict_dlg_handler);
+    int res = run_modal_dialog(owner, L"File Changed on Disk", 450, 160, pal, fonts, &cc, conflict_dlg_handler);
     if (res == MP_CONFLICT_OVERWRITE) return MP_CONFLICT_OVERWRITE;
     if (res == MP_CONFLICT_SAVE_COPY) return MP_CONFLICT_SAVE_COPY;
     return MP_CONFLICT_CANCEL;

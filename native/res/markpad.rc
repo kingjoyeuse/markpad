@@ -2,7 +2,11 @@
 #define IDI_MARKPAD_APP 101
 
 IDI_MARKPAD_APP ICON "../../assets/markpad.ico"
-1 RT_MANIFEST "markpad.manifest"
+#ifdef MP_ARCH_X64
+1 RT_MANIFEST "markpad-x64.manifest"
+#else
+1 RT_MANIFEST "markpad-x86.manifest"
+#endif
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,2,0,0

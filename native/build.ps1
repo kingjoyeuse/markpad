@@ -109,7 +109,9 @@ function Build-Target {
     }
 
     $ResObj = Join-Path $ObjDir "markpad.res.o"
-    & $WindresPath --target=$WindresTgt -I (Split-Path $ResRc -Parent) -i $ResRc -o $ResObj
+    $WindresDefs = @()
+    if ($TargetArch -eq "x64") { $WindresDefs += "-DMP_ARCH_X64" }
+    & $WindresPath --target=$WindresTgt @WindresDefs -I (Split-Path $ResRc -Parent) -i $ResRc -o $ResObj
     if ($LASTEXITCODE -ne 0) {
         throw "windres failed ($TargetArch)"
     }

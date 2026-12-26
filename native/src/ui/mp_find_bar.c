@@ -419,14 +419,16 @@ static LRESULT CALLBACK fb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
             if (fb->edit_find) {
                 SendMessageW(fb->edit_find, WM_SETFONT, (WPARAM)fb->fonts.ui, FALSE);
-                SendMessageW(fb->edit_find, EM_SETCUEBANNER, TRUE, (LPARAM)L"Find in document");
+                SendMessageW(fb->edit_find, EM_SETCUEBANNER,
+                             mp_os_caps()->is_vista_plus ? TRUE : FALSE, (LPARAM)L"Find in document");
                 SetPropW(fb->edit_find, L"MpFindBarPtr", (HANDLE)fb);
                 fb->orig_find_proc = (WNDPROC)SetWindowLongPtrW(
                     fb->edit_find, GWLP_WNDPROC, (LONG_PTR)fb_edit_subclass_proc);
             }
             if (fb->edit_replace) {
                 SendMessageW(fb->edit_replace, WM_SETFONT, (WPARAM)fb->fonts.ui, FALSE);
-                SendMessageW(fb->edit_replace, EM_SETCUEBANNER, TRUE, (LPARAM)L"Replace with");
+                SendMessageW(fb->edit_replace, EM_SETCUEBANNER,
+                             mp_os_caps()->is_vista_plus ? TRUE : FALSE, (LPARAM)L"Replace with");
                 SetPropW(fb->edit_replace, L"MpFindBarPtr", (HANDLE)fb);
                 fb->orig_replace_proc = (WNDPROC)SetWindowLongPtrW(
                     fb->edit_replace, GWLP_WNDPROC, (LONG_PTR)fb_edit_subclass_proc);
