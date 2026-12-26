@@ -16,6 +16,14 @@ import {CodeHighlight} from './code-highlight.js';
 import {mapDocumentPositions} from './source-position.js';
 import {htmlSourceExtensions} from './html-source.js';
 import {configureMarkdownTabs,computeCodeEnter,computeCodeClosingOutdent,computeCodeTab,findRawCodeFence} from '../core/code-indent.js';
+import {
+  createMarkpadStarterKit,
+  createSafeImage,
+  isAllowedLinkUri,
+  configureMarkdownEscapes,
+  checkRawPreservation,
+  normalizeVscodePastedHTML,
+} from './markdown-extensions.js';
 
 const MarkpadTaskItem=TaskItem.extend({
   addInputRules(){
@@ -30,19 +38,34 @@ const MarkpadTaskItem=TaskItem.extend({
   }
 });
 
+const MarkpadStarterKit=createMarkpadStarterKit(StarterKit);
+const SafeImage=createSafeImage(Image);
+
+function detectCRLF(text){
+  const s=String(text??'');
+  return s.includes('\r\n')&&!/(?<!\r)\n|\r(?!\n)/.test(s);
+}
+
 export class DocumentEditor {
   constructor({onChange,onSelection,onMode,copyText}) {
     this.onChange=onChange;this.onSelection=onSelection;this.onMode=onMode;
     this.richElement=document.querySelector('#rich-editor');this.raw=document.querySelector('#raw-editor');
     this.mode='formatted';this.originalSource='';this.richChanged=false;this.loading=false;this.rawUndo=[];this.rawRedo=[];
+    this.hasBOM=false;this.useCRLF=false;this.serializedDoc=null;this.serializedBody='';
     configureMarkdownTabs(MarkdownManager);
+    configureMarkdownEscapes(MarkdownManager);
     this.editor=new Editor({element:this.richElement,extensions:[
-      StarterKit.configure({underline:true,link:{openOnClick:false,autolink:false,markdownLinks:true,defaultProtocol:'https',isAllowedUri:(uri)=>/^(https?:\/\/|mailto:|#)/i.test(uri)}}),
+      MarkpadStarterKit.configure({underline:true,link:{openOnClick:false,autolink:false,markdownLinks:true,defaultProtocol:'https',isAllowedUri:isAllowedLinkUri}}),
       Markdown.configure({markedOptions:{gfm:true},indentation:{style:'space',size:2}}),
       TableKit.configure({table:{resizable:false}}),TaskList,MarkpadTaskItem.configure({nested:true}),
       ...htmlSourceExtensions(Node,MarkdownManager),
-      Image.configure({allowBase64:true}),ExpandableTables,LinkedCellEditing,CodeHighlight.configure({copyText}),Placeholder.configure({placeholder:'Start writing…'})
-    ],content:'',contentType:'markdown',editorProps:{attributes:{'aria-label':'Formatted Markdown editor','role':'textbox','aria-multiline':'true',spellcheck:'true'},handleClick:(view,pos,event)=>{if(event.target.closest('a')){event.preventDefault();return true;}return false;},handleKeyDown:(view,event)=>this.handleDocumentKeyDown(view,event)},
+      SafeImage,ExpandableTables,LinkedCellEditing,CodeHighlight.configure({copyText}),Placeholder.configure({placeholder:'Start writing…'})
+    ],content:'',contentType:'markdown',editorProps:{
+      attributes:{'aria-label':'Formatted Markdown editor','role':'textbox','aria-multiline':'true',spellcheck:'true'},
+      transformPastedHTML:html=>normalizeVscodePastedHTML(html),
+      handleClick:(view,pos,event)=>{if(event.target.closest('a')){event.preventDefault();return true;}return false;},
+      handleKeyDown:(view,event)=>this.handleDocumentKeyDown(view,event)
+    },
     onUpdate:()=>{if(this.loading)return;this.richChanged=true;this.onChange?.();},
     onSelectionUpdate:()=>this.onSelection?.(),onFocus:()=>this.onSelection?.()});
     document.addEventListener('pointerdown',event=>{
@@ -177,17 +200,72 @@ export class DocumentEditor {
   replaceLoadedContent(source,content,options){
     this.loading=true;
     try{
-      this.originalSource=String(source);this.richChanged=false;
-      this.useCRLF=this.originalSource.includes('\r\n')&&!/(?<!\r)\n|\r(?!\n)/.test(this.originalSource);
-      this.editor.chain().setMeta('addToHistory',false).setContent(content,options).run();
+      const raw=String(source??'');
+      this.hasBOM=raw.startsWith('\uFEFF');
+      const clean=this.hasBOM?raw.slice(1):raw;
+      this.originalSource=raw;this.richChanged=false;this.serializedDoc=null;
+      this.useCRLF=detectCRLF(clean);
+      this.richElement.classList.toggle('large-document',clean.length>65536);
+      const parsedContent=typeof content==='string'&&content.startsWith('\uFEFF')?content.slice(1):content;
+      this.editor.chain().setMeta('addToHistory',false).setContent(parsedContent,options).run();
       this.editor.view.dispatch(closeHistory(this.editor.state.tr));
     }finally{this.loading=false;}
   }
-  showFastText(source,{keepSelection=false}={}){const start=keepSelection?this.raw.selectionStart:0,end=keepSelection?this.raw.selectionEnd:0;this.raw.value=source;this.rawSnapshot={source:String(source),value:this.raw.value};this.richElement.hidden=true;this.raw.hidden=false;this.mode='raw';this.raw.setSelectionRange(start,end);this.raw.spellcheck=false;this.richElement.classList.add('large-document');}
+  showFastText(source,{keepSelection=false}={}){
+    const raw=String(source??'');
+    const bom=raw.startsWith('\uFEFF');
+    if(bom)this.hasBOM=true;
+    else if(!keepSelection)this.hasBOM=false;
+    const visible=bom?raw.slice(1):raw;
+    if(visible.includes('\n')||visible.includes('\r'))this.useCRLF=detectCRLF(visible);
+    const start=keepSelection?Math.min(this.raw.selectionStart,visible.length):0;
+    const end=keepSelection?Math.min(this.raw.selectionEnd,visible.length):0;
+    this.raw.value=visible;
+    const snapshotSource=this.hasBOM&&!raw.startsWith('\uFEFF')?'\uFEFF'+raw:raw;
+    this.rawSnapshot={source:snapshotSource,value:this.raw.value};
+    this.richElement.hidden=true;this.raw.hidden=false;this.mode='raw';
+    this.raw.setSelectionRange(start,end);this.raw.spellcheck=false;
+    this.richElement.classList.add('large-document');
+  }
   setBody(source){this.replaceLoadedContent(source,source,{contentType:'markdown',emitUpdate:false});}
-  getBody(){if(!this.richChanged)return this.originalSource;const doc=this.editor.state.doc;if(this.serializedDoc!==doc){const markdown=this.editor.getMarkdown();this.serializedBody=this.useCRLF?markdown.replace(/\r?\n/g,'\r\n'):markdown;this.serializedDoc=doc;}return this.serializedBody;}
-  getRaw(){return this.rawSnapshot?.value===this.raw.value?this.rawSnapshot.source:this.raw.value;}
-  setRaw(source,{history=false}={}){if(history){this.recordRawUndo();this.rawRedo=[];}this.raw.value=source;this.rawSnapshot={source:String(source),value:this.raw.value};this.onSelection?.();}
+  getBody(){
+    if(!this.richChanged)return this.originalSource;
+    const doc=this.editor.state.doc;
+    if(this.serializedDoc!==doc){
+      let markdown=this.editor.getMarkdown();
+      if(this.useCRLF)markdown=markdown.replace(/\r?\n/g,'\r\n');
+      if(this.hasBOM&&!markdown.startsWith('\uFEFF'))markdown='\uFEFF'+markdown;
+      this.serializedBody=markdown;this.serializedDoc=doc;
+    }
+    return this.serializedBody;
+  }
+  getRaw(){
+    if(this.rawSnapshot?.value===this.raw.value)return this.rawSnapshot.source;
+    let value=this.raw.value;
+    if(this.useCRLF)value=value.replace(/\r?\n/g,'\r\n');
+    if(this.hasBOM&&!value.startsWith('\uFEFF'))value='\uFEFF'+value;
+    return value;
+  }
+  setRaw(source,{history=false,preserveFormat=false}={}){
+    if(history){this.recordRawUndo();this.rawRedo=[];}
+    const raw=String(source??'');
+    const bom=raw.startsWith('\uFEFF');
+    if(!preserveFormat){
+      this.hasBOM=bom;
+      if(raw.includes('\n')||raw.includes('\r'))this.useCRLF=detectCRLF(bom?raw.slice(1):raw);
+    }else if(bom){
+      this.hasBOM=true;
+    }
+    const visible=bom?raw.slice(1):raw;
+    this.raw.value=visible;
+    let canonical=raw;
+    if(preserveFormat){
+      canonical=this.useCRLF?visible.replace(/\r?\n/g,'\r\n'):visible;
+      if(this.hasBOM&&!canonical.startsWith('\uFEFF'))canonical='\uFEFF'+canonical;
+    }
+    this.rawSnapshot={source:canonical,value:this.raw.value};
+    this.onSelection?.();
+  }
   switchMode(mode,{body,fullSource,json,preserveFocus=false}={}){
     if(mode===this.mode)return;
     const priorFocus=preserveFocus?document.activeElement:null;
@@ -195,19 +273,31 @@ export class DocumentEditor {
     let range;
     if(mode==='raw'){
       this.syncRichSelection(true);
-      const nextSource=fullSource??this.getBody();
-      const mapping=mapDocumentPositions(this.getBody(),this.editor.state.doc);
+      const nextSource=String(fullSource??this.getBody());
+      const hasBom=nextSource.startsWith('\uFEFF');
+      if(hasBom)this.hasBOM=true;
+      const visible=hasBom?nextSource.slice(1):nextSource;
+      if(visible.includes('\n')||visible.includes('\r'))this.useCRLF=detectCRLF(visible);
+      const bodyForMap=this.getBody();
+      const cleanBodyForMap=bodyForMap.startsWith('\uFEFF')?bodyForMap.slice(1):bodyForMap;
+      const mapping=mapDocumentPositions(cleanBodyForMap,this.editor.state.doc);
       const sel=this.editor.state.selection;
       range=[mapping.toRaw(sel.from),mapping.toRaw(sel.to)];
-      if(this.raw.value!==nextSource){this.rawUndo=[];this.rawRedo=[];}
-      this.raw.value=nextSource;this.rawSnapshot={source:nextSource,value:this.raw.value};
+      if(this.raw.value!==visible){this.rawUndo=[];this.rawRedo=[];}
+      this.raw.value=visible;this.rawSnapshot={source:nextSource,value:this.raw.value};
+      this.raw.spellcheck=visible.length<=65536;
       this.richElement.hidden=true;this.raw.hidden=false;this.mode='raw';
       this.raw.focus({preventScroll:true});
-      this.raw.setSelectionRange(...range);
+      this.raw.setSelectionRange(Math.min(range[0],visible.length),Math.min(range[1],visible.length));
     }else{
       const oldRaw=this.raw.value,start=this.raw.selectionStart,end=this.raw.selectionEnd;
       if(body!==undefined){if(json)this.setBodyJSON(body,json);else this.setBody(body);}
-      if(start===0&&end===0)range=[1,1];else{const mapping=mapDocumentPositions(body??oldRaw,this.editor.state.doc);range=[mapping.toRich(start),mapping.toRich(end)];}
+      if(start===0&&end===0)range=[1,1];else{
+        const mapSource=String(body??oldRaw);
+        const cleanMap=mapSource.startsWith('\uFEFF')?mapSource.slice(1):mapSource;
+        const mapping=mapDocumentPositions(cleanMap,this.editor.state.doc);
+        range=[mapping.toRich(start),mapping.toRich(end)];
+      }
       this.richElement.hidden=false;this.raw.hidden=true;this.mode='formatted';
       const pm=this.editor.state.doc;
       const selection=TextSelection.between(pm.resolve(Math.max(0,Math.min(pm.content.size,range[0]))),pm.resolve(Math.max(0,Math.min(pm.content.size,range[1]))));
@@ -232,8 +322,9 @@ export class DocumentEditor {
     }else{
       const raw=this.raw,center=Math.floor((raw.selectionStart+raw.selectionEnd)/2);
       if(center>400000){
-        const before=raw.value.slice(0,center);
-        const rows=before.split('\n').length-1;
+        let rows=0;
+        const val=raw.value;
+        for(let i=0;i<center;i++)if(val.charCodeAt(i)===10)rows++;
         raw.scrollTop=Math.max(0,rows*parseFloat(getComputedStyle(raw).lineHeight)-raw.clientHeight/2);
         return;
       }
@@ -283,7 +374,7 @@ export class DocumentEditor {
       if(last?.id===id&&last.to===pos){last.to=pos+node.nodeSize;last.text+=node.text;}
       else found.push({id,from:pos,to:pos+node.nodeSize,text:node.text,marks:node.marks});
     });
-    for(const item of found)if(item.text==='\u200b')item.text='';
+    for(const item of found)item.text=item.text.replace(/\u200b/g,'');
     return found;
   }
   insertLinkedCells(spec){
@@ -303,9 +394,12 @@ export class DocumentEditor {
   refreshLinkedValues(workbook,preserveIds=new Set()){
     if(this.mode!=='formatted')return false;
     const occurrences=this.linkedOccurrences(),evaluate=createEvaluator(workbook),storedMarks=this.editor.state.storedMarks;
+    const links=workbook.linkedCells;
+    if(!links)return false;
     let tr=this.editor.state.tr,changed=false;
     for(const item of [...occurrences].reverse()){
-      const link=workbook.linkedCells?.[item.id];if(!link||preserveIds.has(item.id))continue;
+      if(!Object.hasOwn(links,item.id)||preserveIds.has(item.id))continue;
+      const link=links[item.id];if(!link)continue;
       const value=linkedDisplay(workbook,link,evaluate);
       if(item.text===value)continue;
       tr=tr.replaceWith(item.from,item.to,this.editor.schema.text(value||'\u200b',item.marks));changed=true;
@@ -318,7 +412,7 @@ export class DocumentEditor {
     }
     return changed;
   }
-  selectRange(from,to){if(this.mode==='raw'){this.raw.focus();this.raw.setSelectionRange(from,to);const line=this.raw.value.slice(0,from).split('\n').length;this.raw.scrollTop=Math.max(0,(line-4)*24);}else{this.editor.view.dispatch(this.editor.state.tr.setSelection(TextSelection.create(this.editor.state.doc,from,to)).scrollIntoView());this.editor.commands.focus();}this.onSelection?.();}
+  selectRange(from,to){if(this.mode==='raw'){this.raw.focus();this.raw.setSelectionRange(from,to);let line=1;const val=this.raw.value;for(let i=0;i<from&&i<val.length;i++)if(val.charCodeAt(i)===10)line++;this.raw.scrollTop=Math.max(0,(line-4)*24);}else{this.editor.view.dispatch(this.editor.state.tr.setSelection(TextSelection.create(this.editor.state.doc,from,to)).scrollIntoView());this.editor.commands.focus();}this.onSelection?.();}
   selectAll(){if(this.mode==='raw'){this.raw.focus();this.raw.select();}else this.editor.chain().focus().selectAll().run();}
   linkRanges(){
     if(this.mode!=='formatted')return [];
@@ -419,16 +513,5 @@ export class DocumentEditor {
 }
 
 export function needsRawPreservation(source){
-  // Line-by-line checks avoid unbounded whole-document regex backtracking.
-  if(source.length>8*1024*1024)return true;
-  let fence=null,first=true;
-  for(let line of source.split(/\r?\n/)){
-    if(first){first=false;if(line==='---')return true;}
-    const mark=line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if(fence){if(mark&&mark[1][0]===fence[0]&&mark[1].length>=fence.length&&line.slice(mark[0].length).trim()==='')fence=null;continue;}
-    if(mark){fence=mark[1];continue;}
-    line=line.replace(/<\/?u>/gi,'').replace(/`[^`]*`/g,'').replace(/\\</g,'');
-    if(/^ {0,3}\[[^\]]+\]:|^\$\$/i.test(line))return true;
-  }
-  return false;
+  return checkRawPreservation(source);
 }

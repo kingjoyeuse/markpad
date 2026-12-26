@@ -31,39 +31,77 @@ function cellPosition(table,pos,row,col){
   let out=pos+2;for(let r=0;r<row;r++)out+=table.child(r).nodeSize;
   for(let c=0;c<col;c++)out+=table.child(row).child(c).nodeSize;return out;
 }
+function sameLayouts(a,b){
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    const x=a[i],y=b[i];
+    if(x.pos!==y.pos||x.width!==y.width||x.ghostWidth!==y.ghostWidth||x.ghostHeight!==y.ghostHeight)return false;
+  }
+  return true;
+}
+function touchedRangesInNewDoc(transactions,docSize){
+  const ranges=[];
+  for(let ti=0;ti<transactions.length;ti++){
+    const t=transactions[ti];if(!t.docChanged)continue;
+    for(let si=0;si<t.mapping.maps.length;si++){
+      const restLocal=t.mapping.slice(si+1);
+      t.mapping.maps[si].forEach((_os,_oe,ns,ne)=>{
+        let from=restLocal.map(ns,-1),to=restLocal.map(ne,1);
+        for(let tj=ti+1;tj<transactions.length;tj++){
+          from=transactions[tj].mapping.map(from,-1);
+          to=transactions[tj].mapping.map(to,1);
+        }
+        ranges.push([Math.max(0,Math.min(docSize,from)),Math.max(0,Math.min(docSize,to))]);
+      });
+    }
+  }
+  return ranges;
+}
 function pruneCleared(transactions,oldState,newState){
   if(!transactions.some(t=>t.docChanged)||transactions.some(t=>t.getMeta(PRUNE)||t.getMeta(EXPAND)||t.getMeta('preventUpdate')||t.getMeta('markpad-link-sync')))return null;
-  const changes=[];
-  oldState.doc.descendants((old,pos)=>{
-    if(old.type.name!=='table')return;
-    if(!regular(old))return false;
-    let nextPos=pos;for(const t of transactions)nextPos=t.mapping.map(nextPos,1);
-    const table=newState.doc.nodeAt(nextPos);
-    // Never contract a freshly created/expanded table or a structural operation.
-    if(!regular(table)||table===old||table.childCount!==old.childCount||table.firstChild.childCount!==old.firstChild.childCount)return false;
-    const goneRows=[],goneCols=[];
-    for(let r=0;r<table.childCount;r++)if(contentful(old.child(r))&&!contentful(table.child(r)))goneRows.push(r);
-    for(let c=0;c<table.firstChild.childCount;c++){
-      let was=false,is=false;for(let r=0;r<table.childCount;r++){was||=contentful(old.child(r).child(c));is||=contentful(table.child(r).child(c));}
-      if(was&&!is)goneCols.push(c);
-    }
-    if(!goneRows.length&&!goneCols.length)return false;
-    let replacement;
-    if(!contentful(table)||goneRows.length===table.childCount||goneCols.length===table.firstChild.childCount)replacement=newState.schema.nodes.paragraph.create();
-    else{
-      const rows=[];
-      for(let r=0;r<table.childCount;r++){
-        if(goneRows.includes(r))continue;const row=table.child(r),cells=[];
-        for(let c=0;c<row.childCount;c++)if(!goneCols.includes(c)){
-          const cell=row.child(c),promote=rows.length===0&&goneRows.includes(0)&&table.firstChild.firstChild.type.name==='tableHeader';
-          cells.push(promote?newState.schema.nodes.tableHeader.create(cell.attrs,cell.content,cell.marks):cell);
-        }
-        rows.push(row.type.create(row.attrs,cells,row.marks));
+  const ranges=touchedRangesInNewDoc(transactions,newState.doc.content.size);
+  if(!ranges.length)return null;
+  const changes=[],seen=new Set();
+  for(const [from,to] of ranges){
+    newState.doc.nodesBetween(from,to,(table,nextPos)=>{
+      if(table.type.name!=='table')return !(table.isTextblock||table.isLeaf);
+      if(seen.has(nextPos))return false;
+      seen.add(nextPos);
+      if(!regular(table))return false;
+      let oldPos=nextPos,valid=true;
+      for(let i=transactions.length-1;i>=0;i--){
+        const res=transactions[i].mapping.invert().mapResult(oldPos,-1);
+        if(res.deleted){valid=false;break;}
+        oldPos=res.pos;
       }
-      replacement=table.type.create(table.attrs,rows,table.marks);
-    }
-    changes.push({pos:nextPos,table,replacement});return false;
-  });
+      if(!valid)return false;
+      const old=oldState.doc.nodeAt(oldPos);
+      // Never contract a freshly created/expanded table or a structural operation.
+      if(!regular(old)||table===old||table.childCount!==old.childCount||table.firstChild.childCount!==old.firstChild.childCount)return false;
+      const goneRows=[],goneCols=[];
+      for(let r=0;r<table.childCount;r++)if(contentful(old.child(r))&&!contentful(table.child(r)))goneRows.push(r);
+      for(let c=0;c<table.firstChild.childCount;c++){
+        let was=false,is=false;for(let r=0;r<table.childCount;r++){was||=contentful(old.child(r).child(c));is||=contentful(table.child(r).child(c));}
+        if(was&&!is)goneCols.push(c);
+      }
+      if(!goneRows.length&&!goneCols.length)return false;
+      let replacement;
+      if(!contentful(table)||goneRows.length===table.childCount||goneCols.length===table.firstChild.childCount)replacement=newState.schema.nodes.paragraph.create();
+      else{
+        const rows=[];
+        for(let r=0;r<table.childCount;r++){
+          if(goneRows.includes(r))continue;const row=table.child(r),cells=[];
+          for(let c=0;c<row.childCount;c++)if(!goneCols.includes(c)){
+            const cell=row.child(c),promote=rows.length===0&&goneRows.includes(0)&&table.firstChild.firstChild.type.name==='tableHeader';
+            cells.push(promote?newState.schema.nodes.tableHeader.create(cell.attrs,cell.content,cell.marks):cell);
+          }
+          rows.push(row.type.create(row.attrs,cells,row.marks));
+        }
+        replacement=table.type.create(table.attrs,rows,table.marks);
+      }
+      changes.push({pos:nextPos,table,replacement});return false;
+    });
+  }
   if(!changes.length)return null;
   let tr=newState.tr;
   for(const item of changes.sort((a,b)=>b.pos-a.pos))tr=tr.replaceWith(item.pos,item.pos+item.table.nodeSize,item.replacement);
@@ -92,8 +130,17 @@ class TableGhostView{
   }
   update(view,previous){
     this.view=view;
-    if(previous.doc!==view.state.doc){this.tablesDoc=null;if(this.ghost&&!regular(view.state.doc.nodeAt(this.ghost.pos)))this.ghost=null;}
+    if(previous.doc!==view.state.doc){
+      this.tablesDoc=null;
+      if(this.ghost&&!regular(view.state.doc.nodeAt(this.ghost.pos)))this.ghost=null;
+    }
+    const hadLayouts=(this.plugin.getState(view.state)||[]).length>0;
+    if(!hadLayouts&&this.overlay.hidden&&!this.hasOpenPanels()&&!this.activeContext())return;
     this.schedule();
+  }
+  hasOpenPanels(){
+    const calc=document.getElementById('calculator'),sheet=document.getElementById('spreadsheet');
+    return Boolean((calc&&!calc.hidden)||(sheet&&!sheet.hidden));
   }
   activeContext(){
     if(this.container.hidden)return null;
@@ -104,28 +151,97 @@ class TableGhostView{
   }
   tableList(){
     if(this.tablesDoc===this.view.state.doc)return this.tables;
-    this.tables=[];this.view.state.doc.descendants((node,pos)=>{if(node.type.name==='table'){this.tables.push({node,pos});return false;}});
+    this.tables=[];this.view.state.doc.descendants((node,pos)=>{
+      if(node.type.name==='table'){this.tables.push({node,pos});return false;}
+      if(node.isTextblock||node.isLeaf)return false;
+    });
     this.tablesDoc=this.view.state.doc;return this.tables;
   }
+  tableDomAndRect(pos){
+    const dom=this.view.nodeDOM(pos);if(!dom?.getBoundingClientRect)return null;
+    const table=dom.tagName==='TABLE'?dom:dom.querySelector('table');if(!table)return null;
+    return {dom,table,rect:table.getBoundingClientRect()};
+  }
+  visibleTableIndices(tables,topBound,bottomBound){
+    if(tables.length<=16){
+      const all=[];for(let i=0;i<tables.length;i++)all.push(i);return all;
+    }
+    // Tables in document order have monotonically non-decreasing top coordinates.
+    // Binary search for the first table intersecting [topBound, bottomBound].
+    let lo=0,hi=tables.length;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      const info=this.tableDomAndRect(tables[mid].pos);
+      if(!info||info.rect.bottom<topBound)lo=mid+1;
+      else hi=mid;
+    }
+    const indices=[];
+    for(let i=Math.max(0,lo-1);i<tables.length;i++){
+      const info=this.tableDomAndRect(tables[i].pos);
+      if(!info)continue;
+      if(info.rect.top>bottomBound)break;
+      if(info.rect.bottom>=topBound)indices.push(i);
+    }
+    return indices;
+  }
   layout(){
-    if(this.destroyed||!this.view.dom.isConnected)return;
-    const active=this.activeContext(),containerRect=this.container.getBoundingClientRect();
-    const panels=['calculator','spreadsheet'].map(id=>document.getElementById(id)).filter(el=>el&&!el.hidden&&el.getClientRects().length).map(el=>el.getBoundingClientRect());
+    if(this.destroyed||!this.view.dom.isConnected||this.container.hidden)return;
+    const active=this.activeContext();
+    const openPanelEls=['calculator','spreadsheet'].map(id=>document.getElementById(id)).filter(el=>el&&!el.hidden);
+    const previous=this.plugin.getState(this.view.state)||[];
+    // Fast path: when no table is active and both sidebars are closed, no table
+    // needs responsive width shrinking or ghost controls -> zero DOM reads!
+    if(!active&&!openPanelEls.length){
+      if(previous.length){
+        this.view.dispatch(this.view.state.tr.setMeta(LAYOUT,[]).setMeta('addToHistory',false));
+      }
+      if(!this.overlay.hidden)this.overlay.hidden=true;
+      this.ghost=null;
+      return;
+    }
+    const tables=this.tableList();
+    if(!tables.length){
+      if(previous.length){
+        this.view.dispatch(this.view.state.tr.setMeta(LAYOUT,[]).setMeta('addToHistory',false));
+      }
+      if(!this.overlay.hidden)this.overlay.hidden=true;
+      this.ghost=null;
+      return;
+    }
+    const containerRect=this.container.getBoundingClientRect();
+    const panels=openPanelEls.filter(el=>el.getClientRects().length).map(el=>el.getBoundingClientRect());
     const layouts=[];
-    // No DOM measurements of every paragraph: only tables, cached by document.
-    for(const {node,pos} of this.tableList()){
-      const dom=this.view.nodeDOM(pos);if(!dom?.getBoundingClientRect)continue;
-      const table=dom.tagName==='TABLE'?dom:dom.querySelector('table');if(!table)continue;
-      const rect=table.getBoundingClientRect(),parent=dom.parentElement,parentRect=parent.getBoundingClientRect(),style=getComputedStyle(parent);
-      let available=Math.max(60,parentRect.right-parseFloat(style.paddingRight||0)-rect.left);
+    const candidateIndices=panels.length
+      ?this.visibleTableIndices(tables,containerRect.top-160,containerRect.bottom+160)
+      :[];
+    const candidateSet=new Set(candidateIndices);
+    if(active){
+      const idx=tables.findIndex(t=>t.pos===active.pos);
+      if(idx>=0)candidateSet.add(idx);
+    }
+    const ordered=[...candidateSet].sort((a,b)=>a-b);
+    const rootEl=this.view.dom;
+    const rootRect=rootEl.getBoundingClientRect();
+    const rootPadRight=parseFloat(getComputedStyle(rootEl).paddingRight||0);
+    const parentCache=new Map([[rootEl,{right:rootRect.right-rootPadRight}]]);
+    for(const idx of ordered){
+      const {node,pos}=tables[idx];
+      const info=this.tableDomAndRect(pos);if(!info)continue;
+      const {dom,table,rect}=info;
+      const parent=dom.parentElement||rootEl;
+      let parentInfo=parentCache.get(parent);
+      if(!parentInfo){
+        const pRect=parent.getBoundingClientRect(),pPad=parseFloat(getComputedStyle(parent).paddingRight||0);
+        parentInfo={right:pRect.right-pPad};parentCache.set(parent,parentInfo);
+      }
+      let available=Math.max(60,parentInfo.right-rect.left);
       const natural=available,isActive=active?.pos===pos;
       const ghostHeight=isActive?Math.max(30,Math.ceil(parseFloat(getComputedStyle(table).lineHeight)||25)+16):0;
       for(const panel of panels)if(rect.top<panel.bottom&&rect.bottom+(isActive?ghostHeight:0)>panel.top&&rect.left<panel.right&&rect.left+available>panel.left){available=Math.max(60,Math.min(available,panel.left-rect.left-12));}
       const ghostWidth=isActive?Math.max(28,Math.min(150,available/(node.firstChild.childCount+1))):0;
       if(isActive||available<natural-1)layouts.push({pos,width:Math.max(30,Math.floor(available-ghostWidth)),ghostWidth:Math.floor(ghostWidth),ghostHeight});
     }
-    const previous=this.plugin.getState(this.view.state)||[];
-    if(JSON.stringify(previous)!==JSON.stringify(layouts)){
+    if(!sameLayouts(previous,layouts)){
       this.view.dispatch(this.view.state.tr.setMeta(LAYOUT,layouts).setMeta('addToHistory',false));
     }
     if(!active){this.overlay.hidden=true;this.ghost=null;return;}
@@ -263,10 +379,27 @@ export const ExpandableTables=Extension.create({
   addProseMirrorPlugins(){
     let controller,plugin;
     plugin=new Plugin({
-      state:{init:()=>[],apply:(tr,old)=>tr.getMeta(LAYOUT)??(tr.docChanged?[]:old)},
+      state:{
+        init:()=>[],
+        apply(tr,old){
+          const meta=tr.getMeta(LAYOUT);
+          if(meta!==undefined)return meta;
+          if(!tr.docChanged||!old.length)return old;
+          const mapped=[];
+          for(const item of old){
+            const res=tr.mapping.mapResult(item.pos,1);
+            if(res.deleted)continue;
+            const node=tr.doc.nodeAt(res.pos);
+            if(node?.type.name==='table')mapped.push({...item,pos:res.pos});
+          }
+          return mapped;
+        },
+      },
       props:{
         decorations(state){
-          return DecorationSet.create(state.doc,(plugin.getState(state)||[]).flatMap(item=>{
+          const layouts=plugin.getState(state);
+          if(!layouts||!layouts.length)return DecorationSet.empty;
+          return DecorationSet.create(state.doc,layouts.flatMap(item=>{
             const node=state.doc.nodeAt(item.pos);if(node?.type.name!=='table')return [];
             const style=`width:${item.width}px;max-width:100%;${item.ghostHeight?`margin-bottom:${item.ghostHeight+20}px;`:''}`;
             return [Decoration.node(item.pos,item.pos+node.nodeSize,{class:'markpad-responsive-table',style})];

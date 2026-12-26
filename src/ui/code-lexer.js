@@ -11,7 +11,7 @@ export function codeLanguage(value) {
   return LANGUAGE_NAMES.get(value.trim().toLowerCase());
 }
 const C_KEYWORDS = 'auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert _Thread_local';
-const CPP_KEYWORDS = `${C_KEYWORDS} alignas alignof and asm bool catch class constexpr consteval constinit decltype delete dynamic_cast explicit export false friend mutable namespace new noexcept nullptr operator or override private protected public reinterpret_cast requires static_assert static_cast template this thread_local throw true try typeid typename using virtual wchar_t`; 
+const CPP_KEYWORDS = `${C_KEYWORDS} alignas alignof and asm bool catch class constexpr consteval constinit decltype delete dynamic_cast explicit export false friend mutable namespace new noexcept nullptr operator or override private protected public reinterpret_cast requires static_assert static_cast template this thread_local throw true try typeid typename using virtual wchar_t`;
 const KEYWORDS = {
   c:C_KEYWORDS,cpp:CPP_KEYWORDS,csharp:'abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while yield',
   javascript:'async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while yield',
@@ -29,39 +29,79 @@ const KEYWORDS = {
 const KEYWORD_SETS = Object.fromEntries(Object.entries(KEYWORDS).map(([k,v])=>[k,new Set(v.split(/\s+/))]));
 const COMMON_TYPES = new Set(['uint8_t','uint16_t','uint32_t','uint64_t','int8_t','int16_t','int32_t','int64_t','size_t','ssize_t','FILE','NULL','std','String','Array','Object','Number','Boolean','List','Dict','Optional']);
 
-/** Returns disjoint [start, end, class] token ranges in the string. */
+const PREPROC_RE = /[ \t]*#[ \t]*(?:include|define|ifdef|ifndef|if|else|elif|endif|pragma|undef|error|warning|line)\b[^\n]*/y;
+const NUMBER_RE = /(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)(?:[uUlLfF]+)?\b/y;
+const IDENT_RE = /[A-Za-z_$][A-Za-z\d_$]*/y;
+const TYPE_SUFFIX_RE = /^[A-Z][A-Za-z0-9_]*_t$/;
+const CALL_LOOKAHEAD_RE = /\s*\(/y;
+
+/** Returns disjoint [start, end, type] token ranges in linear O(L) time. */
 export function tokenizeCode(text, language) {
   const lang = LANGUAGE_NAMES.get(String(language || '').toLowerCase());
   if (!lang || !text) return [];
   if (lang === 'html') return tokenizeHtml(text);
   const tokens = [];
   const kw = KEYWORD_SETS[lang] || new Set();
-  const cLike = !['python','bash','ruby','sql'].includes(lang);
+  const cLike = lang !== 'python' && lang !== 'bash' && lang !== 'ruby' && lang !== 'sql';
+  const hashComment = lang === 'python' || lang === 'bash' || lang === 'ruby';
+  const hasPreproc = lang === 'c' || lang === 'cpp';
+  const len = text.length;
   let i = 0;
-  const add = (end, type) => { if(end > i)tokens.push({start:i,end,type}); i=end; };
-  while (i < text.length) {
-    const tail = text.slice(i);
-    let match;
+  const add = (end, type) => { if (end > i) tokens.push({start:i, end, type}); i = end; };
+  while (i < len) {
+    const ch = text.charCodeAt(i);
     // Preprocessor lines and comments must win over operator/identifier matching.
-    if ((lang === 'c' || lang === 'cpp') && (i === 0 || text[i-1] === '\n') && (match = /^(\s*#[ \t]*(?:include|define|ifdef|ifndef|if|else|elif|endif|pragma|undef|error|warning|line)\b[^\n]*)/.exec(tail))) {
-      add(i + match[0].length, 'preprocessor'); continue;
+    if (hasPreproc && (i === 0 || text.charCodeAt(i - 1) === 10) && (ch === 35 || ch === 32 || ch === 9)) {
+      PREPROC_RE.lastIndex = i;
+      if (PREPROC_RE.exec(text)) { add(PREPROC_RE.lastIndex, 'preprocessor'); continue; }
     }
-    if (cLike && tail.startsWith('//')) { add(i + (tail.indexOf('\n') < 0 ? tail.length : tail.indexOf('\n')), 'comment'); continue; }
-    if (cLike && tail.startsWith('/*')) { const end=tail.indexOf('*/',2);add(i+(end < 0 ? tail.length : end+2),'comment');continue; }
-    if (['python','bash','ruby'].includes(lang) && tail[0] === '#') { add(i+(tail.indexOf('\n')<0?tail.length:tail.indexOf('\n')),'comment');continue; }
-    if (tail[0] === '"' || tail[0] === "'" || tail[0] === '`') {
-      const quote=tail[0];let j=1;
-      while(j<tail.length){if(tail[j]==='\\'){j+=2;continue;}if(tail[j]===quote){j++;break;}j++;}
-      add(i+j,'string'); continue;
+    if (cLike && ch === 47) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = text.indexOf('\n', i + 2);
+        add(nl < 0 ? len : nl, 'comment');
+        continue;
+      }
+      if (next === 42) {
+        const end = text.indexOf('*/', i + 2);
+        add(end < 0 ? len : end + 2, 'comment');
+        continue;
+      }
     }
-    if (match=/^(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)(?:[uUlLfF]+)?\b/.exec(tail)) { add(i+match[0].length,'number');continue; }
-    if (match=/^[A-Za-z_$][A-Za-z\d_$]*/.exec(tail)) {
-      const word=match[0],end=i+word.length;
-      if (kw.has(word)) add(end,'keyword');
-      else if (COMMON_TYPES.has(word) || /^[A-Z][A-Za-z0-9_]*_t$/.test(word)) add(end,'type');
-      else if (/^\s*\(/.test(text.slice(end))) add(end,'function');
-      else i=end;
+    if (hashComment && ch === 35) {
+      const nl = text.indexOf('\n', i + 1);
+      add(nl < 0 ? len : nl, 'comment');
       continue;
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      let j = i + 1;
+      while (j < len) {
+        const c = text.charCodeAt(j);
+        if (c === 92) { j = Math.min(len, j + 2); continue; }
+        if (c === ch) { j++; break; }
+        j++;
+      }
+      add(j, 'string');
+      continue;
+    }
+    if (ch >= 48 && ch <= 57) {
+      NUMBER_RE.lastIndex = i;
+      if (NUMBER_RE.exec(text)) { add(NUMBER_RE.lastIndex, 'number'); continue; }
+    }
+    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36) {
+      IDENT_RE.lastIndex = i;
+      const match = IDENT_RE.exec(text);
+      if (match) {
+        const word = match[0], end = IDENT_RE.lastIndex;
+        if (kw.has(word)) add(end, 'keyword');
+        else if (COMMON_TYPES.has(word) || TYPE_SUFFIX_RE.test(word)) add(end, 'type');
+        else {
+          CALL_LOOKAHEAD_RE.lastIndex = end;
+          if (CALL_LOOKAHEAD_RE.test(text)) add(end, 'function');
+          else i = end;
+        }
+        continue;
+      }
     }
     i++;
   }
@@ -86,4 +126,3 @@ function tokenizeHtml(text) {
   }
   return tokens;
 }
-

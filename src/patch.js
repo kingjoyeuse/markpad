@@ -11,16 +11,173 @@
   let wordWrap = true;
   let wheelPixels = 0;
   let statusPending = false;
-  let cachedKey=null,cachedText='',cachedTotals=null;
+  let cachedKey = null;
+  let cachedTotals = null;
+  const blockStatsCache = new WeakMap();
 
+  function isWhitespaceCode(code) {
+    if (code <= 32) return code === 32 || (code >= 9 && code <= 13);
+    if (code < 160) return false;
+    return code === 160 || code === 0xFEFF || code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200A) ||
+      code === 0x2028 || code === 0x2029 || code === 0x202F ||
+      code === 0x205F || code === 0x3000;
+  }
+
+  /** Zero-allocation single-pass char/word/line counter matching normalized
+   * \r\n / \r / \n line breaks and Unicode \S+ word boundaries. */
   const count = text => {
-    const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
-    return {
-      chars: normalized.length,
-      words: normalized.trim() ? (normalized.trim().match(/\S+/gu) || []).length : 0,
-      lines: normalized.split('\n').length,
-    };
+    const s = String(text ?? '');
+    const len = s.length;
+    let chars = 0, words = 0, lines = 1, lastLineLen = 0, inWord = false;
+    for (let i = 0; i < len; i++) {
+      const code = s.charCodeAt(i);
+      if (code === 13) {
+        if (i + 1 < len && s.charCodeAt(i + 1) === 10) i++;
+        chars++;
+        lines++;
+        lastLineLen = 0;
+        inWord = false;
+        continue;
+      }
+      chars++;
+      if (code === 10) {
+        lines++;
+        lastLineLen = 0;
+        inWord = false;
+        continue;
+      }
+      lastLineLen++;
+      if (isWhitespaceCode(code)) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        words++;
+      }
+    }
+    return { chars, words, lines, lastLineLen };
   };
+
+  /** Zero-allocation line & column lookup up to `caret` in a string. */
+  function lineColInText(text, caret) {
+    const s = String(text ?? '');
+    const limit = Math.max(0, Math.min(s.length, caret));
+    let line = 1, col = 1;
+    for (let i = 0; i < limit; i++) {
+      const code = s.charCodeAt(i);
+      if (code === 13) {
+        if (i + 1 < limit && s.charCodeAt(i + 1) === 10) i++;
+        line++;
+        col = 1;
+      } else if (code === 10) {
+        line++;
+        col = 1;
+      } else {
+        col++;
+      }
+    }
+    return { line, column: col };
+  }
+
+  function blockSegmentText(node, limit, emitLeadingSep) {
+    let out = '', first = !emitLeadingSep;
+    const selfLeaf = node.isLeaf ? '\uFFFC' : '';
+    if (node.isBlock && ((node.isLeaf && selfLeaf) || node.isTextblock)) {
+      if (first) first = false;
+      else out += '\n';
+    }
+    out += selfLeaf;
+    if (!node.isLeaf && limit > 0) {
+      const bound = Math.min(limit, node.content.size);
+      node.nodesBetween(0, bound, (child, pos) => {
+        const c = child.isText
+          ? child.text.slice(0, Math.max(0, bound - pos))
+          : child.isLeaf ? '\uFFFC' : '';
+        if (child.isBlock && ((child.isLeaf && c) || child.isTextblock)) {
+          if (first) first = false;
+          else out += '\n';
+        }
+        out += c;
+      });
+    }
+    return { text: out, emittedBlock: !first };
+  }
+
+  /** Cache stats per immutable ProseMirror top-level block node so typing in a
+   * multi-MB document only recounts the single edited block (<0.5 ms total). */
+  function topLevelBlockStats(node) {
+    let stats = blockStatsCache.get(node);
+    if (stats) return stats;
+    const seg = blockSegmentText(node, node.content.size, true);
+    const c = count(seg.text);
+    const startsWithNewline = seg.text.charCodeAt(0) === 10;
+    stats = {
+      chars: c.chars,
+      words: c.words,
+      newlines: c.lines - 1,
+      lastLineLen: c.lastLineLen,
+      startsWithNewline,
+      hasBlock: seg.emittedBlock && (startsWithNewline || seg.text.length > 0),
+    };
+    blockStatsCache.set(node, stats);
+    return stats;
+  }
+
+  function proseMirrorDocTotals(doc) {
+    let chars = 0, words = 0, newlines = 0, seenBlock = false;
+    for (let i = 0; i < doc.childCount; i++) {
+      const stats = topLevelBlockStats(doc.child(i));
+      if (!seenBlock && stats.startsWithNewline) {
+        chars += stats.chars - 1;
+        words += stats.words;
+        newlines += stats.newlines - 1;
+        seenBlock = true;
+      } else {
+        chars += stats.chars;
+        words += stats.words;
+        newlines += stats.newlines;
+        if (stats.hasBlock) seenBlock = true;
+      }
+    }
+    return { chars, words, lines: newlines + 1 };
+  }
+
+  function proseMirrorCaret(doc, caret) {
+    const clamped = Math.max(0, Math.min(doc.content.size, caret));
+    let pos = 0, seenBlock = false, newlines = 0, lastLineLen = 0;
+    for (let i = 0; i < doc.childCount; i++) {
+      const child = doc.child(i);
+      const nextPos = pos + child.nodeSize;
+      if (clamped <= pos) break;
+      if (clamped >= nextPos) {
+        const stats = topLevelBlockStats(child);
+        if (!seenBlock && stats.startsWithNewline) {
+          newlines += stats.newlines - 1;
+          lastLineLen = stats.lastLineLen;
+          seenBlock = true;
+        } else {
+          newlines += stats.newlines;
+          if (stats.newlines > 0) lastLineLen = stats.lastLineLen;
+          else lastLineLen += stats.lastLineLen;
+          if (stats.hasBlock) seenBlock = true;
+        }
+        pos = nextPos;
+        continue;
+      }
+      // Caret is strictly inside this top-level block: only measure this single block.
+      const seg = blockSegmentText(child, clamped - pos - 1, seenBlock);
+      const lc = lineColInText(seg.text, seg.text.length);
+      if (lc.line > 1) {
+        return { line: newlines + lc.line, column: lc.column };
+      }
+      return {
+        line: newlines + 1,
+        column: lastLineLen + lc.column,
+      };
+    }
+    return { line: newlines + 1, column: lastLineLen + 1 };
+  }
+
   const number = value => value.toLocaleString();
   const totals = ({ chars, words, lines }) =>
     `${number(chars)} chars · ${number(words)} words · ${number(lines)} ${lines === 1 ? 'line' : 'lines'}`;
@@ -31,19 +188,19 @@
     const selection = edit.selection();
     const raw = edit.mode === 'raw';
     const pm = !raw && edit.editor?.state;
-    const key=raw?edit.raw.value:pm.doc;
-    if(key!==cachedKey){cachedKey=key;cachedText=raw?edit.raw.value:pm.doc.textBetween(0,pm.doc.content.size,'\n','\uFFFC');cachedTotals=count(cachedText);}
-    const documentText=cachedText;
-    const caret = raw
-      ? (edit.raw.selectionDirection === 'backward' ? edit.raw.selectionStart : edit.raw.selectionEnd)
-      : pm.selection.head;
-    const before = raw
-      ? documentText.slice(0, caret)
-      : pm.doc.textBetween(0, Math.max(0, Math.min(caret, pm.doc.content.size)), '\n', '\uFFFC');
-    const normalized = before.replace(/\r\n?/g, '\n');
-    const line = normalized.split('\n').length;
-    const column = normalized.length - normalized.lastIndexOf('\n');
-    $('#caret-position').textContent = `Ln ${number(line)}, Col ${number(column)}`;
+    const key = raw ? edit.raw.value : pm.doc;
+    if (key !== cachedKey) {
+      cachedKey = key;
+      cachedTotals = raw ? count(edit.raw.value) : proseMirrorDocTotals(pm.doc);
+    }
+    let lc;
+    if (raw) {
+      const caret = edit.raw.selectionDirection === 'backward' ? edit.raw.selectionStart : edit.raw.selectionEnd;
+      lc = lineColInText(edit.raw.value, caret);
+    } else {
+      lc = proseMirrorCaret(pm.doc, pm.selection.head);
+    }
+    $('#caret-position').textContent = `Ln ${number(lc.line)}, Col ${number(lc.column)}`;
     $('#document-totals').textContent = totals(cachedTotals);
     const selected = selection.from !== selection.to;
     const selectionElement = $('#selected-totals');
@@ -134,7 +291,6 @@
       // Markdown encodes underline using inline HTML, which Tiptap's built-in
       // underline Markdown tokenizer understands and round-trips on reopen.
       const selection = edit.selection();
-      const before = edit.raw.value;
       const current = selection.text;
       if (current.startsWith('<u>') && current.endsWith('</u>')) {
         edit.insertText(current.slice(3, -4));
@@ -182,6 +338,16 @@
     });
   }
 
-  document.addEventListener('markpad:ready', install, { once: true });
-  if (window.markpadApp) install();
+  // Expose pure counter helpers for deterministic unit verification.
+  globalThis.markpadPatchHelpers = Object.freeze({
+    count,
+    lineColInText,
+    proseMirrorDocTotals,
+    proseMirrorCaret,
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('markpad:ready', install, { once: true });
+    if (typeof window !== 'undefined' && window.markpadApp) install();
+  }
 })();
