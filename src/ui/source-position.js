@@ -6,40 +6,41 @@ function visibleSource(source) {
   for(const line of String(source).split('\n')) {
     const start=position;
     position+=line.length+1;
-    const open=line.match(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/);
+    const stripped=line.endsWith('\r')?line.slice(0,-1):line;
+    const open=stripped.match(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/);
     if(fence) {
-      const close=line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      const close=stripped.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if(close&&close[1][0]===fence[0]&&close[1].length>=fence.length){fence=null;continue;}
-    } else if(open) {fence=open[1];continue;}
+    } else if(open&&(open[1][0]!=='`'||!open[2].includes('`'))) {fence=open[1];continue;}
     let prefix=0;
     if(!fence){
       // Markdown block decorations do not appear as editable characters.
-      const marker=line.match(/^\s{0,3}(?:(?:>\s*)+|#{1,6}\s+|(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/);
+      const marker=stripped.match(/^\s{0,3}(?:(?:>\s*)+|#{1,6}\s+|(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/);
       if(marker)prefix=marker[0].length;
-      if(/^\s{0,3}(?:---+|___+|\*\*\*+)\s*$/.test(line))continue;
+      if(/^\s{0,3}(?:---+|___+|\*\*\*+)\s*$/.test(stripped))continue;
     }
     let inlineCode=false;
-    for(let i=prefix;i<line.length;i++){
-      const ch=line[i];
+    for(let i=prefix;i<stripped.length;i++){
+      const ch=stripped[i];
       if(!fence){
-        if(line.startsWith('<u>',i)){i+=2;continue;}
-        if(line.startsWith('</u>',i)){i+=3;continue;}
-        if(ch==='\\'&&/^[\\`*_{}\[\]()#+.!~>|-]$/.test(line[i+1]||'')){i++;}
+        if(stripped.startsWith('<u>',i)){i+=2;continue;}
+        if(stripped.startsWith('</u>',i)){i+=3;continue;}
+        if(ch==='\\'&&/^[\\`*_{}\[\]()#+.!~>|-]$/.test(stripped[i+1]||'')){i++;}
         else if(ch==='`'){inlineCode=!inlineCode;continue;}
         else if(!inlineCode){
           if(ch==='['||ch===']'){
-            if(ch===']'&&line[i+1]==='('){let depth=1,j=i+2;
-              while(j<line.length&&depth){if(line[j]==='(')depth++;else if(line[j]===')')depth--;j++;}
+            if(ch===']'&&stripped[i+1]==='('){let depth=1,j=i+2;
+              while(j<stripped.length&&depth){if(stripped[j]==='(')depth++;else if(stripped[j]===')')depth--;j++;}
               if(!depth){i=j-1;continue;}
             }
             if(ch==='[')continue;
           }
-          if(ch==='*'||ch==='~'||(ch==='_'&&(line[i-1]==='_'||line[i+1]==='_'||!/[\w]/.test(line[i-1]||'')||!/[\w]/.test(line[i+1]||''))))continue;
+          if(ch==='*'||ch==='~'||(ch==='_'&&(stripped[i-1]==='_'||stripped[i+1]==='_'||!/[\w]/.test(stripped[i-1]||'')||!/[\w]/.test(stripped[i+1]||''))))continue;
         }
       }
-      characters.push(line[i]);offsets.push(start+i);
+      characters.push(stripped[i]);offsets.push(start+i);
     }
-    characters.push('\n');offsets.push(start+line.length);
+    characters.push('\n');offsets.push(start+stripped.length);
   }
   return {plain:characters.join(''),offsets};
 }

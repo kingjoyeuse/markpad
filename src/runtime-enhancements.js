@@ -176,24 +176,30 @@ function install(){
   preserveModeSelection(edit);
   interceptTab(edit);
   applyCodeNodeView(edit);
-  formatRecentsWhenShown();
+  if(!window.markpadApp.managesScrollbar){
+    formatRecentsWhenShown();
+    // Legacy bundled builds needed an external scrollbar observer.
+    let lastScrollbarWidth=-1;
+    const refreshScrollbar=()=>{
+      const surface=edit.mode==='raw'?edit.raw:edit.richElement;
+      const width=surface.scrollHeight>surface.clientHeight+1?Math.max(0,surface.offsetWidth-surface.clientWidth):0;
+      if(width===lastScrollbarWidth)return;
+      lastScrollbarWidth=width;
+      document.documentElement.style.setProperty('--editor-scrollbar-width',`${width}px`);
+    };
+    const resize=new ResizeObserver(refreshScrollbar);
+    resize.observe(edit.richElement);resize.observe(edit.raw);
+    const richBody=edit.richElement.querySelector('.tiptap');
+    if(richBody)resize.observe(richBody);
+    edit.raw.addEventListener('input',refreshScrollbar);
+    $('#mode-toggle').addEventListener('click',()=>requestAnimationFrame(refreshScrollbar));
+    window.addEventListener('resize',refreshScrollbar);
+    requestAnimationFrame(refreshScrollbar);
+  }
   // The bundled editor knows how to expand the sheet on an icon click.
   const workbook=window.markpadInspect?.state?.().sheets||[];
   if(workbook.some(sheet=>Object.values(sheet.cells).some(value=>value!==''))&&!window.markpadInspect.state().sheetShown)
     $('#sheet-tab')?.click();
-  const refreshScrollbar=()=>{
-    const surface=edit.mode==='raw'?edit.raw:edit.richElement;
-    const width=surface.scrollHeight>surface.clientHeight+1?Math.max(0,surface.offsetWidth-surface.clientWidth):0;
-    document.documentElement.style.setProperty('--editor-scrollbar-width',`${width}px`);
-  };
-  const resize=new ResizeObserver(refreshScrollbar);
-  resize.observe(edit.richElement);resize.observe(edit.raw);
-  const richBody=edit.richElement.querySelector('.tiptap');
-  if(richBody)resize.observe(richBody);
-  edit.raw.addEventListener('input',refreshScrollbar);
-  $('#mode-toggle').addEventListener('click',()=>requestAnimationFrame(refreshScrollbar));
-  window.addEventListener('resize',refreshScrollbar);
-  requestAnimationFrame(refreshScrollbar);
   window.markpadEnhancementInspect=Object.freeze({
     scrollbar:()=>getComputedStyle(document.documentElement).getPropertyValue('--editor-scrollbar-width').trim(),
     codeNode:()=>Boolean($('.mp-codeblock')),

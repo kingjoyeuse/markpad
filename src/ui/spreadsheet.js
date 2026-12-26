@@ -74,6 +74,13 @@ export class SpreadsheetView {
     this.historyBytes = 0;
     this.frame = null;
     this.drag = null;
+    this.cellPool = [];
+    this.rowPool = [];
+    this.colPool = [];
+    this.cornerEl = null;
+    this.summaryVersion = 0;
+    this.cachedSummaryKey = null;
+    this.cachedSummaryText = '';
 
     this.formulaRow = node('div', 'sheet-formula-row');
     this.address = node('span', 'sheet-address', 'A1');
@@ -228,6 +235,7 @@ export class SpreadsheetView {
   }
 
   refresh() {
+    this.summaryVersion++;
     this.updateGeometry();
     const bounds = sheetBounds(this.sheet);
     this.rows = Math.max(1000, bounds.rows + 50, this.point.row + 30);
@@ -242,6 +250,13 @@ export class SpreadsheetView {
     this.frame = requestAnimationFrame(() => { this.frame = null; this.render(); });
   }
 
+  placePooled(item, x, y, w, h = COL_HEADER) {
+    if (item.x !== x) { item.x = x; item.el.style.left = `${x}px`; }
+    if (item.y !== y) { item.y = y; item.el.style.top = `${y}px`; }
+    if (item.w !== w) { item.w = w; item.el.style.width = `${w}px`; }
+    if (item.h !== h) { item.h = h; item.el.style.height = `${h}px`; }
+  }
+
   render() {
     const width = this.grid.clientWidth || 320, height = this.grid.clientHeight || 170;
     const scrollX = this.grid.scrollLeft, scrollY = this.grid.scrollTop;
@@ -249,51 +264,161 @@ export class SpreadsheetView {
     const lastCol = Math.min(this.cols - 1, this.colGeometry.indexAt(scrollX+width-ROW_HEADER)+1);
     const firstRow = Math.max(0, this.rowGeometry.indexAt(scrollY-COL_HEADER) - 1);
     const lastRow = Math.min(this.rows - 1, this.rowGeometry.indexAt(scrollY+height-COL_HEADER)+1);
-    const range = this.range(), fragment = document.createDocumentFragment();
-    const place = (element, x, y, w, h=COL_HEADER) => { element.style.height=`${h}px`; element.style.left = `${x}px`; element.style.top = `${y}px`; element.style.width = `${w}px`; return element; };
+    const range = this.range();
+    const reference = this.editing?.reference;
+    const refTop = reference ? Math.min(reference.row, reference.baseRow ?? reference.row) : -1;
+    const refBottom = reference ? Math.max(reference.row, reference.baseRow ?? reference.row) : -1;
+    const refLeft = reference ? Math.min(reference.col, reference.baseCol ?? reference.col) : -1;
+    const refRight = reference ? Math.max(reference.col, reference.baseCol ?? reference.col) : -1;
+    const axisSel = this.axisSelection;
+    let cellIdx = 0, rowIdx = 0, colIdx = 0;
+
     for (let row = firstRow; row <= lastRow; row++) {
+      const rowY = COL_HEADER + this.rowGeometry.offset(row);
+      const rowH = this.rowGeometry.size(row);
       for (let col = firstCol; col <= lastCol; col++) {
         const address = cellAddress(row, col), value = this.evaluate(this.sheet.id, address);
-        const selected = this.isSelected(row,col);
+        const display = formatNumber(value);
+        const selected = this.isSelected(row, col);
         const active = row === this.anchor.row && col === this.anchor.col;
-        const reference=this.editing?.reference;const referenced=reference&&row>=Math.min(reference.row,reference.baseRow??reference.row)&&row<=Math.max(reference.row,reference.baseRow??reference.row)&&col>=Math.min(reference.col,reference.baseCol??reference.col)&&col<=Math.max(reference.col,reference.baseCol??reference.col);
-        const cell = node('div', `sheet-cell${referenced?' referenced':''}${selected ? ' selected' : ''}${active ? ' active' : ''}${typeof value === 'number' ? ' numeric' : ''}${/^#(?:REF|VALUE|DIV|NUM|NAME|N\/A|CYCLE|ERROR)/.test(String(value)) ? ' error' : ''}`);
-        cell.append(node('span','sheet-cell-value',formatNumber(value)));
-        cell.dataset.row = row; cell.dataset.col = col;
-        cell.id = `sheet-cell-${row}-${col}`;
-        cell.setAttribute('role', 'gridcell'); cell.setAttribute('aria-rowindex', row + 1); cell.setAttribute('aria-colindex', col + 1);
-        cell.setAttribute('aria-selected', String(selected)); cell.setAttribute('aria-label', `${address}: ${formatNumber(value)}`);
-        cell.title = `${address}${this.sheet.cells[address] ? `: ${this.sheet.cells[address]}` : ''}`;
-        fragment.append(place(cell, ROW_HEADER+this.colGeometry.offset(col),COL_HEADER+this.rowGeometry.offset(row),this.colGeometry.size(col),this.rowGeometry.size(row)));
+        const referenced = reference && row >= refTop && row <= refBottom && col >= refLeft && col <= refRight;
+        const cls = `sheet-cell${referenced ? ' referenced' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${typeof value === 'number' ? ' numeric' : ''}${/^#(?:REF|VALUE|DIV|NUM|NAME|N\/A|CYCLE|ERROR)/.test(String(value)) ? ' error' : ''}`;
+        let item = this.cellPool[cellIdx++];
+        if (!item) {
+          const el = node('div', 'sheet-cell');
+          const valueEl = node('span', 'sheet-cell-value', '');
+          el.append(valueEl);
+          el.setAttribute('role', 'gridcell');
+          this.layer.append(el);
+          item = { el, valueEl, x: -1, y: -1, w: -1, h: -1, cls: 'sheet-cell', display: '', row: -1, col: -1, selected: '', label: '', title: '' };
+          this.cellPool.push(item);
+        } else if (item.el.hidden) {
+          item.el.hidden = false;
+        }
+        if (item.cls !== cls) { item.cls = cls; item.el.className = cls; }
+        if (item.display !== display) { item.display = display; item.valueEl.textContent = display; }
+        if (item.row !== row || item.col !== col) {
+          item.row = row; item.col = col;
+          item.el.dataset.row = row; item.el.dataset.col = col;
+          item.el.id = `sheet-cell-${row}-${col}`;
+          item.el.setAttribute('aria-rowindex', row + 1);
+          item.el.setAttribute('aria-colindex', col + 1);
+        }
+        const selStr = String(selected);
+        if (item.selected !== selStr) { item.selected = selStr; item.el.setAttribute('aria-selected', selStr); }
+        const label = `${address}: ${display}`;
+        if (item.label !== label) { item.label = label; item.el.setAttribute('aria-label', label); }
+        const rawInput = this.sheet.cells[address];
+        const title = `${address}${rawInput ? `: ${rawInput}` : ''}`;
+        if (item.title !== title) { item.title = title; item.el.title = title; }
+        this.placePooled(item, ROW_HEADER + this.colGeometry.offset(col), rowY, this.colGeometry.size(col), rowH);
       }
-      const header = node('div', `sheet-row${(this.axisSelection?this.axisSelection.axis==='row'&&axisContains(this.axisSelection,row):row>=range.top&&row<=range.bottom)?' selected':''}`, String(row + 1));
-      header.dataset.row = row; header.setAttribute('role', 'rowheader');
-      header.append(this.resizeHandle('row',row,'start'),this.resizeHandle('row',row,'end'));
-      fragment.append(place(header,scrollX,COL_HEADER+this.rowGeometry.offset(row),ROW_HEADER,this.rowGeometry.size(row)));
+
+      const rowSelected = axisSel ? axisSel.axis === 'row' && axisContains(axisSel, row) : row >= range.top && row <= range.bottom;
+      const rowCls = `sheet-row${rowSelected ? ' selected' : ''}`;
+      let rowItem = this.rowPool[rowIdx++];
+      if (!rowItem) {
+        const el = node('div', 'sheet-row');
+        el.setAttribute('role', 'rowheader');
+        const textNode = document.createTextNode('');
+        const startHandle = this.resizeHandle('row', row, 'start');
+        const endHandle = this.resizeHandle('row', row, 'end');
+        el.append(textNode, startHandle, endHandle);
+        this.layer.append(el);
+        rowItem = { el, textNode, startHandle, endHandle, x: -1, y: -1, w: -1, h: -1, cls: 'sheet-row', row: -1, axisMatch: false };
+        this.rowPool.push(rowItem);
+      } else if (rowItem.el.hidden) {
+        rowItem.el.hidden = false;
+      }
+      if (rowItem.cls !== rowCls) { rowItem.cls = rowCls; rowItem.el.className = rowCls; }
+      const rowAxisMatch = axisSel?.axis === 'row';
+      if (rowItem.row !== row || rowItem.axisMatch !== rowAxisMatch) {
+        rowItem.row = row; rowItem.axisMatch = rowAxisMatch;
+        rowItem.textNode.nodeValue = String(row + 1);
+        rowItem.el.dataset.row = row;
+        rowItem.startHandle.dataset.index = row;
+        rowItem.endHandle.dataset.index = row;
+        rowItem.startHandle.title = row === 0 ? 'Drag to resize ALL rows; double-click to auto-fit this row' : `Drag to resize; double-click to auto-fit row${rowAxisMatch ? ' selection' : ''}`;
+        rowItem.endHandle.title = `Drag to resize; double-click to auto-fit row${rowAxisMatch ? ' selection' : ''}`;
+      }
+      this.placePooled(rowItem, scrollX, rowY, ROW_HEADER, rowH);
     }
+
     for (let col = firstCol; col <= lastCol; col++) {
-      const header = node('div', `sheet-col${(this.axisSelection?this.axisSelection.axis==='column'&&axisContains(this.axisSelection,col):col>=range.left&&col<=range.right)?' selected':''}`, columnName(col));
-      header.dataset.col = col; header.setAttribute('role', 'columnheader');
-      header.append(this.resizeHandle('column',col,'start'),this.resizeHandle('column',col,'end'));
-      fragment.append(place(header,ROW_HEADER+this.colGeometry.offset(col),scrollY,this.colGeometry.size(col)));
+      const colSelected = axisSel ? axisSel.axis === 'column' && axisContains(axisSel, col) : col >= range.left && col <= range.right;
+      const colCls = `sheet-col${colSelected ? ' selected' : ''}`;
+      let colItem = this.colPool[colIdx++];
+      if (!colItem) {
+        const el = node('div', 'sheet-col');
+        el.setAttribute('role', 'columnheader');
+        const textNode = document.createTextNode('');
+        const startHandle = this.resizeHandle('column', col, 'start');
+        const endHandle = this.resizeHandle('column', col, 'end');
+        el.append(textNode, startHandle, endHandle);
+        this.layer.append(el);
+        colItem = { el, textNode, startHandle, endHandle, x: -1, y: -1, w: -1, h: -1, cls: 'sheet-col', col: -1, axisMatch: false };
+        this.colPool.push(colItem);
+      } else if (colItem.el.hidden) {
+        colItem.el.hidden = false;
+      }
+      if (colItem.cls !== colCls) { colItem.cls = colCls; colItem.el.className = colCls; }
+      const colAxisMatch = axisSel?.axis === 'column';
+      if (colItem.col !== col || colItem.axisMatch !== colAxisMatch) {
+        colItem.col = col; colItem.axisMatch = colAxisMatch;
+        colItem.textNode.nodeValue = columnName(col);
+        colItem.el.dataset.col = col;
+        colItem.startHandle.dataset.index = col;
+        colItem.endHandle.dataset.index = col;
+        colItem.startHandle.title = col === 0 ? 'Drag to resize ALL columns; double-click to auto-fit this column' : `Drag to resize; double-click to auto-fit column${colAxisMatch ? ' selection' : ''}`;
+        colItem.endHandle.title = `Drag to resize; double-click to auto-fit column${colAxisMatch ? ' selection' : ''}`;
+      }
+      this.placePooled(colItem, ROW_HEADER + this.colGeometry.offset(col), scrollY, this.colGeometry.size(col), COL_HEADER);
     }
-    fragment.append(place(node('div', 'sheet-corner'), scrollX, scrollY, ROW_HEADER));
-    this.layer.replaceChildren(fragment);
+
+    for (let i = cellIdx; i < this.cellPool.length; i++) if (!this.cellPool[i].el.hidden) this.cellPool[i].el.hidden = true;
+    for (let i = rowIdx; i < this.rowPool.length; i++) if (!this.rowPool[i].el.hidden) this.rowPool[i].el.hidden = true;
+    for (let i = colIdx; i < this.colPool.length; i++) if (!this.colPool[i].el.hidden) this.colPool[i].el.hidden = true;
+
+    if (!this.cornerEl) {
+      const el = node('div', 'sheet-corner');
+      this.layer.append(el);
+      this.cornerEl = { el, x: -1, y: -1, w: -1, h: -1 };
+    }
+    this.placePooled(this.cornerEl, scrollX, scrollY, ROW_HEADER, COL_HEADER);
+
     this.grid.setAttribute('aria-activedescendant', `sheet-cell-${this.anchor.row}-${this.anchor.col}`);
     this.address.textContent = this.activeCell;
-    if(this.editing?.source==='cell')this.formula.value=this.editing.input.value;else if(!this.editing)this.formula.value=this.sheet.cells[this.activeCell]||'';
-    let count = 0, sum = 0, numericCount = 0;
-    if (this.axisSelection || range.top !== range.bottom || range.left !== range.right) {
-      for (const address of Object.keys(this.sheet.cells)) {
-        const point = parseCellAddress(address);
-        if (!this.isSelected(point.row,point.col)) continue;
-        count++;
-        const value = this.evaluate(this.sheet.id, address);
-        if (typeof value === 'number') { sum += value; numericCount++; }
+    if (this.editing?.source === 'cell') this.formula.value = this.editing.input.value;
+    else if (!this.editing) this.formula.value = this.sheet.cells[this.activeCell] || '';
+
+    const isMulti = Boolean(axisSel || range.top !== range.bottom || range.left !== range.right);
+    const summaryKey = isMulti
+      ? `M:${this.summaryVersion}:${this.sheet.id}:${axisSel ? `${axisSel.axis}:${axisSel.spans.join(',')}` : `${range.top},${range.bottom},${range.left},${range.right}`}`
+      : reference
+        ? `R:${this.editing.address}:${reference.row}:${reference.col}`
+        : 'S';
+    if (summaryKey !== this.cachedSummaryKey) {
+      this.cachedSummaryKey = summaryKey;
+      if (isMulti) {
+        let count = 0, sum = 0, numericCount = 0;
+        for (const address of Object.keys(this.sheet.cells)) {
+          const point = parseCellAddress(address);
+          if (!this.isSelected(point.row, point.col)) continue;
+          count++;
+          const value = this.evaluate(this.sheet.id, address);
+          if (typeof value === 'number') { sum += value; numericCount++; }
+        }
+        const description = axisSel
+          ? `${axisCount(axisSel)} ${axisSel.axis === 'row' ? 'rows' : 'columns'}`
+          : `${cellAddress(range.top, range.left)}:${cellAddress(range.bottom, range.right)}`;
+        this.cachedSummaryText = `${description}  ·  Count ${count}${numericCount ? `  ·  Sum ${formatNumber(sum)}` : ''}`;
+      } else {
+        this.cachedSummaryText = reference
+          ? `Point: ${cellAddress(reference.row, reference.col)} · Editing ${this.editing.address} · F4 locks reference`
+          : 'F2 to edit · Right-click headers to insert/delete';
       }
-      const description=this.axisSelection?`${axisCount(this.axisSelection)} ${this.axisSelection.axis==='row'?'rows':'columns'}`:`${cellAddress(range.top,range.left)}:${cellAddress(range.bottom,range.right)}`;
-      this.info.textContent = `${description}  ·  Count ${count}${numericCount ? `  ·  Sum ${formatNumber(sum)}` : ''}`;
-    } else this.info.textContent=this.editing?.reference?`Point: ${cellAddress(this.editing.reference.row,this.editing.reference.col)} · Editing ${this.editing.address} · F4 locks reference`:'F2 to edit · Right-click headers to insert/delete';
+      this.info.textContent = this.cachedSummaryText;
+    }
   }
 
   pointerDown(event) {
@@ -460,7 +585,7 @@ export class SpreadsheetView {
   }
   autoFit(axis,index){
     const indices=this.resizeTargets(axis,index),selected=new Set(indices);
-    const sample=this.layer.querySelector('.sheet-cell'),style=getComputedStyle(sample||this.grid);
+    const sample=this.layer.querySelector('.sheet-cell:not([hidden])'),style=getComputedStyle(sample||this.grid);
     const font=style.font||'12px "Segoe UI",sans-serif',canvas=document.createElement('canvas'),context=canvas.getContext('2d');context.font=font;
     let size=axis==='column'?36:27,probe;
     if(axis==='row'){
@@ -671,7 +796,7 @@ export class SpreadsheetView {
             const step = event.shiftKey ? -1 : 1;
             this.select({
               row: origin.row + (event.key === 'Enter' && !control ? step : 0),
-              col: origin.col + (event.key === 'Tab' && !formula ? step : 0),
+              col: origin.col + (event.key === 'Tab' && !edit.reference ? step : 0),
             });
             this.focus();
           }
