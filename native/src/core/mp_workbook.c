@@ -1454,6 +1454,28 @@ static char *decode_link_label(const char *s, size_t len) {
     return mp_buf_detach(&b, NULL);
 }
 
+bool mp_unescape_linked_text(const char *label, size_t len, MpBuf *out) {
+    if (!out) return false;
+    if (!label || len == 0) return true;
+    char *dec = decode_link_label(label, len);
+    if (!dec) return false;
+    size_t dlen = strlen(dec);
+    bool ok = true;
+    for (size_t i = 0; i < dlen; i++) {
+        /* Strip all U+200B zero-width space placeholders (E2 80 8B) */
+        if (i + 2 < dlen &&
+            (unsigned char)dec[i] == 0xE2 &&
+            (unsigned char)dec[i + 1] == 0x80 &&
+            (unsigned char)dec[i + 2] == 0x8B) {
+            i += 2;
+            continue;
+        }
+        if (!mp_buf_push_char(out, dec[i])) { ok = false; break; }
+    }
+    free(dec);
+    return ok;
+}
+
 void mp_raw_cell_links_free(MpRawCellLink *links, size_t count) {
     if (!links) return;
     for (size_t i = 0; i < count; i++) free(links[i].text);

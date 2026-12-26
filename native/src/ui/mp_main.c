@@ -819,10 +819,11 @@ static void mp_window_edit_link(MpWindow *w) {
  * ============================================================================ */
 
 static void mp_window_replace_workbook(MpWindow *w, MpWorkbook *wb) {
-    if (w->workbook) mp_workbook_free(w->workbook);
+    MpWorkbook *old = w->workbook;
     w->workbook = wb ? wb : mp_workbook_create();
     w->wb_bytes_dirty = true;
     if (w->sheet_pane) mp_sheet_pane_set_workbook(w->sheet_pane, w->workbook);
+    if (old) mp_workbook_free(old);
 }
 
 static void mp_window_sync_live_links(MpWindow *w, const char *skip_id) {
@@ -834,16 +835,36 @@ static void mp_window_sync_live_links(MpWindow *w, const char *skip_id) {
     if (ev) {
         for (size_t i = 0; i < w->workbook->linked_count; i++) {
             MpLinkedCell *lc = &w->workbook->linked_cells[i];
-            if (!lc->id || !lc->sheet_id || !lc->address) continue;
+            if (!lc->id) continue;
             if (skip_id && strcmp(lc->id, skip_id) == 0) continue;
-            MpVal val = mp_workbook_eval_context(ev, lc->sheet_id, lc->address);
+
             MpBuf disp;
             mp_buf_init(&disp);
-            mp_val_format(&val, &disp);
-            mp_val_free(&val);
-            const char *txt = (disp.data && disp.len > 0) ? disp.data : "";
-            mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id, lc->address, txt);
-            mp_editor_update_live_link_text(w->editor, lc->id, txt);
+            bool broken = (!lc->sheet_id || !lc->address ||
+                           !mp_workbook_find_sheet_by_id(w->workbook, lc->sheet_id));
+            if (broken) {
+                mp_buf_push_cstr(&disp, "#REF!");
+            } else {
+                MpVal val = mp_workbook_eval_context(ev, lc->sheet_id, lc->address);
+                mp_val_format(&val, &disp);
+                mp_val_free(&val);
+            }
+            const char *raw_txt = (disp.data && disp.len > 0) ? disp.data : "";
+            mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id,
+                                        broken ? NULL : lc->address, raw_txt);
+
+            /* Escape Markdown link syntax (or emit U+200B for empty cells) for the editor label */
+            MpBuf esc;
+            mp_buf_init(&esc);
+            if (raw_txt[0] == '\0') {
+                mp_buf_push_bytes(&esc, "\xE2\x80\x8B", 3);
+            } else {
+                mp_escape_linked_text(raw_txt, strlen(raw_txt), &esc);
+            }
+            if (!esc.oom && esc.data) {
+                mp_editor_update_live_link_text(w->editor, lc->id, esc.data);
+            }
+            mp_buf_free(&esc);
             mp_buf_free(&disp);
         }
         mp_workbook_eval_free(ev);
@@ -2398,6 +2419,11 @@ static void mp_window_layout(MpWindow *w) {
         if (tx < 8) tx = 8;
         if (ty < ws_top + 8) ty = ws_top + 8;
         SetWindowPos(w->hwnd_toast, HWND_TOP, tx, ty, tw, th, SWP_NOACTIVATE);
+        int tr = mp_os_scale(12, dpi) * 2;
+        HRGN rgn = CreateRoundRectRgn(0, 0, tw + 1, th + 1, tr, tr);
+        if (rgn && !SetWindowRgn(w->hwnd_toast, rgn, TRUE)) {
+            DeleteObject(rgn);
+        }
     }
 }
 
@@ -2454,9 +2480,16 @@ static void cb_editor_live_cell_edited(void *ud, const char *link_id, const char
     for (size_t i = 0; i < w->workbook->linked_count; i++) {
         MpLinkedCell *lc = &w->workbook->linked_cells[i];
         if (lc->id && strcmp(lc->id, link_id) == 0 && lc->sheet_id && lc->address) {
+            MpBuf unesc;
+            mp_buf_init(&unesc);
+            const char *raw_in = new_text ? new_text : "";
+            mp_unescape_linked_text(raw_in, strlen(raw_in), &unesc);
+            const char *clean = (unesc.data && unesc.len > 0) ? unesc.data : "";
+
             MpErrCode err = MP_ERR_NONE;
-            mp_workbook_set_cell(w->workbook, lc->sheet_id, lc->address, new_text ? new_text : "", &err);
-            mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id, lc->address, new_text ? new_text : "");
+            mp_workbook_set_cell(w->workbook, lc->sheet_id, lc->address, clean, &err);
+            mp_workbook_set_linked_cell(w->workbook, lc->id, lc->sheet_id, lc->address, clean);
+            mp_buf_free(&unesc);
             w->wb_bytes_dirty = true;
             /* Sync peer links pointing to the same cell and dependent formula cells */
             mp_window_sync_live_links(w, link_id);

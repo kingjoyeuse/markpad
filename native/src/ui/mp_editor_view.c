@@ -4426,7 +4426,7 @@ void mp_editor_undo(MpEditorView *ed) {
     if (to > ed->len) to = ed->len;
 
     if (editor_apply_edit(ed, from, to, op.removed ? op.removed : "", op.removed_len,
-                          op.before_anchor, op.before_caret, false, false, false)) {
+                          op.before_anchor, op.before_caret, false, false, true)) {
         if (!undo_stack_push(&ed->redo_stack, &ed->redo_count, &ed->redo_cap, &op)) {
             undo_op_free(&op);
         }
@@ -4445,7 +4445,7 @@ void mp_editor_redo(MpEditorView *ed) {
     if (to > ed->len) to = ed->len;
 
     if (editor_apply_edit(ed, from, to, op.inserted ? op.inserted : "", op.inserted_len,
-                          op.after_anchor, op.after_caret, false, false, false)) {
+                          op.after_anchor, op.after_caret, false, false, true)) {
         if (!undo_stack_push(&ed->undo_stack, &ed->undo_count, &ed->undo_cap, &op)) {
             undo_op_free(&op);
         }

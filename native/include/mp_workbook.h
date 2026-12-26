@@ -178,6 +178,7 @@ bool mp_find_raw_cell_links(const char *source, size_t len,
 void mp_raw_cell_links_free(MpRawCellLink *links, size_t count);
 bool mp_prune_orphaned_linked_cells(MpWorkbook *wb, const char *body, size_t body_len);
 bool mp_escape_linked_text(const char *text, size_t len, MpBuf *out);
+bool mp_unescape_linked_text(const char *label, size_t len, MpBuf *out);
 
 /* ============================================================================
  * Wire-Compatible v1/v2 Markdown Workbook Codec

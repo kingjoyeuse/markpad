@@ -197,6 +197,7 @@ struct MpSheetPane {
     /* Internal clipboard cache for formula-shifting copy/paste */
     SheetClipCache       clip_cache;
     uint32_t             link_id_seq;
+    uint16_t             pending_surrogate;
 };
 
 /* ============================================================================
@@ -1982,7 +1983,7 @@ static bool sheet_delete_sheet_at(MpSheetPane *sp, size_t idx) {
     for (size_t i = 0; i < sp->wb->linked_count; i++) {
         const MpLinkedCell *lc = &sp->wb->linked_cells[i];
         const char *addr = (lc->sheet_id && strcmp(lc->sheet_id, del_id) == 0) ? NULL : lc->address;
-        mp_workbook_set_linked_cell(next, lc->id, lc->sheet_id, addr, lc->last_text);
+        mp_workbook_set_linked_cell(next, lc->id, lc->sheet_id, addr, addr ? lc->last_text : "#REF!");
     }
 
     sheet_push_undo(sp);
@@ -2077,12 +2078,29 @@ static void sheet_layout(MpSheetPane *sp) {
 
     int pad   = mp_os_scale(6, dpi);
     int gap   = mp_os_scale(4, dpi);
+    int font_h = mp_os_scale(16, dpi);
+    if (sp->fonts.sheet_cell) {
+        HDC hdc_m = GetDC(sp->hwnd);
+        if (hdc_m) {
+            HGDIOBJ of = SelectObject(hdc_m, sp->fonts.sheet_cell);
+            TEXTMETRICW tm;
+            memset(&tm, 0, sizeof(tm));
+            if (GetTextMetricsW(hdc_m, &tm) && tm.tmHeight > 0) font_h = tm.tmHeight;
+            SelectObject(hdc_m, of);
+            ReleaseDC(sp->hwnd, hdc_m);
+        }
+    }
+    int min_bar_h = font_h + mp_os_scale(8, dpi);
     int bar_h = mp_os_scale(32, dpi);
+    if (bar_h < min_bar_h) bar_h = min_bar_h;
     int tab_h = mp_os_scale(28, dpi);
 
-    /* Ensure compact panes (e.g. 260x180) always give the grid generous height */
+    /* Ensure compact panes (e.g. 260x180) always give the grid generous height without clipping fx */
     if (bar_h + tab_h + mp_os_scale(60, dpi) > h) {
         bar_h = mp_os_scale(26, dpi);
+        if (bar_h < min_bar_h && min_bar_h + mp_os_scale(24, dpi) + mp_os_scale(32, dpi) <= h) {
+            bar_h = min_bar_h;
+        }
         tab_h = mp_os_scale(24, dpi);
         if (bar_h + tab_h > h - 24) {
             bar_h = h / 4;
@@ -2097,8 +2115,12 @@ static void sheet_layout(MpSheetPane *sp) {
     if (sp->rc_grid.bottom < sp->rc_grid.top) sp->rc_grid.bottom = sp->rc_grid.top;
 
     /* Formula bar controls: [Badge] [fx] [Formula EDIT] [Link] */
-    int fy0 = mp_os_scale(4, dpi);
-    int fy1 = bar_h - mp_os_scale(4, dpi);
+    int fy0 = mp_os_scale(3, dpi);
+    int fy1 = bar_h - mp_os_scale(3, dpi);
+    if (fy1 - fy0 < font_h + 2 && bar_h >= font_h + 4) {
+        fy0 = (bar_h - (font_h + 2)) / 2;
+        fy1 = fy0 + font_h + 2;
+    }
     if (fy1 <= fy0 + 8) { fy0 = 2; fy1 = bar_h - 2; }
 
     int badge_w = (w < mp_os_scale(280, dpi)) ? mp_os_scale(42, dpi) : mp_os_scale(56, dpi);
@@ -2123,11 +2145,13 @@ static void sheet_layout(MpSheetPane *sp) {
 
     if (sp->edit_formula) {
         int inset_x = mp_os_scale(5, dpi);
-        int inset_y = mp_os_scale(3, dpi);
-        int ew = (sp->rc_formula_box.right - sp->rc_formula_box.left) - inset_x * 2;
-        int eh = (sp->rc_formula_box.bottom - sp->rc_formula_box.top) - inset_y * 2;
-        if (ew < 10) ew = 10;
+        int box_h = sp->rc_formula_box.bottom - sp->rc_formula_box.top;
+        int eh = (box_h - 2 < font_h) ? (box_h - 2) : font_h;
         if (eh < 10) eh = 10;
+        int inset_y = (box_h - eh) / 2;
+        if (inset_y < 1) inset_y = 1;
+        int ew = (sp->rc_formula_box.right - sp->rc_formula_box.left) - inset_x * 2;
+        if (ew < 10) ew = 10;
         MoveWindow(sp->edit_formula, sp->rc_formula_box.left + inset_x,
                    sp->rc_formula_box.top + inset_y, ew, eh, TRUE);
     }
@@ -3574,9 +3598,26 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_CHAR: {
             if (!sp || !sp->wb) break;
             if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return 0;
-            wchar_t ch = (wchar_t)wParam;
+            uint16_t ch = (uint16_t)wParam;
+            if (ch >= 0xD800 && ch <= 0xDBFF) {
+                sp->pending_surrogate = ch;
+                return 0;
+            }
+            if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                if (sp->pending_surrogate) {
+                    uint16_t u16[3] = { sp->pending_surrogate, ch, 0 };
+                    sp->pending_surrogate = 0;
+                    char *u8 = mp_utf16_to_utf8(u16, 2, NULL);
+                    if (u8) {
+                        sheet_start_cell_edit(sp, u8);
+                        free(u8);
+                    }
+                }
+                return 0;
+            }
+            sp->pending_surrogate = 0;
             if (ch < 32 || ch == 127) return 0;
-            uint16_t u16[2] = { (uint16_t)ch, 0 };
+            uint16_t u16[2] = { ch, 0 };
             char *u8 = mp_utf16_to_utf8(u16, 1, NULL);
             if (u8) {
                 sheet_start_cell_edit(sp, u8);
@@ -3959,12 +4000,17 @@ void mp_sheet_pane_set_theme(MpSheetPane *sp, const MpPalette *pal, const MpFont
 
 void mp_sheet_pane_set_workbook(MpSheetPane *sp, MpWorkbook *wb) {
     if (!sp) return;
+    /* Update workbook pointer and invalidate evaluator BEFORE hiding child controls
+     * so synchronous Win32 notifications can never dereference a freed workbook! */
+    sheet_invalidate_eval(sp);
+    sp->wb = wb;
     sp->editing = false;
     sp->renaming_tab = false;
     sp->point_active = false;
     sp->dragging_ref = false;
     sp->dragging_sel = false;
     sp->resizing_axis = false;
+    sp->pending_surrogate = 0;
     if (sp->edit_cell) ShowWindow(sp->edit_cell, SW_HIDE);
     if (sp->edit_tab_rename) ShowWindow(sp->edit_tab_rename, SW_HIDE);
     free(sp->edit_original);
@@ -3972,12 +4018,10 @@ void mp_sheet_pane_set_workbook(MpSheetPane *sp, MpWorkbook *wb) {
     mp_workbook_free(sp->resize_before_wb);
     sp->resize_before_wb = NULL;
 
-    sheet_invalidate_eval(sp);
     undo_stack_clear(sp->undo_stack, &sp->undo_count);
     undo_stack_clear(sp->redo_stack, &sp->redo_count);
     sheet_clip_cache_clear(&sp->clip_cache);
 
-    sp->wb = wb;
     sp->anchor_row = 0;
     sp->anchor_col = 0;
     sp->point_row  = 0;
