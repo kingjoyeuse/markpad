@@ -10,8 +10,10 @@ function configurePortableProfile(app, executable = process.execPath) {
   const directory = path.dirname(executable);
   const marker = path.join(directory, 'markpad-portable.json');
   if (!fs.existsSync(marker)) return null;
-  const config = JSON.parse(fs.readFileSync(marker, 'utf8'));
-  if (config.format !== 1 || config.productId !== 'com.markpad.editor') {
+  // Strip leading UTF-8 BOM (e.g., PowerShell 5.1 Set-Content -Encoding UTF8).
+  const raw = fs.readFileSync(marker, 'utf8').replace(/^\uFEFF/, '');
+  const config = JSON.parse(raw);
+  if (!config || typeof config !== 'object' || config.format !== 1 || config.productId !== 'com.markpad.editor') {
     throw new Error('The portable configuration is invalid. Restore markpad-portable.json from the portable ZIP.');
   }
   const profile = path.join(directory, 'data');

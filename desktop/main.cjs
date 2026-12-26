@@ -5,11 +5,19 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 const { RecoveryStore, atomicWrite, fingerprint, hashText, decodeMarkdown } = require('./recovery.cjs');
-const { isReusableBlankDocument } = require('./open-target.cjs');
+const {
+  isReusableBlankDocument,
+  canReuseBlankWindow,
+  isAllowedRequestUrl,
+  isCreatableTextPath,
+  fileArguments: resolveCliFileArguments,
+} = require('./open-target.cjs');
 const { configurePortableProfile } = require('./runtime-profile.cjs');
 
-const APP_HTML = path.join(__dirname, '..', 'app', 'index.html');
+const APP_ROOT = path.join(__dirname, '..');
+const APP_HTML = path.join(APP_ROOT, 'app', 'index.html');
 const APP_URL = pathToFileURL(APP_HTML).href;
+const BUNDLE_ROOTS = [path.join(APP_ROOT, 'app'), path.join(APP_ROOT, 'assets')];
 const PRELOAD = path.join(__dirname, 'preload.cjs');
 const APP_ICON = process.platform === 'win32' ? path.join(__dirname, '..', 'assets', 'markpad.ico') : path.join(__dirname, '..', 'assets', 'markpad.png');
 const MAX_DOCUMENT_CHARS = 64 * 1024 * 1024;
@@ -18,6 +26,9 @@ const saves = new Map();
 const pendingOpenFiles = [];
 let pendingNewWindows = 0;
 let store;
+let storeReady = Promise.resolve();
+let storeInitialized = false;
+let startupComplete = false;
 let menuTimer;
 let quitting = false;
 
@@ -36,7 +47,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv, workingDirectory) => {
-    if (!store) {
+    if (!startupComplete) {
       const files = fileArguments(argv, workingDirectory);
       pendingOpenFiles.push(...files);
       if (!files.length) pendingNewWindows++;
@@ -44,14 +55,15 @@ if (!app.requestSingleInstanceLock()) {
     }
     // Never route an EXE launch through the Recent-file reuse/focus path.
     guarded(async () => {
+      await storeReady;
       const files = fileArguments(argv, workingDirectory);
-      if (files.length) for (const file of files) await openPath(file);
+      if (files.length) for (const file of files) await openPath(file, null, { allowCreate: true });
       else await newDocument();
     });
   });
   app.on('open-file', (event, file) => {
     event.preventDefault();
-    if (store) guarded(() => openPath(file));
+    if (startupComplete) guarded(async () => { await storeReady; await openPath(file, null, { allowCreate: true }); });
     else pendingOpenFiles.push(file);
   });
   app.whenReady().then(start).catch(error => {
@@ -61,7 +73,7 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' || quitting) app.quit(); });
-app.on('activate', () => { if (store && !windows.size) guarded(newDocument); });
+app.on('activate', () => { if (startupComplete && !windows.size) guarded(newDocument); });
 app.on('before-quit', () => { quitting = true; });
 
 function guarded(action) {
@@ -69,9 +81,11 @@ function guarded(action) {
 }
 
 function fileArguments(argv, workingDirectory = process.cwd()) {
-  return argv.slice(app.isPackaged ? 1 : 2)
-    .filter(value => !value.startsWith('-') && /\.(?:md|markdown|txt)$/i.test(value))
-    .map(value => path.resolve(workingDirectory, value));
+  return resolveCliFileArguments(argv, workingDirectory, {
+    isPackaged: app.isPackaged,
+    appRoot: APP_ROOT,
+    execPath: process.execPath,
+  });
 }
 
 function windowFor(contents) {
@@ -99,6 +113,14 @@ function documentState(record) {
   return { ...store.get(record.id), ...record.identity };
 }
 
+function reusableBlank(reusableRecord, options) {
+  return Boolean(
+    reusableRecord &&
+    canReuseBlankWindow(reusableRecord, documentState(reusableRecord), options) &&
+    isReusableBlankDocument(documentState(reusableRecord))
+  );
+}
+
 function title(record, state) {
   const name = String(state.name || 'Untitled').replace(/[\r\n]/g, ' ').slice(0, 180);
   record.window.setTitle(`${state.dirty ? '* ' : ''}${name} — Markpad`);
@@ -114,12 +136,13 @@ function activeRecord() {
 }
 
 function scheduleMenu() {
-  if (menuTimer) return;
+  if (!storeInitialized || menuTimer) return;
   menuTimer = setTimeout(() => { menuTimer = null; buildMenu(); }, 400);
   menuTimer.unref?.();
 }
 
 function buildMenu() {
+  if (!storeInitialized) return;
   const send = name => () => command(activeRecord(), name);
   const active = activeRecord();
   const recentItems = store.list().slice(0, 15).map(entry => ({
@@ -201,6 +224,7 @@ function buildMenu() {
 
 async function applyTheme(theme) {
   if (!['system', 'light', 'dark'].includes(theme)) throw new Error('Unknown appearance');
+  await storeReady;
   await store.setTheme(theme);
   nativeTheme.themeSource = theme;
   for (const record of windows.values()) record.window.webContents.send('markpad:theme', theme);
@@ -209,27 +233,63 @@ async function applyTheme(theme) {
 }
 
 async function start() {
-  store = await new RecoveryStore(path.join(app.getPath('userData'), 'recovery-v1')).init();
-  nativeTheme.themeSource = store.settings.theme;
   // This is an offline application. Markdown cannot load remote frames, images,
-  // scripts, or trackers; copied links remain ordinary document data.
+  // scripts, UNC/SMB network paths, or arbitrary local files outside the app bundle.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: !/^(file|data|blob|devtools):/.test(details.url) });
+    const allowed = isAllowedRequestUrl(details.url, BUNDLE_ROOTS, { allowDevTools: !app.isPackaged });
+    callback({ cancel: !allowed });
   });
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
+
+  store = new RecoveryStore(path.join(app.getPath('userData'), 'recovery-v1'));
+  store.loadSettingsSync();
+  nativeTheme.themeSource = store.settings.theme;
   registerIPC();
-  buildMenu();
-  const files = [...new Set([...fileArguments(process.argv), ...pendingOpenFiles])];
-  if (files.length) {
-    for (const file of files) {
-      try { await openPath(file); }
-      catch (error) { dialog.showErrorBox('Could not open file', `${file}\n\n${error.message}`); }
+
+  // Overlap parallel recovery directory initialization with initial BrowserWindow creation.
+  storeReady = store.init().then(() => {
+    storeInitialized = true;
+    if (nativeTheme.themeSource !== store.settings.theme) {
+      nativeTheme.themeSource = store.settings.theme;
     }
+    buildMenu();
+    return store;
+  });
+
+  const initialFiles = [...new Set([...fileArguments(process.argv), ...pendingOpenFiles.splice(0)])];
+  const launchHadCliFiles = initialFiles.length > 0;
+  const windowTasks = [];
+
+  if (launchHadCliFiles) {
+    for (const file of initialFiles) {
+      windowTasks.push(
+        openPath(file, null, { allowCreate: true, deferPersist: true }).catch(error => {
+          dialog.showErrorBox('Could not open file', `${file}\n\n${error.message}`);
+        })
+      );
+    }
+    await Promise.all(windowTasks);
   }
-  if (!windows.size) await newDocument();
-  for (let index = 0; index < pendingNewWindows; index++) await newDocument();
-  if (store.warnings.length) {
+
+  if (!windows.size) {
+    await newDocument({ includeCrashedDrafts: !launchHadCliFiles });
+  }
+
+  // Ensure recovery store initialization has completed and drain any queued second-instance launches.
+  await storeReady;
+  startupComplete = true;
+
+  const extraFiles = pendingOpenFiles.splice(0);
+  for (const file of extraFiles) {
+    try { await openPath(file, null, { allowCreate: true }); }
+    catch (error) { dialog.showErrorBox('Could not open file', `${file}\n\n${error.message}`); }
+  }
+  const extraWindows = pendingNewWindows;
+  pendingNewWindows = 0;
+  for (let index = 0; index < extraWindows; index++) await newDocument();
+
+  if (store.warnings.length && activeRecord()?.window) {
     await dialog.showMessageBox(activeRecord().window, {
       type: 'warning', title: 'Recovery notice', message: 'Some recovery records needed attention.',
       detail: store.warnings.join('\n\n'),
@@ -237,7 +297,7 @@ async function start() {
   }
 }
 
-async function createWindow(entry, recovered = false) {
+async function createWindow(entry, recovered = false, { includeCrashedDrafts = false } = {}) {
   const window = new BrowserWindow({
     width: 1120, height: 790, minWidth: 600, minHeight: 420,
     show: false, backgroundColor: nativeTheme.shouldUseDarkColors ? '#18191c' : '#ffffff',
@@ -251,6 +311,7 @@ async function createWindow(entry, recovered = false) {
   });
   const record = {
     id: entry.id, window, recovered, wordWrap: true, closeAllowed: false, closePending: false,
+    loadingFile: false, reusingBlank: false, includeCrashedDrafts: Boolean(includeCrashedDrafts),
     checkpointGeneration: 0, checkpointRequested: 0, closeGeneration: 0,
     closeTimer: null, identity: {}, saveQueue: Promise.resolve(),
   };
@@ -323,6 +384,7 @@ function armCloseTimeout(record) {
     if (response === 0) armCloseTimeout(record);
     else if (response === 1) record.closePending = false;
     else {
+      await storeReady;
       await store.close(record.id);
       record.closeAllowed = true;
       record.window.close();
@@ -331,23 +393,28 @@ function armCloseTimeout(record) {
   record.closeTimer.unref?.();
 }
 
-async function newDocument() {
-  const entry = await store.create();
-  return createWindow(entry);
+async function newDocument({ includeCrashedDrafts = false } = {}) {
+  // Brand-new untouched blank windows skip pre-paint fsync; the first real
+  // checkpoint/edit/save writes atomically with fsync.
+  const entry = store.createDeferred();
+  return createWindow(entry, false, { includeCrashedDrafts });
 }
 
 async function replaceWithNewDocument(record) {
-  if (record.closePending || record.switching) throw new Error('Wait for the current document to finish closing.');
+  if (record.closePending || record.switching || record.loadingFile) {
+    throw new Error('Wait for the current document to finish closing.');
+  }
   record.switching = true;
   const previous = { ...record };
   let entry;
   try {
+    await storeReady;
     await record.saveQueue.catch(() => {});
-    entry = await store.create();
+    entry = store.createDeferred();
     await store.close(previous.id);
     Object.assign(record, {
       id: entry.id, identity: {}, recovered: false, wordWrap: true, calcShown: false, sheetShown: false,
-      checkpointGeneration: 0, checkpointRequested: 0, saveQueue: Promise.resolve(),
+      includeCrashedDrafts: false, checkpointGeneration: 0, checkpointRequested: 0, saveQueue: Promise.resolve(),
     });
     title(record, entry);
     await record.window.loadFile(APP_HTML);
@@ -374,37 +441,87 @@ async function canonicalPath(file) {
   }
 }
 
-async function openPath(file, reusableRecord = null) {
+async function readMarkdownFile(file, { allowCreate = false } = {}) {
   file = await canonicalPath(file);
-  const stat = await fs.stat(file);
+  let stat;
+  try {
+    stat = await fs.stat(file);
+  } catch (error) {
+    if (error.code === 'ENOENT' && allowCreate && isCreatableTextPath(file)) {
+      const parentStat = await fs.stat(path.dirname(file));
+      if (!parentStat.isDirectory()) throw new Error('Choose a regular text file');
+      return {
+        file,
+        markdown: '',
+        identity: { path: file, name: path.basename(file), diskFingerprint: null },
+      };
+    }
+    throw error;
+  }
   if (!stat.isFile()) throw new Error('Choose a regular text file');
   if (stat.size > MAX_DOCUMENT_CHARS) throw new Error('This file exceeds the 64 MB text limit');
   const bytes = await fs.readFile(file);
   if (bytes.length > MAX_DOCUMENT_CHARS) throw new Error('This file exceeds the 64 MB text limit');
   const markdown = decodeMarkdown(bytes);
-  const identity = {
-    path: file, name: path.basename(file),
-    diskFingerprint: { hash: hashText(markdown), size: bytes.length, mtimeMs: stat.mtimeMs },
+  return {
+    file,
+    markdown,
+    identity: {
+      path: file, name: path.basename(file),
+      diskFingerprint: { hash: hashText(markdown), size: bytes.length, mtimeMs: stat.mtimeMs },
+    },
   };
-  // File > Open reuses an *untouched, untitled* editor. Explicit launches,
-  // file associations, and additional files still open independent windows.
-  // The renderer flushes its current document before invoking this dialog,
-  // so the persisted record reflects typing even within the debounce period.
-  if (reusableRecord && !reusableRecord.window.isDestroyed() &&
-      isReusableBlankDocument(documentState(reusableRecord))) {
-    await store.update(reusableRecord.id, {
-      ...identity, markdown, dirty: false, mode: 'formatted', closed: false,
-    });
-    reusableRecord.identity = identity;
-    reusableRecord.recovered = false;
-    title(reusableRecord, { name: identity.name, dirty: false });
-    await reusableRecord.window.loadFile(APP_HTML);
-    if (!reusableRecord.window.isDestroyed()) reusableRecord.window.focus();
-    scheduleMenu();
-    return { id: reusableRecord.id, reused: true };
+}
+
+async function openPath(file, reusableRecord = null, { allowCreate = false, deferPersist = false } = {}) {
+  let lockedBlank = false;
+  if (reusableRecord && reusableBlank(reusableRecord)) {
+    reusableRecord.loadingFile = true;
+    lockedBlank = true;
   }
-  const entry = await store.create({ ...identity, markdown, dirty: false });
-  return createWindow(entry);
+  try {
+    const { markdown, identity } = await readMarkdownFile(file, { allowCreate });
+    if (lockedBlank) await storeReady;
+    // File > Open / drag-and-drop reuses an *untouched, untitled* editor ONLY
+    // if it is STILL untouched after async disk I/O finishes. If the user began
+    // typing or triggered a checkpoint while reading, open a new window instead.
+    if (lockedBlank && reusableBlank(reusableRecord, { ignoreLoadingLock: true })) {
+      reusableRecord.reusingBlank = true;
+      await store.update(reusableRecord.id, {
+        ...identity, markdown, dirty: false, mode: 'formatted', closed: false,
+      });
+      reusableRecord.identity = identity;
+      reusableRecord.recovered = false;
+      reusableRecord.includeCrashedDrafts = false;
+      reusableRecord.checkpointGeneration = 0;
+      reusableRecord.checkpointRequested = 0;
+      title(reusableRecord, { name: identity.name, dirty: false });
+      await reusableRecord.window.loadFile(APP_HTML);
+      if (!reusableRecord.window.isDestroyed()) reusableRecord.window.focus();
+      scheduleMenu();
+      return { id: reusableRecord.id, reused: true };
+    }
+    if (deferPersist) {
+      const entry = store.createDeferred({ ...identity, markdown, dirty: false });
+      const persistTask = storeReady.then(() => store.persist(entry.id)).then(() => scheduleMenu()).catch(() => {});
+      try {
+        return await createWindow(entry);
+      } catch (error) {
+        await persistTask;
+        await store.forget(entry.id).catch(() => {});
+        throw error;
+      }
+    }
+    await storeReady;
+    const entry = await store.create({ ...identity, markdown, dirty: false });
+    scheduleMenu();
+    return createWindow(entry);
+  } finally {
+    if (lockedBlank) {
+      reusableRecord.loadingFile = false;
+      reusableRecord.reusingBlank = false;
+    }
+  }
 }
 
 async function chooseOpen(record) {
@@ -424,6 +541,7 @@ async function chooseOpen(record) {
 }
 
 async function reopen(id) {
+  await storeReady;
   if (typeof id !== 'string') throw new Error('Invalid recent document');
   const existing = [...windows.values()].find(record => record.id === id);
   if (existing) {
@@ -445,13 +563,17 @@ async function reopen(id) {
       // read that could see a different external version in the meantime.
       entry = await store.update(id, {
         markdown, closed: false,
-        diskFingerprint: { hash: hashText(markdown), size: Buffer.byteLength(markdown, 'utf8') },
+        diskFingerprint: { hash: hashText(markdown), size: bytes.length },
       });
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      // The file vanished, but its last content is still recoverable. Do not
-      // silently create/overwrite the original path on Save.
-      entry = await store.update(id, { path: null, dirty: true, closed: false, diskFingerprint: null });
+      if (!entry.diskFingerprint) {
+        entry = await store.update(id, { closed: false });
+      } else {
+        // The file vanished, but its last content is still recoverable. Do not
+        // silently create/overwrite the original path on Save.
+        entry = await store.update(id, { path: null, dirty: true, closed: false, diskFingerprint: null });
+      }
     }
   } else entry = await store.update(id, { closed: false });
   return createWindow(entry, true);
@@ -477,6 +599,7 @@ async function chooseSave(record, entry) {
 }
 
 async function save(record, payload, generationAtRequest) {
+  await storeReady;
   const markdown = markdownPayload(payload);
   let entry = documentState(record);
   let file = payload.saveAs || !entry.path ? await chooseSave(record, entry) : entry.path;
@@ -533,24 +656,54 @@ async function save(record, payload, generationAtRequest) {
 
 function registerIPC() {
   const handle = (name, callback) => ipcMain.handle(`markpad:${name}`, (event, value) => callback(assertSender(event), value));
-  handle('bootstrap', record => {
+  handle('bootstrap', async record => {
+    record.reusingBlank = false;
+    if (record.includeCrashedDrafts) await storeReady;
     const entry = documentState(record);
+    const openIds = new Set([...windows.values()].map(item => item.id));
+    const crashedDrafts = record.includeCrashedDrafts ? store.crashedDrafts(openIds) : [];
     return {
       id: entry.id, name: entry.name, path: entry.path, markdown: entry.markdown,
-      savedBytes: entry.diskFingerprint?.size ?? 0, dirty: entry.dirty, theme: store.settings.theme, recovered: record.recovered, mode: entry.mode || 'formatted',
+      savedBytes: entry.diskFingerprint?.size ?? 0, dirty: entry.dirty, theme: store.settings.theme,
+      recovered: record.recovered, mode: entry.mode || 'formatted', crashedDrafts,
     };
   });
   handle('checkpoint', async (record, payload) => {
     const markdown = markdownPayload(payload);
+    if (record.reusingBlank) {
+      const current = documentState(record);
+      return { updatedAt: current.updatedAt, dirty: current.dirty };
+    }
+    const current = documentState(record);
+    const nextMode = payload.mode === 'raw' ? 'raw' : 'formatted';
+    const nextName = current.path
+      ? path.basename(current.path)
+      : String(payload.name || current.name || 'Untitled').slice(0, 180);
+    // Keep pre-open / clean-close blank flushes zero-I/O and non-mutating so
+    // an untouched blank window remains eligible for File > Open reuse.
+    const untouchedBlankNoop =
+      record.checkpointRequested === 0 &&
+      isReusableBlankDocument(current) &&
+      markdown === '' &&
+      !payload.dirty &&
+      nextName === 'Untitled' &&
+      nextMode === (current.mode || 'formatted');
+    if (untouchedBlankNoop) {
+      record.checkpointGeneration++;
+      return { updatedAt: current.updatedAt, dirty: false };
+    }
     record.checkpointRequested++;
+    await storeReady;
     const patch = currentEntry => {
       // Resolve identity when this queued write actually executes. A Save As
       // may have changed the path since the checkpoint was requested.
       const previous = { ...currentEntry, ...record.identity };
-      const dirty = previous.path ? hashText(markdown) !== previous.diskFingerprint?.hash : markdown.length > 0;
+      const dirty = previous.diskFingerprint
+        ? hashText(markdown) !== previous.diskFingerprint.hash
+        : markdown.length > 0;
       return {
         ...record.identity, markdown, dirty, closed: false,
-        mode: payload.mode === 'raw' ? 'raw' : 'formatted',
+        mode: nextMode,
         name: previous.path ? path.basename(previous.path) : String(payload.name || previous.name || 'Untitled').slice(0, 180),
       };
     };
@@ -578,6 +731,20 @@ function registerIPC() {
     return next;
   });
   handle('open', chooseOpen);
+  handle('open-dropped-path', async (record, filePath) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { ok: false, error: 'Choose a regular text file' };
+    }
+    try {
+      const resolved = await canonicalPath(filePath);
+      const stat = await fs.stat(resolved);
+      if (!stat.isFile()) return { ok: false, error: 'Drop a regular text file to open it in Markpad.' };
+      const opened = await openPath(resolved, record);
+      return { ok: true, id: opened.id, reused: Boolean(opened.reused) };
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) };
+    }
+  });
   handle('new-document', replaceWithNewDocument);
   handle('new-window', () => newDocument());
   handle('panes', (record, value) => {
@@ -586,11 +753,15 @@ function registerIPC() {
     record.sheetShown = value.spreadsheet;
     if (record === activeRecord()) buildMenu();
   });
-  handle('recents', () => store.list());
+  handle('recents', async () => {
+    await storeReady;
+    return store.list();
+  });
   handle('open-recent', (_record, id) => reopen(id));
   handle('remove-recent', async (record, id) => {
+    await storeReady;
     if (typeof id !== 'string') throw new Error('Invalid recent document');
-    const entry = store.get(id);
+    const entry = store.getMetadata(id);
     if (!entry) return { removed: false };
     if ([...windows.values()].some(item => item.id === id)) throw new Error('Close this document before removing it from Recent Files & Drafts');
     const { response } = await dialog.showMessageBox(record.window, {
@@ -633,6 +804,7 @@ function registerIPC() {
     if (!record.closePending) return { closed: false };
     if (record.checkpointGeneration <= record.closeGeneration) throw new Error('Write the latest recovery checkpoint before closing');
     try {
+      await storeReady;
       await record.saveQueue.catch(() => {});
       await store.close(record.id);
     }

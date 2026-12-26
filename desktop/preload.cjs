@@ -1,5 +1,5 @@
 'use strict';
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const invoke = (name, value) => ipcRenderer.invoke(`markpad:${name}`, value);
 contextBridge.exposeInMainWorld('markpad', Object.freeze({
@@ -7,6 +7,20 @@ contextBridge.exposeInMainWorld('markpad', Object.freeze({
   checkpoint: state => invoke('checkpoint', state),
   save: state => invoke('save', state),
   open: () => invoke('open'),
+  openDroppedFile: file => {
+    try {
+      if (!file || !webUtils || typeof webUtils.getPathForFile !== 'function') {
+        return Promise.resolve({ ok: false });
+      }
+      const filePath = webUtils.getPathForFile(file);
+      if (typeof filePath !== 'string' || !filePath.trim()) {
+        return Promise.resolve({ ok: false });
+      }
+      return invoke('open-dropped-path', filePath);
+    } catch {
+      return Promise.resolve({ ok: false });
+    }
+  },
   newDocument: () => invoke('new-document'),
   newWindow: () => invoke('new-window'),
   setPanes: state => invoke('panes', state),
