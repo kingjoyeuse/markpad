@@ -78,7 +78,7 @@ static void wpath_dirname(const wchar_t *path, wchar_t *out, size_t cap) {
 static const wchar_t *wpath_basename(const wchar_t *path) {
     const wchar_t *last = path;
     for (const wchar_t *p = path; *p; p++) {
-        if (*p == L'\\' || *p == L'/') last = p + 1;
+        if (*p == L'\\' || *p == L'/' || *p == L':') last = p + 1;
     }
     return last;
 }
@@ -454,9 +454,13 @@ bool mp_write_utf8_file_atomic(const wchar_t *wpath, const char *text, size_t le
     }
 
     wchar_t tmp_leaf[MP_RECOVERY_MAX_PATH];
-    swprintf(tmp_leaf, MP_RECOVERY_MAX_PATH, L".%ls.markpad-%ls.tmp",
-             base, (const wchar_t *)wuuid);
+    int sw = swprintf(tmp_leaf, MP_RECOVERY_MAX_PATH, L".%ls.markpad-%ls.tmp",
+                      base, (const wchar_t *)wuuid);
     free(wuuid);
+    if (sw < 0 || (size_t)sw >= MP_RECOVERY_MAX_PATH) {
+        set_err(err_buf, err_cap, "Temporary file name too long");
+        return false;
+    }
 
     wchar_t tmp_path[MP_RECOVERY_MAX_PATH];
     if (dir[0]) {
@@ -912,32 +916,53 @@ static void unlink_record_files(const MpRecoveryStore *store, const char *id) {
     if (record_file_wpath(store, id, false, p)) DeleteFileW(p);
 }
 
+static bool rec_json_set_own(MpJson *obj, const char *key, MpJson *val) {
+    if (!val) return false;
+    if (!mp_json_object_set(obj, key, val)) {
+        mp_json_free(val);
+        return false;
+    }
+    return true;
+}
+
 static MpJson *serialize_record_json(const MpRecoveryMeta *meta, const char *markdown, size_t md_len) {
     MpJson *obj = mp_json_new_object();
     if (!obj) return NULL;
-    mp_json_object_set(obj, "version",   mp_json_new_number(1.0));
-    mp_json_object_set(obj, "id",        mp_json_new_string(meta->id, strlen(meta->id)));
-    mp_json_object_set(obj, "name",      mp_json_new_string(meta->name ? meta->name : "Untitled",
-                                                            strlen(meta->name ? meta->name : "Untitled")));
-    mp_json_object_set(obj, "path",      meta->path ? mp_json_new_string(meta->path, strlen(meta->path)) : mp_json_new_null());
-    mp_json_object_set(obj, "dirty",     mp_json_new_bool(meta->dirty));
-    mp_json_object_set(obj, "mode",      mp_json_new_string(meta->mode, strlen(meta->mode)));
-    mp_json_object_set(obj, "createdAt", mp_json_new_string(meta->created_at, strlen(meta->created_at)));
-    mp_json_object_set(obj, "updatedAt", mp_json_new_string(meta->updated_at, strlen(meta->updated_at)));
-    mp_json_object_set(obj, "closed",    mp_json_new_bool(meta->closed));
+    const char *nm = meta->name ? meta->name : "Untitled";
+    const char *ex = meta->excerpt ? meta->excerpt : "";
+    if (!rec_json_set_own(obj, "version",   mp_json_new_number(1.0)) ||
+        !rec_json_set_own(obj, "id",        mp_json_new_string(meta->id, strlen(meta->id))) ||
+        !rec_json_set_own(obj, "name",      mp_json_new_string(nm, strlen(nm))) ||
+        !rec_json_set_own(obj, "path",      meta->path ? mp_json_new_string(meta->path, strlen(meta->path)) : mp_json_new_null()) ||
+        !rec_json_set_own(obj, "dirty",     mp_json_new_bool(meta->dirty)) ||
+        !rec_json_set_own(obj, "mode",      mp_json_new_string(meta->mode, strlen(meta->mode))) ||
+        !rec_json_set_own(obj, "createdAt", mp_json_new_string(meta->created_at, strlen(meta->created_at))) ||
+        !rec_json_set_own(obj, "updatedAt", mp_json_new_string(meta->updated_at, strlen(meta->updated_at))) ||
+        !rec_json_set_own(obj, "closed",    mp_json_new_bool(meta->closed))) {
+        mp_json_free(obj);
+        return NULL;
+    }
     if (meta->has_fingerprint) {
         MpJson *fp = mp_json_new_object();
-        mp_json_object_set(fp, "hash",    mp_json_new_string(meta->disk_fingerprint.hash, strlen(meta->disk_fingerprint.hash)));
-        mp_json_object_set(fp, "size",    mp_json_new_number((double)meta->disk_fingerprint.size));
-        mp_json_object_set(fp, "mtimeMs", mp_json_new_number(meta->disk_fingerprint.mtime_ms));
-        mp_json_object_set(obj, "diskFingerprint", fp);
-    } else {
-        mp_json_object_set(obj, "diskFingerprint", mp_json_new_null());
+        if (!fp ||
+            !rec_json_set_own(fp, "hash",    mp_json_new_string(meta->disk_fingerprint.hash, strlen(meta->disk_fingerprint.hash))) ||
+            !rec_json_set_own(fp, "size",    mp_json_new_number((double)meta->disk_fingerprint.size)) ||
+            !rec_json_set_own(fp, "mtimeMs", mp_json_new_number(meta->disk_fingerprint.mtime_ms)) ||
+            !rec_json_set_own(obj, "diskFingerprint", fp)) {
+            mp_json_free(fp);
+            mp_json_free(obj);
+            return NULL;
+        }
+    } else if (!rec_json_set_own(obj, "diskFingerprint", mp_json_new_null())) {
+        mp_json_free(obj);
+        return NULL;
     }
-    const char *ex = meta->excerpt ? meta->excerpt : "";
-    mp_json_object_set(obj, "excerpt",  mp_json_new_string(ex, strlen(ex)));
-    mp_json_object_set(obj, "size",     mp_json_new_number((double)md_len));
-    mp_json_object_set(obj, "markdown", mp_json_new_string(markdown ? markdown : "", md_len));
+    if (!rec_json_set_own(obj, "excerpt",  mp_json_new_string(ex, strlen(ex))) ||
+        !rec_json_set_own(obj, "size",     mp_json_new_number((double)md_len)) ||
+        !rec_json_set_own(obj, "markdown", mp_json_new_string(markdown ? markdown : "", md_len))) {
+        mp_json_free(obj);
+        return NULL;
+    }
     return obj;
 }
 
@@ -988,13 +1013,15 @@ static bool parse_and_validate_record(const char *json_text, size_t json_len, co
     const MpJson *upd  = mp_json_object_get(j, "updatedAt");
 
     bool valid = ver && ver->type == MP_JSON_NUMBER && ver->u.num == 1.0 &&
-                 id && id->type == MP_JSON_STRING && strcmp(id->u.str.ptr, expected_id) == 0 &&
+                 id && id->type == MP_JSON_STRING && id->u.str.len == 36 &&
+                 strlen(id->u.str.ptr) == id->u.str.len &&
+                 strcmp(id->u.str.ptr, expected_id) == 0 &&
                  is_valid_uuid_str(id->u.str.ptr) &&
                  md && md->type == MP_JSON_STRING &&
-                 name && name->type == MP_JSON_STRING &&
+                 name && name->type == MP_JSON_STRING && strlen(name->u.str.ptr) == name->u.str.len &&
                  drt && drt->type == MP_JSON_BOOL &&
-                 path && (path->type == MP_JSON_NULL || path->type == MP_JSON_STRING) &&
-                 upd && upd->type == MP_JSON_STRING;
+                 path && (path->type == MP_JSON_NULL || (path->type == MP_JSON_STRING && strlen(path->u.str.ptr) == path->u.str.len)) &&
+                 upd && upd->type == MP_JSON_STRING && strlen(upd->u.str.ptr) == upd->u.str.len;
 
     if (!valid) { mp_json_free(j); return false; }
 
@@ -1409,6 +1436,8 @@ bool mp_recovery_persist(MpRecoveryStore *store, const char *id,
         set_err(err_buf, err_cap, "Document recovery record no longer exists");
         return false;
     }
+    char id_copy[40];
+    snprintf(id_copy, sizeof(id_copy), "%s", slot->meta.id);
     if (!slot->persisted) {
         const char *md = slot->markdown ? slot->markdown : "";
         size_t md_len  = slot->markdown ? slot->markdown_len : 0;
@@ -1419,9 +1448,9 @@ bool mp_recovery_persist(MpRecoveryStore *store, const char *id,
         slot->from_bak  = false;
         if (slot->meta.path && !slot->meta.dirty) {
             char *pc = mp_strdup(slot->meta.path);
-            prune_duplicate_clean_paths(store, pc, id);
+            prune_duplicate_clean_paths(store, pc, id_copy);
             free(pc);
-            slot = find_slot(store, id);
+            slot = find_slot(store, id_copy);
         }
         if (slot && slot->meta.closed) {
             free(slot->markdown);
@@ -1429,7 +1458,7 @@ bool mp_recovery_persist(MpRecoveryStore *store, const char *id,
             slot->markdown_len = 0;
         }
     }
-    if (out_entry) return mp_recovery_get(store, id, out_entry, err_buf, err_cap);
+    if (out_entry) return mp_recovery_get(store, id_copy, out_entry, err_buf, err_cap);
     return true;
 }
 
@@ -1555,11 +1584,13 @@ bool mp_recovery_update(MpRecoveryStore *store, const char *id,
     char *out_md_copy = out_entry ? mp_strdup_n(next_md, next_md_len) : NULL;
     free(prev_md);
 
+    char id_copy[40];
+    snprintf(id_copy, sizeof(id_copy), "%s", slot->meta.id);
     if (slot->meta.path && !slot->meta.dirty) {
         char *pc = mp_strdup(slot->meta.path);
-        prune_duplicate_clean_paths(store, pc, id);
+        prune_duplicate_clean_paths(store, pc, id_copy);
         free(pc);
-        slot = find_slot(store, id);
+        slot = find_slot(store, id_copy);
     }
 
     if (out_entry && slot) {

@@ -86,8 +86,14 @@ bool mp_is_live_cell_link(const char *uri, size_t len, const char **out_id, size
     const size_t plen = sizeof(PREFIX) - 1;
     if (!uri || len <= plen) return false;
     if (memcmp(uri, PREFIX, plen) != 0) return false;
+    size_t id_len = len - plen;
+    if (id_len < 1 || id_len > 80) return false;
+    for (size_t i = plen; i < len; i++) {
+        unsigned char c = (unsigned char)uri[i];
+        if (!isalnum(c) && c != '_' && c != '-') return false;
+    }
     if (out_id) *out_id = uri + plen;
-    if (out_id_len) *out_id_len = len - plen;
+    if (out_id_len) *out_id_len = id_len;
     return true;
 }
 
@@ -431,6 +437,11 @@ bool mp_md_needs_raw_preservation(const char *text, size_t len, MpRawReason *out
                             break;
                         }
                         j++;
+                    }
+                    size_t total_rows = 1 + (j - (i + 2));
+                    if (!result && (header_cols > 100000u / total_rows)) {
+                        if (out_reason) *out_reason = MP_RAW_MALFORMED_TABLE;
+                        result = true;
                     }
                     if (result) break;
                     i = j - 1;
@@ -1259,21 +1270,23 @@ bool mp_md_parse(const char *text, size_t len, MpDoc *doc) {
                     body_end++;
                 }
                 size_t total_rows = 1 + (body_end - body_start);
-                MpBlock *blk = doc_push_block(doc, MP_BLK_TABLE);
-                if (!blk) { free(lines); mp_doc_free(doc); return false; }
-                blk->table_cols   = cols;
-                blk->table_rows   = total_rows;
-                blk->table_aligns = (MpTableAlign *)calloc(cols, sizeof(MpTableAlign));
-                blk->table_cells  = (MpTableCell *)calloc(total_rows * cols, sizeof(MpTableCell));
-                if (!blk->table_aligns || !blk->table_cells) { free(lines); mp_doc_free(doc); return false; }
-                parse_table_aligns(lines[i + 1].ptr, lines[i + 1].len, cols, blk->table_aligns);
-                split_table_row_cells(line, l, cols, blk->table_cells);
-                for (size_t r = 0; r < body_end - body_start; r++) {
-                    split_table_row_cells(lines[body_start + r].ptr, lines[body_start + r].len,
-                                          cols, blk->table_cells + (r + 1) * cols);
+                if (cols <= SIZE_MAX / total_rows && total_rows * cols <= 100000u) {
+                    MpBlock *blk = doc_push_block(doc, MP_BLK_TABLE);
+                    if (!blk) { free(lines); mp_doc_free(doc); return false; }
+                    blk->table_cols   = cols;
+                    blk->table_rows   = total_rows;
+                    blk->table_aligns = (MpTableAlign *)calloc(cols, sizeof(MpTableAlign));
+                    blk->table_cells  = (MpTableCell *)calloc(total_rows * cols, sizeof(MpTableCell));
+                    if (!blk->table_aligns || !blk->table_cells) { free(lines); mp_doc_free(doc); return false; }
+                    parse_table_aligns(lines[i + 1].ptr, lines[i + 1].len, cols, blk->table_aligns);
+                    split_table_row_cells(line, l, cols, blk->table_cells);
+                    for (size_t r = 0; r < body_end - body_start; r++) {
+                        split_table_row_cells(lines[body_start + r].ptr, lines[body_start + r].len,
+                                              cols, blk->table_cells + (r + 1) * cols);
+                    }
+                    i = body_end;
+                    continue;
                 }
-                i = body_end;
-                continue;
             }
         }
 
@@ -1370,9 +1383,9 @@ static bool serialize_spans(const MpSpanList *sl, MpBuf *out, bool in_table_cell
         }
         if (sp->kind == MP_SPAN_IMAGE) {
             if (!mp_buf_push_cstr(out, "![") ||
-                !mp_buf_push_bytes(out, sp->text, sp->text_len) ||
+                !mp_buf_push_bytes(out, sp->text ? sp->text : "", sp->text ? sp->text_len : 0) ||
                 !mp_buf_push_cstr(out, "](") ||
-                !mp_buf_push_bytes(out, sp->href ? sp->href : "", sp->href_len)) {
+                !mp_buf_push_bytes(out, sp->href ? sp->href : "", sp->href ? sp->href_len : 0)) {
                 return false;
             }
             if (sp->title && sp->title_len > 0) {
@@ -1385,9 +1398,9 @@ static bool serialize_spans(const MpSpanList *sl, MpBuf *out, bool in_table_cell
         }
         if (sp->kind == MP_SPAN_LINK) {
             if (!mp_buf_push_char(out, '[') ||
-                !mp_buf_push_bytes(out, sp->text, sp->text_len) ||
+                !mp_buf_push_bytes(out, sp->text ? sp->text : "", sp->text ? sp->text_len : 0) ||
                 !mp_buf_push_cstr(out, "](") ||
-                !mp_buf_push_bytes(out, sp->href ? sp->href : "", sp->href_len)) {
+                !mp_buf_push_bytes(out, sp->href ? sp->href : "", sp->href ? sp->href_len : 0)) {
                 return false;
             }
             if (sp->title && sp->title_len > 0) {
@@ -1514,7 +1527,7 @@ bool mp_md_serialize(const MpDoc *doc, MpBuf *out) {
             }
             case MP_BLK_CODE: {
                 const char *ct = blk->code_text ? blk->code_text : "";
-                size_t cl = blk->code_text_len;
+                size_t cl = blk->code_text ? blk->code_text_len : 0;
                 if (blk->fence_char == '\0') {
                     /* 4-space indented code block */
                     size_t p = 0;
@@ -1630,7 +1643,8 @@ bool mp_md_serialize(const MpDoc *doc, MpBuf *out) {
                 break;
             }
             case MP_BLK_HTML_BLOCK: {
-                if (!push_with_eol(out, blk->html_text ? blk->html_text : "", blk->html_text_len, doc->use_crlf)) {
+                if (!push_with_eol(out, blk->html_text ? blk->html_text : "",
+                                   blk->html_text ? blk->html_text_len : 0, doc->use_crlf)) {
                     return false;
                 }
                 break;
@@ -2046,7 +2060,11 @@ static NfaFrag re_parse_char_class(ReParser *p) {
 static NfaFrag nfa_clone_frag(ReParser *p, int orig_start, int orig_end, int count_before, int orig_end_count) {
     NfaFrag empty = { -1, -1 };
     int count = orig_end_count - count_before;
-    if (count <= 0) return empty;
+    if (count <= 0 || orig_start < count_before || orig_end < count_before ||
+        orig_start >= orig_end_count || orig_end >= orig_end_count) {
+        re_error(p, "Invalid regex: nothing to repeat");
+        return empty;
+    }
     if (p->prog->state_count + count > NFA_MAX_STATES) {
         re_error(p, "Invalid regex: repetition too large");
         return empty;
@@ -2174,13 +2192,16 @@ static NfaFrag re_parse_piece(ReParser *p) {
     NfaFrag empty = { -1, -1 };
     int snap = p->prog->state_count;
     bool is_anchor = false;
+    bool quantified = false;
     NfaFrag atom = re_parse_atom(p, &is_anchor);
-    if (p->prog->failed || atom.start < 0) return empty;
+    if (p->prog->failed || atom.start < 0 || atom.end < 0) return empty;
 
     while (p->pos < p->len) {
         char q = p->pat[p->pos];
         if (q == '*' || q == '+' || q == '?') {
             if (is_anchor) { re_error(p, "Invalid regex: cannot quantify anchor"); return empty; }
+            if (quantified) { re_error(p, "Invalid regex: nothing to repeat"); return empty; }
+            quantified = true;
             p->pos++;
             /* Optional lazy modifier '?' (recognized syntactically) */
             bool lazy = false;
@@ -2213,7 +2234,6 @@ static NfaFrag re_parse_piece(ReParser *p) {
                 p->prog->states[atom.end].out1 = sp;
                 atom.end = j;
             }
-            snap = p->prog->state_count;
             continue;
         }
         /* Bounded {m}, {m,}, {m,n} quantifier */
@@ -2238,7 +2258,11 @@ static NfaFrag re_parse_piece(ReParser *p) {
                 }
             }
             if (has_min && p->pos < p->len && p->pat[p->pos] == '}') {
+                if (is_anchor) { re_error(p, "Invalid regex: cannot quantify anchor"); return empty; }
+                if (quantified) { re_error(p, "Invalid regex: nothing to repeat"); return empty; }
+                quantified = true;
                 p->pos++;
+                if (p->pos < p->len && p->pat[p->pos] == '?') p->pos++;
                 if (min_r > 256 || (has_max && max_r > 256) || (has_max && max_r < min_r)) {
                     re_error(p, "Invalid regex: quantifier bounds invalid");
                     return empty;
@@ -2249,14 +2273,14 @@ static NfaFrag re_parse_piece(ReParser *p) {
                 /* Emit min_r copies */
                 for (int k = 0; k < min_r; k++) {
                     NfaFrag copy = (k == 0) ? atom : nfa_clone_frag(p, atom.start, atom.end, snap, orig_end_count);
-                    if (p->prog->failed) return empty;
+                    if (p->prog->failed || copy.start < 0 || copy.end < 0) return empty;
                     if (cur.start < 0) cur = copy;
                     else { p->prog->states[cur.end].out1 = copy.start; cur.end = copy.end; }
                 }
                 if (!has_max) {
                     /* {m,} -> followed by atom* */
                     NfaFrag tail = (min_r == 0) ? atom : nfa_clone_frag(p, atom.start, atom.end, snap, orig_end_count);
-                    if (p->prog->failed) return empty;
+                    if (p->prog->failed || tail.start < 0 || tail.end < 0) return empty;
                     int sp = nfa_emit(p, OP_SPLIT, 0, -1, tail.start, -1);
                     int j  = nfa_emit(p, OP_JMP, 0, -1, -1, -1);
                     if (p->prog->failed) return empty;
@@ -2267,9 +2291,9 @@ static NfaFrag re_parse_piece(ReParser *p) {
                 } else {
                     for (int k = min_r; k < max_r; k++) {
                         NfaFrag copy = (k == 0) ? atom : nfa_clone_frag(p, atom.start, atom.end, snap, orig_end_count);
-                        if (p->prog->failed) return empty;
+                        if (p->prog->failed || copy.start < 0 || copy.end < 0) return empty;
                         NfaFrag opt = re_wrap_optional(p, copy);
-                        if (p->prog->failed) return empty;
+                        if (p->prog->failed || opt.start < 0 || opt.end < 0) return empty;
                         if (cur.start < 0) cur = opt;
                         else { p->prog->states[cur.end].out1 = opt.start; cur.end = opt.end; }
                     }
@@ -2279,7 +2303,6 @@ static NfaFrag re_parse_piece(ReParser *p) {
                     cur.start = cur.end = nop;
                 }
                 atom = cur;
-                snap = p->prog->state_count;
                 continue;
             }
             p->pos = save;
@@ -2409,9 +2432,12 @@ static void nfa_add_closure(const NfaProg *prog, NfaStateSet *set, int start_st,
     }
 }
 
-/* Single-pass O(N * S) PikeVM unanchored leftmost-longest search starting at search_from. */
+/* Single-pass O(N * S) PikeVM unanchored leftmost-longest non-empty search starting at search_from.
+ * Ignores zero-width matches and (when whole_word) non-word-boundary hits in-stream so patterns
+ * like "b*|.*x" or "^|.*x" run in O(N) instead of rescanning quadratically. */
 static bool nfa_search_next(const NfaProg *prog, int start_state,
                             const char *text, size_t text_len, size_t search_from,
+                            bool whole_word, size_t *step_budget,
                             NfaStateSet *cur, NfaStateSet *nxt,
                             size_t *out_start, size_t *out_end) {
     cur->count = 0;
@@ -2425,15 +2451,21 @@ static bool nfa_search_next(const NfaProg *prog, int start_state,
     size_t pos = search_from;
 
     for (;;) {
+        if (step_budget) {
+            if (*step_budget == 0) break;
+            (*step_budget)--;
+        }
         for (int i = 0; i < cur->count; i++) {
             if (prog->states[cur->list[i]].op == OP_MATCH) {
-                if (!matched || cur->starts[i] < best_start ||
-                    (cur->starts[i] == best_start && pos >= best_end)) {
-                    matched    = true;
-                    best_start = cur->starts[i];
-                    best_end   = pos;
+                size_t st_pos = cur->starts[i];
+                if (pos > st_pos && (!whole_word || matches_whole_word(text, text_len, st_pos, pos))) {
+                    if (!matched || st_pos < best_start || (st_pos == best_start && pos >= best_end)) {
+                        matched    = true;
+                        best_start = st_pos;
+                        best_end   = pos;
+                    }
+                    break;
                 }
-                break; /* list is ordered by earliest thread start */
             }
         }
         if (pos >= text_len) break;
@@ -2507,26 +2539,21 @@ bool mp_find_matches(const char *text, size_t text_len,
         }
 
         size_t pos = 0;
-        size_t steps = 0;
-        size_t max_steps = text_len + 16;
-        while (pos <= text_len && steps++ <= max_steps) {
+        size_t step_budget = (text_len <= 2000000u) ? (text_len * 8u + 100000u) : 16100000u;
+        while (pos < text_len && step_budget > 0) {
             size_t m_start = 0, m_end = 0;
-            if (!nfa_search_next(prog, start_state, text, text_len, pos, s1, s2, &m_start, &m_end)) {
+            if (!nfa_search_next(prog, start_state, text, text_len, pos, whole_word,
+                                 &step_budget, s1, s2, &m_start, &m_end)) {
                 break;
             }
-            if (m_end == m_start) {
-                /* Zero-width match: skip highlight & advance by 1 UTF-8 codepoint (matches find-highlight.js) */
+            if (m_end <= m_start) {
                 size_t next = advance_one_cp(text, text_len, m_start);
-                if (next > text_len) break;
+                if (next <= pos || next > text_len) break;
                 pos = next;
                 continue;
             }
-            if (!whole_word || matches_whole_word(text, text_len, m_start, m_end)) {
-                if (!find_push_match(out, m_start, m_end, limit)) break;
-                pos = m_end;
-            } else {
-                pos = advance_one_cp(text, text_len, m_start);
-            }
+            if (!find_push_match(out, m_start, m_end, limit)) break;
+            pos = m_end;
         }
         free(prog); free(s1); free(s2);
         return true;

@@ -159,8 +159,6 @@ static void test_number_literals_and_formatting(void) {
         { "($1,234.50)", -1234.5 },
         { "($5)", -5.0 },
         { "1.2e3", 1200.0 },
-        { "10%", 0.1 },
-        { "8.25%", 0.0825 },
         { "\xE2\x88\x92" "42", -42.0 }
     };
     for (size_t i = 0; i < sizeof(valid)/sizeof(valid[0]); i++) {
@@ -171,7 +169,7 @@ static void test_number_literals_and_formatting(void) {
 
     const char *invalid[] = {
         "1,23,456", "12.34.56", "1$2", "USD 5", "hello", "12 monkeys",
-        "1 23", "Infinity", "NaN", "1e999", "(2)", "$10%", "10%%"
+        "1 23", "Infinity", "NaN", "1e999", "(2)", "10%", "8.25%", "$10%", "10%%"
     };
     for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
         double out = 0.0;
@@ -1268,32 +1266,78 @@ static void test_delimited_table(void) {
     mp_delimited_table_free(&t);
 }
 
+static void test_gate1_regressions(void) {
+    /* P0-3: workbook checksum matches JS codepoint FNV-1a + CRLF normalization */
+    char h1[9], h2[9];
+    const char *u_lf   = "Launch \xF0\x9F\x9A\x80\nLine 2";
+    const char *u_crlf = "Launch \xF0\x9F\x9A\x80\r\nLine 2";
+    mp_workbook_checksum(u_lf, strlen(u_lf), h1);
+    mp_workbook_checksum(u_crlf, strlen(u_crlf), h2);
+    assert(strcmp(h1, h2) == 0);
+
+    /* P1-1: plain cell "10%" stays string "10%", formula "=10%" evaluates to 0.1 */
+    MpWorkbook *wb = mp_workbook_create();
+    const char *sid = wb->active_sheet_id;
+    assert(mp_workbook_set_cell(wb, sid, "A1", "10%", NULL));
+    assert(mp_workbook_set_cell(wb, sid, "A2", "=10%", NULL));
+    assert(mp_workbook_set_cell(wb, sid, "A3", "Launch \xF0\x9F\x9A\x80", NULL));
+    MpVal v1 = mp_workbook_eval_cell(wb, sid, "A1");
+    assert(v1.type == MP_VAL_STRING && strcmp(v1.u.str.ptr, "10%") == 0);
+    mp_val_free(&v1);
+    MpVal v2 = mp_workbook_eval_cell(wb, sid, "A2");
+    assert(v2.type == MP_VAL_NUMBER && approx_eq(v2.u.num, 0.1, 1e-12));
+    mp_val_free(&v2);
+    MpBuf md;
+    mp_buf_init(&md);
+    assert(mp_doc_serialize_workbook("Hello", 5, wb, -1, &md));
+    assert(strstr(md.data, "| 10% |") != NULL);
+    MpDocParseResult parsed;
+    assert(mp_doc_parse_workbook(md.data, md.len, &parsed));
+    assert(parsed.warning == NULL);
+    assert(strcmp(mp_workbook_get_input(parsed.workbook, sid, "A3"), "Launch \xF0\x9F\x9A\x80") == 0);
+    mp_doc_parse_result_free(&parsed);
+    mp_buf_free(&md);
+
+    /* P2-3: back-to-back #markpad-cell-id1#markpad-cell-id2 keeps BOTH linked cells */
+    assert(mp_workbook_set_linked_cell(wb, "id1", sid, "A1", "10%"));
+    assert(mp_workbook_set_linked_cell(wb, "id2", sid, "A2", "0.1"));
+    const char *b2b = "[10%](#markpad-cell-id1)[0.1](#markpad-cell-id2)#markpad-cell-id1#markpad-cell-id2";
+    assert(!mp_prune_orphaned_linked_cells(wb, b2b, strlen(b2b)));
+    assert(wb->linked_count == 2);
+    const char *tight = "#markpad-cell-id1#markpad-cell-id2";
+    assert(!mp_prune_orphaned_linked_cells(wb, tight, strlen(tight)));
+    assert(wb->linked_count == 2);
+    mp_workbook_free(wb);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_number_literals_and_formatting();
-    printf("  [1/12] literals & formatting OK\n");
+    printf("  [1/13] literals & formatting OK\n");
     test_arithmetic_precedence_and_security();
-    printf("  [2/12] arithmetic & security OK\n");
+    printf("  [2/13] arithmetic & security OK\n");
     test_decimal_safe_math();
-    printf("  [3/12] decimal-safe math OK\n");
+    printf("  [3/13] decimal-safe math OK\n");
     test_operator_string_literals();
-    printf("  [4/12] operator string literals OK\n");
+    printf("  [4/13] operator string literals OK\n");
     test_comparisons_and_empty_cells();
-    printf("  [5/12] comparisons & empty cells OK\n");
+    printf("  [5/13] comparisons & empty cells OK\n");
     test_all_excel_functions();
-    printf("  [6/12] 50+ Excel functions OK\n");
+    printf("  [6/13] 50+ Excel functions OK\n");
     test_tarjan_evaluator();
-    printf("  [7/12] Tarjan evaluator OK\n");
+    printf("  [7/13] Tarjan evaluator OK\n");
     test_addresses_refs_and_axis_ops();
-    printf("  [8/12] addresses, refs & axis ops OK\n");
+    printf("  [8/13] addresses, refs & axis ops OK\n");
     test_fences_and_linked_cells();
-    printf("  [9/12] fences & linked cells OK\n");
+    printf("  [9/13] fences & linked cells OK\n");
     test_markdown_workbook_codec();
-    printf("  [10/12] v1/v2 Markdown codec OK\n");
+    printf("  [10/13] v1/v2 Markdown codec OK\n");
     test_calculator_session();
-    printf("  [11/12] calculator session OK\n");
+    printf("  [11/13] calculator session OK\n");
     test_delimited_table();
-    printf("  [12/12] smart CSV/TSV OK\n");
-    printf("test_workbook_calc: ALL 12 SUITES PASSED\n");
+    printf("  [12/13] smart CSV/TSV OK\n");
+    test_gate1_regressions();
+    printf("  [13/13] Gate 1 regressions OK\n");
+    printf("test_workbook_calc: ALL 13 SUITES PASSED\n");
     return 0;
 }

@@ -328,24 +328,19 @@ uint64_t mp_fnv1a64(const void *data, size_t len) {
 }
 
 /* Matches src/core/markdown-workbook.js checksum():
- * FNV-1a 32-bit over UTF-16 code units of input string, formatted as 8 lowercase hex digits. */
+ * Normalize CRLF -> LF, then FNV-1a 32-bit over Unicode codepoints (1 round per codepoint),
+ * formatted as 8 lowercase hex digits. */
 void mp_workbook_checksum(const char *text, size_t len, char out_hex[9]) {
     uint32_t h = 2166136261u;
     size_t pos = 0;
     while (pos < len) {
-        uint32_t cp = mp_utf8_next(text, len, &pos);
-        if (cp < 0x10000) {
-            h ^= cp;
-            h = (uint32_t)(h * 16777619u);
-        } else {
-            uint32_t sub = cp - 0x10000;
-            uint32_t hi = 0xD800 + (sub >> 10);
-            uint32_t lo = 0xDC00 + (sub & 0x3FF);
-            h ^= hi;
-            h = (uint32_t)(h * 16777619u);
-            h ^= lo;
-            h = (uint32_t)(h * 16777619u);
+        if (text[pos] == '\r' && pos + 1 < len && text[pos + 1] == '\n') {
+            pos++;
+            continue;
         }
+        uint32_t cp = mp_utf8_next(text, len, &pos);
+        h ^= cp;
+        h = (uint32_t)(h * 16777619u);
     }
     static const char HEX[] = "0123456789abcdef";
     for (int i = 7; i >= 0; i--) {
@@ -765,6 +760,9 @@ static MpJson *jp_parse_value(JsonParser *p) {
             MpBuf kb;
             mp_buf_init(&kb);
             if (!jp_parse_raw_string(p, &kb)) { mp_buf_free(&kb); mp_json_free(obj); return NULL; }
+            if (kb.len > 0 && memchr(kb.data, '\0', kb.len) != NULL) {
+                mp_buf_free(&kb); mp_json_free(obj); return NULL;
+            }
             jp_ws(p);
             if (p->pos >= p->len || p->s[p->pos] != ':') { mp_buf_free(&kb); mp_json_free(obj); return NULL; }
             p->pos++;
@@ -785,6 +783,7 @@ static MpJson *jp_parse_value(JsonParser *p) {
 
 MpJson *mp_json_parse(const char *text, size_t len) {
     if (!text) return NULL;
+    if (!mp_utf8_validate((const uint8_t *)text, len)) return NULL;
     JsonParser p = { text, len, 0, 0 };
     MpJson *v = jp_parse_value(&p);
     if (!v) return NULL;

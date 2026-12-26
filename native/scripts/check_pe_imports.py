@@ -115,8 +115,11 @@ def main() -> int:
         errs = inspect_pe(exe, 5, 1, check_xp_syms=True)
     elif target == "xp64":
         errs = inspect_pe(exe, 5, 2, check_xp_syms=True)
-    else:
+    elif target == "win7":
         errs = inspect_pe(exe, 6, 1, check_xp_syms=False)
+    else:
+        print(f"Unknown --target '{target}'. Expected one of: xp, xp64, win7.")
+        return 2
     if errs:
         for e in errs:
             print(f"  [FAIL] {e}")

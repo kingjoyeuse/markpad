@@ -431,7 +431,6 @@ bool mp_parse_number_literal(const char *input, size_t len, double *out_val) {
     if (lo == hi || (hi - lo) > 512) return false;
 
     bool negative = false;
-    bool had_currency = false;
 
     /* Accounting parentheses: ($5) -> -5 only when a currency symbol is present. */
     if (cps[lo] == '(' && cps[hi - 1] == ')') {
@@ -455,7 +454,6 @@ bool mp_parse_number_literal(const char *input, size_t len, double *out_val) {
         while (lo < hi && is_ws_cp(cps[lo])) lo++;
     }
     if (lo < hi && mp_is_currency_cp(cps[lo])) {
-        had_currency = true;
         lo++;
         while (lo < hi && is_ws_cp(cps[lo])) lo++;
     }
@@ -465,15 +463,6 @@ bool mp_parse_number_literal(const char *input, size_t len, double *out_val) {
         while (lo < hi && is_ws_cp(cps[lo])) lo++;
     }
     if (lo < hi && mp_is_currency_cp(cps[hi - 1])) {
-        had_currency = true;
-        hi--;
-        while (hi > lo && is_ws_cp(cps[hi - 1])) hi--;
-    }
-
-    /* Optional trailing percent (only when no currency symbol was present, e.g. 10% -> 0.1). */
-    bool is_percent = false;
-    if (!had_currency && lo < hi && cps[hi - 1] == '%') {
-        is_percent = true;
         hi--;
         while (hi > lo && is_ws_cp(cps[hi - 1])) hi--;
     }
@@ -616,7 +605,6 @@ bool mp_parse_number_literal(const char *input, size_t len, double *out_val) {
     double val = strtod(clean, &end);
     if (!end || end != clean + clen || !isfinite(val)) return false;
     if (negative) val = -val;
-    if (is_percent) val /= 100.0;
     if (!isfinite(val)) return false;
     *out_val = (val == 0.0) ? 0.0 : val;
     return true;

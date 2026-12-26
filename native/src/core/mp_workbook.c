@@ -1613,7 +1613,7 @@ bool mp_prune_orphaned_linked_cells(MpWorkbook *wb, const char *body, size_t bod
                     }
                 }
             }
-            i = id_end;
+            if (id_end > i) i = id_end - 1;
         }
     }
 
@@ -1791,21 +1791,32 @@ fail:
     return false;
 }
 
+static bool wb_json_set_own(MpJson *obj, const char *key, MpJson *val) {
+    if (!val) return false;
+    if (!mp_json_object_set(obj, key, val)) {
+        mp_json_free(val);
+        return false;
+    }
+    return true;
+}
+
 static MpJson *workbook_to_json(const MpWorkbook *wb) {
     MpJson *root = mp_json_new_object();
     if (!root) return NULL;
-    if (!mp_json_object_set(root, "version", mp_json_new_number(1.0))) { mp_json_free(root); return NULL; }
+    if (!wb_json_set_own(root, "version", mp_json_new_number(1.0))) { mp_json_free(root); return NULL; }
     MpJson *sheets = mp_json_new_array();
-    if (!sheets || !mp_json_object_set(root, "sheets", sheets)) { mp_json_free(sheets); mp_json_free(root); return NULL; }
+    if (!wb_json_set_own(root, "sheets", sheets)) { mp_json_free(root); return NULL; }
 
     for (size_t i = 0; i < wb->sheet_count; i++) {
         const MpSheet *s = wb->sheets[i];
         MpJson *sj = mp_json_new_object();
         if (!sj) { mp_json_free(root); return NULL; }
-        mp_json_object_set(sj, "id", mp_json_new_string(s->id, strlen(s->id)));
-        mp_json_object_set(sj, "name", mp_json_new_string(s->name, strlen(s->name)));
+        if (!wb_json_set_own(sj, "id", mp_json_new_string(s->id, strlen(s->id))) ||
+            !wb_json_set_own(sj, "name", mp_json_new_string(s->name, strlen(s->name)))) {
+            mp_json_free(sj); mp_json_free(root); return NULL;
+        }
         MpJson *cells = mp_json_new_object();
-        mp_json_object_set(sj, "cells", cells);
+        if (!wb_json_set_own(sj, "cells", cells)) { mp_json_free(sj); mp_json_free(root); return NULL; }
 
         /* Sort cells by (row, col) for deterministic JSON output */
         if (s->cell_count > 0) {
@@ -1823,51 +1834,62 @@ static MpJson *workbook_to_json(const MpWorkbook *wb) {
             if (pc > 1) qsort(pop, pc, sizeof(PopCell), cmp_pop_cell);
             for (size_t k = 0; k < pc; k++) {
                 MpCellSlot *sl = sheet_find_slot(s, pack_cell_key(pop[k].row, pop[k].col));
-                if (sl) mp_json_object_set(cells, pop[k].addr, mp_json_new_string(sl->input, sl->len));
+                if (sl && !wb_json_set_own(cells, pop[k].addr, mp_json_new_string(sl->input, sl->len))) {
+                    free(pop); mp_json_free(sj); mp_json_free(root); return NULL;
+                }
             }
             free(pop);
         }
         if (s->col_width_count > 0) {
             MpJson *cw = mp_json_new_object();
-            mp_json_object_set(sj, "columnWidths", cw);
+            if (!wb_json_set_own(sj, "columnWidths", cw)) { mp_json_free(sj); mp_json_free(root); return NULL; }
             for (size_t j = 0; j < s->col_width_count; j++) {
                 char kbuf[16];
                 snprintf(kbuf, sizeof(kbuf), "%u", (unsigned)s->col_widths[j].index);
-                mp_json_object_set(cw, kbuf, mp_json_new_number(s->col_widths[j].size));
+                if (!wb_json_set_own(cw, kbuf, mp_json_new_number(s->col_widths[j].size))) {
+                    mp_json_free(sj); mp_json_free(root); return NULL;
+                }
             }
         }
         if (s->row_height_count > 0) {
             MpJson *rh = mp_json_new_object();
-            mp_json_object_set(sj, "rowHeights", rh);
+            if (!wb_json_set_own(sj, "rowHeights", rh)) { mp_json_free(sj); mp_json_free(root); return NULL; }
             for (size_t j = 0; j < s->row_height_count; j++) {
                 char kbuf[16];
                 snprintf(kbuf, sizeof(kbuf), "%u", (unsigned)s->row_heights[j].index);
-                mp_json_object_set(rh, kbuf, mp_json_new_number(s->row_heights[j].size));
+                if (!wb_json_set_own(rh, kbuf, mp_json_new_number(s->row_heights[j].size))) {
+                    mp_json_free(sj); mp_json_free(root); return NULL;
+                }
             }
         }
-        if (s->has_default_col_width) {
-            mp_json_object_set(sj, "defaultColumnWidth", mp_json_new_number(s->default_col_width));
+        if (s->has_default_col_width && !wb_json_set_own(sj, "defaultColumnWidth", mp_json_new_number(s->default_col_width))) {
+            mp_json_free(sj); mp_json_free(root); return NULL;
         }
-        if (s->has_default_row_height) {
-            mp_json_object_set(sj, "defaultRowHeight", mp_json_new_number(s->default_row_height));
+        if (s->has_default_row_height && !wb_json_set_own(sj, "defaultRowHeight", mp_json_new_number(s->default_row_height))) {
+            mp_json_free(sj); mp_json_free(root); return NULL;
         }
         if (!mp_json_array_push(sheets, sj)) { mp_json_free(sj); mp_json_free(root); return NULL; }
     }
 
     const char *active = wb->active_sheet_id ? wb->active_sheet_id : (wb->sheet_count ? wb->sheets[0]->id : "");
-    mp_json_object_set(root, "activeSheetId", mp_json_new_string(active, strlen(active)));
+    if (!wb_json_set_own(root, "activeSheetId", mp_json_new_string(active, strlen(active)))) {
+        mp_json_free(root); return NULL;
+    }
 
     if (wb->linked_count > 0) {
         MpJson *lc = mp_json_new_object();
-        mp_json_object_set(root, "linkedCells", lc);
+        if (!wb_json_set_own(root, "linkedCells", lc)) { mp_json_free(root); return NULL; }
         for (size_t i = 0; i < wb->linked_count; i++) {
             const MpLinkedCell *item = &wb->linked_cells[i];
             MpJson *lj = mp_json_new_object();
-            mp_json_object_set(lj, "sheetId", mp_json_new_string(item->sheet_id, strlen(item->sheet_id)));
-            mp_json_object_set(lj, "address", item->address ? mp_json_new_string(item->address, strlen(item->address))
-                                                            : mp_json_new_null());
-            mp_json_object_set(lj, "lastText", mp_json_new_string(item->last_text, strlen(item->last_text)));
-            mp_json_object_set(lc, item->id, lj);
+            if (!lj) { mp_json_free(root); return NULL; }
+            if (!wb_json_set_own(lj, "sheetId", mp_json_new_string(item->sheet_id, strlen(item->sheet_id))) ||
+                !wb_json_set_own(lj, "address", item->address ? mp_json_new_string(item->address, strlen(item->address))
+                                                              : mp_json_new_null()) ||
+                !wb_json_set_own(lj, "lastText", mp_json_new_string(item->last_text, strlen(item->last_text))) ||
+                !wb_json_set_own(lc, item->id, lj)) {
+                mp_json_free(lj); mp_json_free(root); return NULL;
+            }
         }
     }
     return root;
@@ -1904,7 +1926,8 @@ static MpWorkbook *workbook_from_json(const MpJson *val) {
         const MpJson *jid = mp_json_object_get(sj, "id");
         const MpJson *jname = mp_json_object_get(sj, "name");
         const MpJson *jcells = mp_json_object_get(sj, "cells");
-        if (!jid || jid->type != MP_JSON_STRING || jid->u.str.len == 0 || jid->u.str.len > 128) {
+        if (!jid || jid->type != MP_JSON_STRING || jid->u.str.len == 0 || jid->u.str.len > 128 ||
+            strlen(jid->u.str.ptr) != jid->u.str.len) {
             mp_workbook_free(wb); return NULL;
         }
         if (!jname || jname->type != MP_JSON_STRING || jname->u.str.len == 0 || jname->u.str.len > 100) {

@@ -1084,6 +1084,67 @@ static void test_recovery_store(void) {
     printf("  [PASS] test_recovery_store\n");
 }
 
+static void test_gate1_regressions(void) {
+    /* P0-1: chained quantifiers rejected cleanly without heap corruption */
+    const char *bad_q[] = { "a+{2}", "a*{2}", "a?{2}", "a{2}{2}", "a+{0,2}", "a+{1,}", "^{2}", "${1,3}" };
+    MpFindOptions ropts = { false, false, true, 1000 };
+    for (size_t i = 0; i < sizeof(bad_q) / sizeof(bad_q[0]); i++) {
+        MpFindResult r;
+        assert(!mp_find_matches("aaa", 3, bad_q[i], strlen(bad_q[i]), &ropts, &r));
+        assert(r.error[0] != '\0');
+        mp_find_result_free(&r);
+    }
+
+    /* P1-3: O(N) regex search on b*|.*x and ^|.*x over 20 KB */
+    size_t n20k = 20000;
+    char *aaa = (char *)malloc(n20k + 1);
+    assert(aaa != NULL);
+    memset(aaa, 'a', n20k);
+    aaa[n20k] = '\0';
+    LARGE_INTEGER freq, q0, q1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&q0);
+    MpFindResult r1;
+    assert(mp_find_matches(aaa, n20k, "b*|.*x", 6, &ropts, &r1));
+    assert(r1.count == 0);
+    mp_find_result_free(&r1);
+    assert(mp_find_matches(aaa, n20k, "^|.*x", 5, &ropts, &r1));
+    assert(r1.count == 0);
+    mp_find_result_free(&r1);
+    QueryPerformanceCounter(&q1);
+    double dt = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    assert(dt < 250.0);
+    free(aaa);
+
+    /* P0-2: 32-bit wrap / oversized GFM table rejected safely without overflow */
+    MpBuf giant_tbl;
+    mp_buf_init(&giant_tbl);
+    for (size_t c = 0; c < 65536; c++) mp_buf_push_bytes(&giant_tbl, "a|", 2);
+    mp_buf_push_char(&giant_tbl, '\n');
+    for (size_t c = 0; c < 65536; c++) mp_buf_push_bytes(&giant_tbl, "-|", 2);
+    mp_buf_push_char(&giant_tbl, '\n');
+    for (size_t r = 0; r < 65536; r++) mp_buf_push_bytes(&giant_tbl, "a\n", 2);
+    MpRawReason reason = MP_RAW_NONE;
+    assert(mp_md_needs_raw_preservation(giant_tbl.data, giant_tbl.len, &reason));
+    assert(reason == MP_RAW_MALFORMED_TABLE);
+    MpDoc td;
+    assert(mp_md_parse(giant_tbl.data, giant_tbl.len, &td));
+    mp_doc_free(&td);
+    mp_buf_free(&giant_tbl);
+
+    /* P1-2: mp_json_parse rejects invalid/overlong UTF-8 & embedded NUL keys */
+    const char bad_utf8_json[] = "{\"a\":\"\xC0\xAF\"}";
+    assert(mp_json_parse(bad_utf8_json, sizeof(bad_utf8_json) - 1) == NULL);
+    const char bad_nul_key[] = "{\"a\\u0000b\":1}";
+    assert(mp_json_parse(bad_nul_key, sizeof(bad_nul_key) - 1) == NULL);
+
+    /* P2-3: mp_is_live_cell_link enforces ^[A-Za-z0-9_-]{1,80}$ */
+    assert(mp_is_live_cell_link("#markpad-cell-abc_123-Z", 23, NULL, NULL));
+    assert(!mp_is_live_cell_link("#markpad-cell-bad space", 23, NULL, NULL));
+    assert(!mp_is_live_cell_link("#markpad-cell-bad/slash", 23, NULL, NULL));
+    printf("  [PASS] test_gate1_regressions (20KB regex %.2f ms)\n", dt);
+}
+
 int main(void) {
     printf("Running test_markdown_recovery...\n");
     test_fences_and_code_indent();
@@ -1092,6 +1153,7 @@ int main(void) {
     test_stats_find_and_html();
     test_profile_io_and_cli();
     test_recovery_store();
+    test_gate1_regressions();
     printf("test_markdown_recovery: ALL PASSED\n");
     return 0;
 }
