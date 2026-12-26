@@ -5,7 +5,7 @@ import {browserPlatform} from './ui/browser-platform.js';
 import {createWorkbook,createEvaluator} from './core/workbook.js';
 import {createLinkedInsertion,linkedDisplay,rawLinkReplacements,replaceSourceRanges,mapSourceOffset} from './core/linked-cells.js';
 import {serializeDocument,parseDocument} from './core/markdown-workbook.js';
-import {inspectNumericSelection,formatNumber} from './core/numbers.js';
+import {inspectNumericSelection,evaluateCalculatorExpression,formatNumber} from './core/numbers.js';
 import {formatBytes} from './core/file-size.js';
 import {formatRecentTime} from './ui/recent-time.js';
 
@@ -493,11 +493,8 @@ function setPane(which,shown){
   platform.setPanes?.({calculator:calcShown,spreadsheet:sheetShown}).catch(error=>notice(error.message));
   requestAnimationFrame(()=>{updateSidebarPlacement();if(sheetShown)sheet.refresh();});return true;
 }
-// Single calculator evaluation adapter (swapped to evaluateCalculatorExpression
-// from phase3-core after merge for unit conversions and named variables).
 function evalCalcInput(expr,vars){
-  const result=inspectNumericSelection(expr);
-  return {...result,formatted:result.valid?formatNumber(result.value):'',unit:null,assigned:null};
+  return evaluateCalculatorExpression(expr,vars);
 }
 function pushCalcHistory(expression){
   const entry=String(expression??'').trim();
@@ -598,7 +595,7 @@ function updateCalculator(expression,{equal=false}={}){
 }
 function sendToCalculator(){const sel=editor.selection();const result=evalCalcInput(sel.text,calcVars);if(!result.valid){notice('Select a number or a valid numeric equation first.');return;}updateCalculator(sel.text);setPane('calculator',true);const input=$('#calc-expression');input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}
 function insertCalculator(){if(!calcValid){notice('Finish the calculator expression before inserting its result.');return;}editor.insertText(calcFormatted||formatNumber(calcValue));setPane('calculator',true);}
-function evaluateInline(){const sel=editor.selection();const result=inspectNumericSelection(sel.text);if(!result.valid||!result.isEquation){notice('Select a numeric equation to append its result.');return;}editor.insertText(' = '+(result.formatted||formatNumber(result.value)),{append:true});}
+function evaluateInline(){const sel=editor.selection();const result=inspectNumericSelection(sel.text,calcVars);if(!result.valid||!result.isEquation){notice('Select a numeric equation to append its result.');return;}editor.insertText(' = '+(result.formatted||formatNumber(result.value)),{append:true});}
 function sendToSpreadsheet(){const sel=editor.selection();if(!sel.text){notice('Select text or an equation to send to the active cell.');return;}if(!setPane('spreadsheet',true))return;sheet.receiveText(sel.text);sheet.focus();}
 function insertSpreadsheet(){
   if(!syncRawWorkbook()||!sheet.commitEditing())return;

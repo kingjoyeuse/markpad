@@ -4,7 +4,7 @@ import {
   MAX_STORED_CELLS,
 } from '../core/workbook.js';
 import {selectAxis,axisContains,axisCount,axisIndices} from '../core/sheet-selection.js';
-import {AxisGeometry,editWorksheetAxis,cycleReferenceLocks,referenceAtCaret} from '../core/sheet-operations.js';
+import {AxisGeometry,editWorksheetAxis,cycleReferenceLocks,referenceAtCaret,parseDelimitedTable} from '../core/sheet-operations.js';
 import { formatNumber, parseNumberLiteral, inspectNumericSelection, evaluateExpression } from '../core/numbers.js';
 
 const ROW_HEIGHT = 27;
@@ -858,7 +858,7 @@ export class SpreadsheetView {
         const value = JSON.parse(event.clipboardData.getData(CLIPBOARD_TYPE));
         if (value.version === 1 && Array.isArray(value.cells) && Number.isInteger(value.row) && Number.isInteger(value.col)) internal = value;
       } catch { /* Ordinary external clipboard data. */ }
-      const rows = internal ? internal.cells : parseTSV(event.clipboardData.getData('text/plain'));
+      const rows = internal ? internal.cells : parseDelimitedTable(event.clipboardData.getData('text/plain'));
       if (!rows.length || rows.some(row => !Array.isArray(row))) throw new Error('Invalid cell clipboard data.');
       const columns = Math.max(...rows.map(row => row.length));
       if (!columns || rows.length * columns > MAX_BATCH) throw new Error(`Paste up to ${MAX_BATCH.toLocaleString()} cells at once.`);
