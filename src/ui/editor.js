@@ -1,4 +1,4 @@
-import {Editor,InputRule,Node} from '@tiptap/core';
+import {Editor,InputRule,Extension,Node} from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import {Markdown,MarkdownManager} from '@tiptap/markdown';
 import {TableKit} from '@tiptap/extension-table';
@@ -6,13 +6,15 @@ import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import Image from '@tiptap/extension-image';
 import Placeholder from '@tiptap/extension-placeholder';
-import {TextSelection,AllSelection} from '@tiptap/pm/state';
+import {TextSelection,AllSelection,Plugin} from '@tiptap/pm/state';
 import {closeHistory} from '@tiptap/pm/history';
+import {Decoration,DecorationSet} from '@tiptap/pm/view';
 import {ExpandableTables} from './table-editing.js';
 import {LinkedCellEditing} from './linked-cell-editing.js';
 import {cellLinkId,CELL_LINK_PREFIX,linkedDisplay,findRawCellLinks,mapSourceOffset} from '../core/linked-cells.js';
 import {createEvaluator} from '../core/workbook.js';
 import {CodeHighlight} from './code-highlight.js';
+import {FIND_META,findTextMatches,findDocMatches,createFindHighlight} from './find-highlight.js';
 import {mapDocumentPositions} from './source-position.js';
 import {htmlSourceExtensions} from './html-source.js';
 import {configureMarkdownTabs,computeCodeEnter,computeCodeClosingOutdent,computeCodeTab,findRawCodeFence} from '../core/code-indent.js';
@@ -40,6 +42,7 @@ const MarkpadTaskItem=TaskItem.extend({
 
 const MarkpadStarterKit=createMarkpadStarterKit(StarterKit);
 const SafeImage=createSafeImage(Image);
+const FindHighlight=createFindHighlight({Extension,Plugin,Decoration,DecorationSet});
 
 function detectCRLF(text){
   const s=String(text??'');
@@ -51,7 +54,7 @@ export class DocumentEditor {
     this.onChange=onChange;this.onSelection=onSelection;this.onMode=onMode;
     this.richElement=document.querySelector('#rich-editor');this.raw=document.querySelector('#raw-editor');
     this.mode='formatted';this.originalSource='';this.richChanged=false;this.loading=false;this.rawUndo=[];this.rawRedo=[];
-    this.hasBOM=false;this.useCRLF=false;this.serializedDoc=null;this.serializedBody='';
+    this.hasBOM=false;this.useCRLF=false;this.serializedDoc=null;this.serializedBody='';this.hasFindHighlights=false;
     configureMarkdownTabs(MarkdownManager);
     configureMarkdownEscapes(MarkdownManager);
     this.editor=new Editor({element:this.richElement,extensions:[
@@ -59,7 +62,7 @@ export class DocumentEditor {
       Markdown.configure({markedOptions:{gfm:true},indentation:{style:'space',size:2}}),
       TableKit.configure({table:{resizable:false}}),TaskList,MarkpadTaskItem.configure({nested:true}),
       ...htmlSourceExtensions(Node,MarkdownManager),
-      SafeImage,ExpandableTables,LinkedCellEditing,CodeHighlight.configure({copyText}),Placeholder.configure({placeholder:'Start writing…'})
+      SafeImage,ExpandableTables,LinkedCellEditing,CodeHighlight.configure({copyText}),FindHighlight,Placeholder.configure({placeholder:'Start writing…'})
     ],content:'',contentType:'markdown',editorProps:{
       attributes:{'aria-label':'Formatted Markdown editor','role':'textbox','aria-multiline':'true',spellcheck:'true'},
       transformPastedHTML:html=>normalizeVscodePastedHTML(html),
@@ -412,7 +415,35 @@ export class DocumentEditor {
     }
     return changed;
   }
-  selectRange(from,to){if(this.mode==='raw'){this.raw.focus();this.raw.setSelectionRange(from,to);let line=1;const val=this.raw.value;for(let i=0;i<from&&i<val.length;i++)if(val.charCodeAt(i)===10)line++;this.raw.scrollTop=Math.max(0,(line-4)*24);}else{this.editor.view.dispatch(this.editor.state.tr.setSelection(TextSelection.create(this.editor.state.doc,from,to)).scrollIntoView());this.editor.commands.focus();}this.onSelection?.();}
+  selectRange(from,to,{focus=true,scrollSmooth=false}={}){
+    if(this.mode==='raw'){
+      if(focus)this.raw.focus({preventScroll:true});
+      this.raw.setSelectionRange(from,to);
+      let line=1;const val=this.raw.value;
+      for(let i=0;i<from&&i<val.length;i++)if(val.charCodeAt(i)===10)line++;
+      const lineH=parseFloat(getComputedStyle(this.raw).lineHeight)||24;
+      const target=Math.max(0,(line-1)*lineH-this.raw.clientHeight*0.35);
+      if(scrollSmooth&&typeof this.raw.scrollTo==='function')this.raw.scrollTo({top:target,behavior:'smooth'});
+      else this.raw.scrollTop=target;
+    }else{
+      const tr=this.editor.state.tr.setSelection(TextSelection.create(this.editor.state.doc,from,to));
+      if(!scrollSmooth)tr.scrollIntoView();
+      this.editor.view.dispatch(tr);
+      if(scrollSmooth){
+        try{
+          const coords=this.editor.view.coordsAtPos(from);
+          const container=this.richElement,box=container.getBoundingClientRect();
+          if(coords.top<box.top+48||coords.bottom>box.bottom-48){
+            const target=Math.max(0,container.scrollTop+coords.top-box.top-container.clientHeight*0.38);
+            if(typeof container.scrollTo==='function')container.scrollTo({top:target,behavior:'smooth'});
+            else container.scrollTop=target;
+          }
+        }catch{this.editor.view.dispatch(this.editor.state.tr.scrollIntoView());}
+      }
+      if(focus)this.editor.commands.focus();
+    }
+    this.onSelection?.();
+  }
   selectAll(){if(this.mode==='raw'){this.raw.focus();this.raw.select();}else this.editor.chain().focus().selectAll().run();}
   linkRanges(){
     if(this.mode!=='formatted')return [];
@@ -508,7 +539,23 @@ export class DocumentEditor {
   active(kind){return this.mode==='formatted'&&this.editor.isActive(kind);}
   activeBlock(){for(let i=1;i<=3;i++)if(this.editor.isActive('heading',{level:i}))return'h'+i;return'paragraph';}
   getText(){return this.mode==='raw'?this.raw.value:this.editor.getText();}
-  findMatches(query){if(!query)return[];const matches=[];const needle=query.toLocaleLowerCase();if(this.mode==='raw'){const text=this.raw.value.toLocaleLowerCase();let pos=0;while((pos=text.indexOf(needle,pos))!==-1){matches.push({from:pos,to:pos+query.length});pos+=Math.max(1,query.length);}return matches;}this.editor.state.doc.descendants((node,pos)=>{if(node.isText){let at=0;const text=node.text.toLocaleLowerCase();while((at=text.indexOf(needle,at))!==-1){matches.push({from:pos+at,to:pos+at+query.length});at+=Math.max(1,query.length);}}});return matches;}
+  findMatches(query,options={}){
+    if(!query)return[];
+    return this.mode==='raw'
+      ?findTextMatches(this.raw.value,query,options)
+      :findDocMatches(this.editor.state.doc,query,options);
+  }
+  setFindHighlight(matches=[],currentIndex=-1){
+    if(!this.editor?.view)return;
+    const list=this.mode==='formatted'&&Array.isArray(matches)?matches:[];
+    if(!list.length&&!this.hasFindHighlights)return;
+    this.hasFindHighlights=list.length>0;
+    this.editor.view.dispatch(
+      this.editor.state.tr
+        .setMeta(FIND_META,{matches:list,currentIndex:list.length?currentIndex:-1})
+        .setMeta('addToHistory',false)
+    );
+  }
   replaceMatches(matches,value){if(this.mode==='raw'){this.recordRawUndo();let text=this.raw.value;for(const m of [...matches].reverse())text=text.slice(0,m.from)+value+text.slice(m.to);this.raw.value=text;this.onChange?.();return;}let tr=this.editor.state.tr;for(const m of [...matches].reverse())tr=tr.insertText(value,m.from,m.to);this.editor.view.dispatch(tr);}
 }
 

@@ -31,14 +31,15 @@
     <span class="toolbar-spacer"></span>
     <button id="mode-toggle" title="Switch formatted / raw (Ctrl+Tab)" aria-label="Switch formatted and raw modes"><span id="mode-icon">¶</span><span id="mode-label">Formatted</span><span class="mode-key">Ctrl+Tab</span></button>
   </div>
-  <div id="find-bar" hidden><input id="find-input" placeholder="Find in document" aria-label="Find text"><input id="replace-input" hidden placeholder="Replace with" aria-label="Replacement text"><span id="find-count"></span><button id="find-prev" title="Previous match">↑</button><button id="find-next" title="Next match">↓</button><button id="replace-one" hidden>Replace</button><button id="replace-all" hidden>All</button><button id="find-close" title="Close find">×</button></div>
+  <div id="find-bar" hidden><input id="find-input" placeholder="Find in document" aria-label="Find text"><button id="find-case" class="find-toggle" type="button" aria-pressed="false" aria-label="Match case" title="Match case">Aa</button><button id="find-word" class="find-toggle" type="button" aria-pressed="false" aria-label="Whole word" title="Whole word">W</button><button id="find-regex" class="find-toggle" type="button" aria-pressed="false" aria-label="Regular expression" title="Regular expression">.*</button><input id="replace-input" hidden placeholder="Replace with" aria-label="Replacement text"><span id="find-count" aria-live="polite"></span><button id="find-prev" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button><button id="find-next" type="button" title="Next match (Enter)" aria-label="Next match">↓</button><button id="replace-one" type="button" hidden>Replace</button><button id="replace-all" type="button" hidden>All</button><button id="find-close" type="button" title="Close find (Esc)" aria-label="Close find">×</button></div>
   <main id="workspace" data-tab-layout="independent-v2" data-panels="none">
     <section id="document-pane" aria-label="Document"><div id="rich-editor"></div><textarea id="raw-editor" aria-label="Raw Markdown editor" spellcheck="false" hidden></textarea><div id="document-alert" hidden></div></section>
     <div id="sidebar-resizer" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" tabindex="0" hidden></div>
     <aside id="sidebar" aria-label="Calculation tools" hidden>
       <section id="calculator" class="panel" aria-label="Calculator" hidden>
         <input id="calc-expression" aria-label="Calculator expression" autocomplete="off" spellcheck="false" placeholder="Enter a calculation">
-        <output id="calc-result" aria-live="polite">0</output><div id="calc-error" role="status"></div>
+        <div class="calc-result-row"><button id="calc-copy" type="button" aria-label="Copy calculator result" title="Copy result">⧉</button><output id="calc-result" aria-live="polite" title="Click to copy result">0</output></div><div id="calc-error" role="status"></div>
+        <div id="calc-vars" aria-label="Calculator variables" hidden></div>
         <div id="calc-keys"></div>
         <button id="calc-insert" class="insert-button" title="Insert value (Alt+Shift+Left / Alt+Shift+keypad Enter)">← Insert result <span>Alt+Shift+←</span></button>
       </section>

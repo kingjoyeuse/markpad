@@ -11,14 +11,18 @@ import {formatRecentTime} from './ui/recent-time.js';
 
 const $=selector=>document.querySelector(selector);
 const WORKER_FORMAT_THRESHOLD=65536;
+const VERY_LARGE_FORMATTED_THRESHOLD=500_000;
 const GIANT_RAW_THRESHOLD=3_000_000;
+const MAX_CALC_HISTORY=50;
 
 let toastTimer;
 function notice(message,duration=4500){$('#toast').textContent=message;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,duration);}
 const native=Boolean(window.markpad);
 const platform=window.markpad||browserPlatform(notice);
 let editor,sheet,session,workbook=createWorkbook(),savedSource='',dirty=false,checkpointTimer,checkpointMaxTimer,statusTimer,closing=false,saving=false;
-let calcShown=false,sheetShown=false,theme='system',calcValue=0,calcValid=true,calcAfterEquals=false,replacing=false;
+let calcShown=false,sheetShown=false,theme='system',calcValue=0,calcFormatted='0',calcValid=true,calcAfterEquals=false,replacing=false;
+let calcHistory=[],calcHistoryIndex=-1,calcHistoryDraft='';
+const calcVars=Object.create(null);
 let checkpointQueue=Promise.resolve(),lastFocus='document',loaded=false,rawChangedSinceSync=false;
 let savedBytes=0,sizeTimer,formatWorker=null,formatGeneration=0,formatTimer,formatPending=false,lastEditAt=0,composing=false;
 let fastTextBodyOnly=false,insertingLinkedCell=false,lastScrollbarWidth=-1,sidebarPlacementPending=false;
@@ -80,9 +84,15 @@ function serializeWithWorkbook(body,wb=workbook,{forceLF=false}={}){
   }
   return appendix?text+appendix:text;
 }
+function findLastWorkbookStart(text){
+  return Math.max(
+    text.lastIndexOf('<!-- markpad:workbook:v2:start -->'),
+    text.lastIndexOf('<!-- markpad:workbook:v1:start -->'),
+  );
+}
 function rememberRawWorkbookTail(rawText){
   const text=String(rawText??'');
-  const idx=text.lastIndexOf('<!-- markpad:workbook:v');
+  const idx=findLastWorkbookStart(text);
   if(idx<0||(idx>0&&text.charCodeAt(idx-1)!==10)){lastRawWorkbookTail='';lastRawSeparator='';return;}
   const tail=text.slice(idx);
   if(!/^<!-- markpad:workbook:v([12]):start -->\r?(?:\n|$)/.test(tail)){lastRawWorkbookTail='';lastRawSeparator='';return;}
@@ -96,7 +106,7 @@ function rememberRawWorkbookTail(rawText){
 }
 function fastSplitRawBody(rawText){
   const text=String(rawText??'');
-  const idx=text.lastIndexOf('<!-- markpad:workbook:v');
+  const idx=findLastWorkbookStart(text);
   if(idx<0)return lastRawWorkbookTail===''?{unchanged:true,body:text}:{unchanged:false};
   if(idx>0&&text.charCodeAt(idx-1)!==10)return lastRawWorkbookTail===''?{unchanged:true,body:text}:{unchanged:false};
   const tail=text.slice(idx);
@@ -169,9 +179,13 @@ function isLargeDoc(){
   if(editor.mode==='raw')return editor.raw.value.length>WORKER_FORMAT_THRESHOLD;
   return editor.editor.state.doc.content.size>WORKER_FORMAT_THRESHOLD;
 }
+function isVeryLargeFormatted(){
+  return Boolean(editor?.mode==='formatted'&&editor.editor.state.doc.content.size>VERY_LARGE_FORMATTED_THRESHOLD);
+}
 function sizeStatus({immediate=false}={}){
   clearTimeout(sizeTimer);
-  const delay=immediate?0:(editor?.mode==='formatted'&&isLargeDoc()&&editor.richChanged&&editor.serializedDoc!==editor.editor.state.doc?750:160);
+  const needsBigSerialize=editor?.mode==='formatted'&&isLargeDoc()&&editor.richChanged&&editor.serializedDoc!==editor.editor.state.doc;
+  const delay=immediate?0:(needsBigSerialize?(isVeryLargeFormatted()?1800:750):160);
   sizeTimer=setTimeout(()=>{
     if(!editor)return;
     try{
@@ -235,7 +249,7 @@ function queueFormatting(delay=100){
             fastTextBodyOnly=false;
             giantRawBanner=false;
             editor.switchMode('formatted',{body:bodyForWorker,json:data.doc,preserveFocus:true});
-            formatPending=false;$('#format-state').hidden=true;updateModeLabel();renderDocumentAlert();status();sizeStatus();scheduleSidebarPlacement();
+            formatPending=false;$('#format-state').hidden=true;updateModeLabel();if(!$('#find-bar').hidden)refreshFind();renderDocumentAlert();status();sizeStatus();scheduleSidebarPlacement();
             window.markpadLoadTiming={...(window.markpadLoadTiming||{}),parseMs:data.parseMs,hydrateMs:performance.now()-start,formattedMs:performance.now()};
           }catch(error){cancelFormatting();notice('Keeping the original text in Raw mode: '+error.message,6500);}
         };requestAnimationFrame(promote);
@@ -248,7 +262,7 @@ function beginFormatting(bodySource,{keepSelection=false}={}){
   formatPending=true;fastTextBodyOnly=true;giantRawBanner=false;renderDocumentAlert();
   editor.showFastText(bodySource,{keepSelection});updateModeLabel();queueFormatting();
 }
-function editChanged(){syncDocumentCellEdits();lastEditAt=performance.now();if(formatPending)queueFormatting(500);sizeStatus();if(!isLargeDoc()||lastScrollbarWidth<=0)scheduleSidebarPlacement();if(!loaded)return;dirty=true;refreshTitle();$('#document-state').textContent='Saving draft…';clearTimeout(checkpointTimer);checkpointTimer=setTimeout(()=>checkpoint().catch(reportCheckpointFailure),350);if(!checkpointMaxTimer)checkpointMaxTimer=setTimeout(()=>checkpoint().catch(reportCheckpointFailure),2000);status();}
+function editChanged(){syncDocumentCellEdits();lastEditAt=performance.now();if(formatPending)queueFormatting(500);sizeStatus();if(!isLargeDoc()||lastScrollbarWidth<=0)scheduleSidebarPlacement();if(!loaded)return;dirty=true;refreshTitle();$('#document-state').textContent='Saving draft…';const veryLarge=isVeryLargeFormatted();clearTimeout(checkpointTimer);checkpointTimer=setTimeout(()=>checkpoint().catch(reportCheckpointFailure),veryLarge?900:350);if(!checkpointMaxTimer)checkpointMaxTimer=setTimeout(()=>checkpoint().catch(reportCheckpointFailure),veryLarge?6000:2000);status();}
 function reportCheckpointFailure(error){$('#document-state').textContent='Draft not backed up';notice('Could not preserve this draft: '+error.message,9000);}
 // A link is an ordinary editable Markdown label; the workbook owns its target.
 // Only explicit registered IDs synchronize. No regex replacement of arbitrary
@@ -450,7 +464,7 @@ function toggleMode(){
       if(parsed.body.length>WORKER_FORMAT_THRESHOLD){beginFormatting(parsed.body,{keepSelection:true});return;}
       giantRawBanner=false;editor.switchMode('formatted',{body:parsed.body});showDocumentWarnings(parsed.warnings);
     }
-    updateModeLabel();scheduleSidebarPlacement();checkpoint().catch(reportCheckpointFailure);status();
+    updateModeLabel();if(!$('#find-bar').hidden)refreshFind();else editor.setFindHighlight([],-1);scheduleSidebarPlacement();checkpoint().catch(reportCheckpointFailure);status();
   }catch(error){
     notice('Could not switch mode: '+error.message,6500);
   }
@@ -479,16 +493,112 @@ function setPane(which,shown){
   platform.setPanes?.({calculator:calcShown,spreadsheet:sheetShown}).catch(error=>notice(error.message));
   requestAnimationFrame(()=>{updateSidebarPlacement();if(sheetShown)sheet.refresh();});return true;
 }
+// Single calculator evaluation adapter (swapped to evaluateCalculatorExpression
+// from phase3-core after merge for unit conversions and named variables).
+function evalCalcInput(expr,vars){
+  const result=inspectNumericSelection(expr);
+  return {...result,formatted:result.valid?formatNumber(result.value):'',unit:null,assigned:null};
+}
+function pushCalcHistory(expression){
+  const entry=String(expression??'').trim();
+  if(!entry)return;
+  if(calcHistory.at(-1)!==entry){
+    calcHistory.push(entry);
+    if(calcHistory.length>MAX_CALC_HISTORY)calcHistory.shift();
+  }
+  calcHistoryIndex=-1;
+  calcHistoryDraft='';
+}
+function recallCalcHistory(direction,input){
+  if(!calcHistory.length)return false;
+  if(direction<0){
+    if(calcHistoryIndex===-1){calcHistoryDraft=input.value;calcHistoryIndex=calcHistory.length-1;}
+    else if(calcHistoryIndex>0)calcHistoryIndex--;
+  }else{
+    if(calcHistoryIndex===-1)return false;
+    if(calcHistoryIndex<calcHistory.length-1)calcHistoryIndex++;
+    else{
+      calcHistoryIndex=-1;
+      const draft=calcHistoryDraft;
+      calcAfterEquals=false;
+      updateCalculator(draft);
+      input.setSelectionRange(draft.length,draft.length);
+      return true;
+    }
+  }
+  const entry=calcHistory[calcHistoryIndex];
+  calcAfterEquals=false;
+  updateCalculator(entry);
+  input.setSelectionRange(entry.length,entry.length);
+  return true;
+}
+function insertCalcVariable(name){
+  const input=$('#calc-expression');
+  if(!input)return;
+  let value=input.value,start=input.selectionStart??value.length,end=input.selectionEnd??value.length;
+  if(calcAfterEquals){value='';start=0;end=0;}
+  const next=value.slice(0,start)+name+value.slice(end);
+  const caret=start+name.length;
+  calcAfterEquals=false;calcHistoryIndex=-1;
+  updateCalculator(next);
+  input.focus({preventScroll:true});
+  input.setSelectionRange(caret,caret);
+}
+function renderCalcVars(){
+  const strip=$('#calc-vars');
+  if(!strip)return;
+  const keys=Object.keys(calcVars);
+  if(!keys.length){strip.replaceChildren();strip.hidden=true;return;}
+  const ordered=keys.includes('ans')?['ans',...keys.filter(k=>k!=='ans')]:keys;
+  const frag=document.createDocumentFragment();
+  for(const name of ordered){
+    const chip=document.createElement('button');
+    chip.type='button';chip.className='calc-var-chip';
+    const val=formatNumber(calcVars[name]);
+    chip.textContent=`${name} = ${val}`;
+    chip.title=`Insert variable ${name} (${val})`;
+    chip.onmousedown=event=>event.preventDefault();
+    chip.onclick=()=>insertCalcVariable(name);
+    frag.append(chip);
+  }
+  strip.replaceChildren(frag);
+  strip.hidden=false;
+}
+async function copyCalcResult(){
+  if(!calcValid)return;
+  const text=$('#calc-result')?.textContent?.trim();
+  if(!text)return;
+  try{
+    await(platform.writeClipboard?platform.writeClipboard(text):navigator.clipboard.writeText(text));
+    notice(`Copied ${text}`,1600);
+  }catch(error){notice('Could not copy result: '+error.message);}
+}
 function updateCalculator(expression,{equal=false}={}){
-  $('#calc-expression').value=expression;const result=inspectNumericSelection(expression||'0');calcValid=result.valid;
+  const trimmed=String(expression??'').trim();
+  $('#calc-expression').value=expression;
+  const result=evalCalcInput(trimmed||'0',calcVars);
+  calcValid=Boolean(result.valid);
   $('#calc-error').textContent=result.valid?'':result.error||'Enter a valid number or expression.';
   $('#calc-insert').disabled=!result.valid;
-  if(result.valid){calcValue=result.value;$('#calc-result').textContent=formatNumber(result.value);if(equal)calcAfterEquals=true;}
+  if(result.valid){
+    calcValue=result.value;
+    calcFormatted=result.formatted||formatNumber(result.value);
+    $('#calc-result').textContent=calcFormatted;
+    if(equal){
+      calcAfterEquals=true;
+      if(trimmed){
+        pushCalcHistory(trimmed);
+        calcVars.ans=result.value;
+        if(result.assigned?.name)calcVars[result.assigned.name]=result.assigned.value;
+        renderCalcVars();
+      }
+    }
+  }
   return result;
 }
-function sendToCalculator(){const sel=editor.selection();const result=inspectNumericSelection(sel.text);if(!result.valid){notice('Select a number or a valid numeric equation first.');return;}updateCalculator(sel.text);setPane('calculator',true);const input=$('#calc-expression');input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}
-function insertCalculator(){if(!calcValid){notice('Finish the calculator expression before inserting its result.');return;}editor.insertText(formatNumber(calcValue));setPane('calculator',true);}
-function evaluateInline(){const sel=editor.selection();const result=inspectNumericSelection(sel.text);if(!result.valid||!result.isEquation){notice('Select a numeric equation to append its result.');return;}editor.insertText(' = '+formatNumber(result.value),{append:true});}
+function sendToCalculator(){const sel=editor.selection();const result=evalCalcInput(sel.text,calcVars);if(!result.valid){notice('Select a number or a valid numeric equation first.');return;}updateCalculator(sel.text);setPane('calculator',true);const input=$('#calc-expression');input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}
+function insertCalculator(){if(!calcValid){notice('Finish the calculator expression before inserting its result.');return;}editor.insertText(calcFormatted||formatNumber(calcValue));setPane('calculator',true);}
+function evaluateInline(){const sel=editor.selection();const result=inspectNumericSelection(sel.text);if(!result.valid||!result.isEquation){notice('Select a numeric equation to append its result.');return;}editor.insertText(' = '+(result.formatted||formatNumber(result.value)),{append:true});}
 function sendToSpreadsheet(){const sel=editor.selection();if(!sel.text){notice('Select text or an equation to send to the active cell.');return;}if(!setPane('spreadsheet',true))return;sheet.receiveText(sel.text);sheet.focus();}
 function insertSpreadsheet(){
   if(!syncRawWorkbook()||!sheet.commitEditing())return;
@@ -603,17 +713,108 @@ async function showRecents(){
   });
 }
 function help(){modal('Markpad · tables-links-logo-2026-11-09',body=>{
-  const headings=[['Editor',[['Ctrl+Tab','Switch formatted / raw'],['Ctrl+N','New Markpad in this window'],['Ctrl+Shift+N','New Markpad Window'],['Ctrl+O','Open file'],['Ctrl+S / Ctrl+Shift+S','Save / Save As'],['Ctrl+B / I / U / K','Bold / Italic / Underline / Link'],['Ctrl+E / Ctrl+Shift+C','Inline code / Code block'],['Ctrl+Shift+7 / 8 / 9','Numbered list / Bulleted list / Quote'],['Ctrl+Alt+1 / 2 / 3','Heading 1 / 2 / 3'],['Ctrl+Shift+X','Strikethrough'],['Ctrl+mouse wheel','Zoom in / out'],['Ctrl+F / H','Find / Replace']]],['Calculator · Alt+Shift',[['Alt+Shift+Right','Send selected number or equation to calculator'],['Alt+Shift+Left / keypad Enter','Insert calculator result in document'],['Alt+Shift+Up / Down','Show / Hide calculator']]],['Spreadsheet · Alt+Ctrl',[['Alt+Ctrl+Right','Send selection to active cell'],['Alt+Ctrl+Left / keypad Enter','Insert selected cells as linked text / a linked table'],['Alt+Ctrl+Up / Down','Show / Hide spreadsheet'],['F2 / Escape','Edit cell / Cancel edit'],['Ctrl+D / R','Fill down / right'],['Ctrl+PageUp / PageDown','Switch worksheet'],['Ctrl / Shift + header click','Toggle individual / select consecutive rows or columns'],['Double-click a header edge','Auto-fit that row/column or the selected headers'],['Drag left of A / above 1','Set all column widths / all row heights']]],['Inline calculation',[['Alt+Ctrl+Shift+Right','Append “ = result” after selected equation']]]];
+  const headings=[['Editor',[['Ctrl+Tab','Switch formatted / raw'],['Ctrl+N','New Markpad in this window'],['Ctrl+Shift+N','New Markpad Window'],['Ctrl+O','Open file'],['Ctrl+S / Ctrl+Shift+S','Save / Save As'],['Ctrl+B / I / U / K','Bold / Italic / Underline / Link'],['Ctrl+E / Ctrl+Shift+C','Inline code / Code block'],['Ctrl+Shift+7 / 8 / 9','Numbered list / Bulleted list / Quote'],['Ctrl+Alt+1 / 2 / 3','Heading 1 / 2 / 3'],['Ctrl+Shift+X','Strikethrough'],['Ctrl+mouse wheel','Zoom in / out'],['Ctrl+F / H','Find / Replace (toggle Aa case, W whole word, .* regex; Esc closes)']]],['Calculator · Alt+Shift',[['Alt+Shift+Right','Send selected number or equation to calculator'],['Alt+Shift+Left / keypad Enter','Insert calculator result in document'],['Alt+Shift+Up / Down','Show / Hide calculator'],['Up / Down in expression','Recall previous calculations from this session'],['name = expr / ans','Store temporary variables and reuse the last result'],['100 km to mi','Convert units (length, mass, temperature, data, time, area, volume)']]],['Spreadsheet · Alt+Ctrl',[['Alt+Ctrl+Right','Send selection to active cell'],['Alt+Ctrl+Left / keypad Enter','Insert selected cells as linked text / a linked table'],['Alt+Ctrl+Up / Down','Show / Hide spreadsheet'],['F2 / Escape','Edit cell / Cancel edit'],['Ctrl+D / R','Fill down / right'],['Ctrl+V','Paste tab- or comma-separated tables (TSV / CSV)'],['Ctrl+PageUp / PageDown','Switch worksheet'],['Ctrl / Shift + header click','Toggle individual / select consecutive rows or columns'],['Double-click a header edge','Auto-fit that row/column or the selected headers'],['Drag left of A / above 1','Set all column widths / all row heights']]],['Inline calculation',[['Alt+Ctrl+Shift+Right','Append “ = result” after selected equation']]]];
   for(const [title,rows] of headings){const h=document.createElement('h3');h.textContent=title;const table=document.createElement('table');for(const [key,action] of rows){const row=table.insertRow();const cell=row.insertCell();const k=document.createElement('kbd');k.textContent=key;cell.append(k);row.insertCell().textContent=action;}body.append(h,table);}
-  const p=document.createElement('p');p.className='help-note';p.textContent='Use the Alt modifier with every calculator or spreadsheet transfer. The Enter shortcuts use the numeric keypad. Calculator state is temporary. Worksheets are saved as readable Markdown tables, with hidden formula metadata. Percent is arithmetic: 10% = 0.1. Currency symbols are ignored; amounts are not converted.';body.append(p);
+  const p=document.createElement('p');p.className='help-note';p.textContent='Use the Alt modifier with every calculator or spreadsheet transfer. The Enter shortcuts use the numeric keypad. Calculator history and variables stay temporary and are never saved to your file. Worksheets save as readable Markdown tables, with hidden formula metadata. Percent is arithmetic: 10% = 0.1. Currency symbols are ignored; amounts are not converted.';body.append(p);
 });}
 
 let matches=[],matchIndex=-1;
-function findOpen(replace=false){$('#find-bar').hidden=false;$('#replace-input').hidden=!replace;$('#replace-one').hidden=!replace;$('#replace-all').hidden=!replace;$('#find-input').focus();$('#find-input').select();refreshFind();}
-function refreshFind(){matches=editor.findMatches($('#find-input').value);matchIndex=-1;$('#find-count').textContent=matches.length+' found';}
-function findNext(direction=1){refreshFindIfNeeded();if(!matches.length)return;matchIndex=(matchIndex+direction+matches.length)%matches.length;const m=matches[matchIndex];editor.selectRange(m.from,m.to);$('#find-count').textContent=(matchIndex+1)+' / '+matches.length;}
-function refreshFindIfNeeded(){const next=editor.findMatches($('#find-input').value);if(JSON.stringify(next)!==JSON.stringify(matches)){matches=next;matchIndex=-1;}}
-function replaceOne(){if(matchIndex<0)findNext();if(matchIndex>=0&&matches[matchIndex]){editor.selectRange(matches[matchIndex].from,matches[matchIndex].to);editor.insertText($('#replace-input').value);refreshFind();findNext();}}
+let findOptions={caseSensitive:false,wholeWord:false,regex:false};
+function sameMatches(a,b){
+  if(a===b)return true;
+  if(!a||!b||a.length!==b.length||a.error!==b.error)return false;
+  for(let i=0;i<a.length;i++)if(a[i].from!==b[i].from||a[i].to!==b[i].to)return false;
+  return true;
+}
+function findOpen(replace=false){
+  const fromFindBar=Boolean(document.activeElement?.closest('#find-bar'));
+  if(!fromFindBar){
+    const sel=editor.selection();
+    if(sel.text&&!/[\r\n]/.test(sel.text)&&sel.text.length<=200){
+      $('#find-input').value=sel.text;
+    }
+  }
+  $('#find-bar').hidden=false;$('#replace-input').hidden=!replace;$('#replace-one').hidden=!replace;$('#replace-all').hidden=!replace;
+  $('#find-input').focus();$('#find-input').select();refreshFind();
+}
+function closeFind(){
+  if($('#find-bar').hidden)return;
+  $('#find-bar').hidden=true;matches=[];matchIndex=-1;
+  editor.setFindHighlight([],-1);
+  editor.focus();
+}
+function toggleFindOption(key,button){
+  findOptions[key]=!findOptions[key];
+  button.setAttribute('aria-pressed',String(findOptions[key]));
+  refreshFind();
+}
+function formatFindCount(count,index=-1){
+  const suffix=count>=10000?'+':'';
+  return index>=0?`${index+1} / ${count}${suffix}`:`${count}${suffix} found`;
+}
+function refreshFind(){
+  const query=$('#find-input').value;
+  matches=editor.findMatches(query,findOptions);matchIndex=-1;
+  const countEl=$('#find-count');
+  if(matches.error){
+    countEl.textContent=matches.error;countEl.classList.add('error-note');
+    editor.setFindHighlight([],-1);return;
+  }
+  countEl.classList.remove('error-note');
+  if(!query){countEl.textContent='';editor.setFindHighlight([],-1);return;}
+  countEl.textContent=formatFindCount(matches.length);
+  editor.setFindHighlight(matches,-1);
+}
+function refreshFindIfNeeded(){
+  const query=$('#find-input').value;
+  const next=editor.findMatches(query,findOptions);
+  if(!sameMatches(next,matches)){
+    matches=next;matchIndex=-1;
+    const countEl=$('#find-count');
+    if(matches.error){countEl.textContent=matches.error;countEl.classList.add('error-note');editor.setFindHighlight([],-1);}
+    else{countEl.classList.remove('error-note');countEl.textContent=query?formatFindCount(matches.length):'';editor.setFindHighlight(query?matches:[],-1);}
+  }
+}
+function selectMatchAt(index,{focus=false}={}){
+  if(matches.error||!matches.length)return;
+  matchIndex=((index%matches.length)+matches.length)%matches.length;
+  const m=matches[matchIndex];
+  editor.setFindHighlight(matches,matchIndex);
+  editor.selectRange(m.from,m.to,{focus,scrollSmooth:true});
+  $('#find-count').textContent=formatFindCount(matches.length,matchIndex);
+}
+function findNext(direction=1,{focus=false}={}){
+  refreshFindIfNeeded();
+  if(matches.error||!matches.length)return;
+  const nextIndex=matchIndex<0?(direction>=0?0:matches.length-1):matchIndex+direction;
+  selectMatchAt(nextIndex,{focus});
+}
+function replaceOne(){
+  refreshFindIfNeeded();
+  if(matches.error||!matches.length)return;
+  if(matchIndex<0){selectMatchAt(0);return;}
+  const current=matches[matchIndex];
+  if(!current)return;
+  const wasInReplace=document.activeElement===$('#replace-input');
+  const replacement=$('#replace-input').value;
+  const afterPos=current.from+replacement.length;
+  editor.selectRange(current.from,current.to,{focus:false});
+  editor.insertText(replacement);
+  refreshFind();
+  if(matches.length&&!matches.error){
+    const nextIdx=matches.findIndex(m=>m.from>=afterPos);
+    selectMatchAt(nextIdx>=0?nextIdx:0);
+  }
+  if(wasInReplace)$('#replace-input').focus();
+}
+function replaceAll(){
+  refreshFindIfNeeded();
+  if(matches.error||!matches.length)return;
+  const wasInReplace=document.activeElement===$('#replace-input');
+  editor.replaceMatches(matches,$('#replace-input').value);
+  refreshFind();
+  if(wasInReplace)$('#replace-input').focus();
+}
 function focusIsSheet(){return lastFocus==='spreadsheet';}
 async function command(action){
   if(action==='new-document'){
@@ -671,8 +872,18 @@ function wireUI(){
   $('#block-style').onchange=event=>editor.format(event.target.value);
   $('#calc-tab').onclick=()=>setPane('calculator',!calcShown);$('#sheet-tab').onclick=()=>setPane('spreadsheet',!sheetShown);
   $('#calc-insert').onclick=insertCalculator;
-  $('#calc-expression').oninput=event=>{calcAfterEquals=false;updateCalculator(event.target.value);};
-  $('#calc-expression').onkeydown=event=>{if(!event.altKey&&event.key==='Enter'){event.preventDefault();updateCalculator(event.target.value,{equal:true});}if(!event.altKey&&event.key==='Escape'){event.preventDefault();updateCalculator('');}};
+  $('#calc-copy').onmousedown=event=>event.preventDefault();
+  $('#calc-copy').onclick=copyCalcResult;
+  $('#calc-result').onclick=copyCalcResult;
+  $('#calc-expression').oninput=event=>{calcAfterEquals=false;calcHistoryIndex=-1;updateCalculator(event.target.value);};
+  $('#calc-expression').onkeydown=event=>{
+    if(!event.altKey&&!event.ctrlKey&&!event.metaKey){
+      if(event.key==='Enter'){event.preventDefault();updateCalculator(event.target.value,{equal:true});return;}
+      if(event.key==='Escape'){event.preventDefault();calcHistoryIndex=-1;calcAfterEquals=false;updateCalculator('');return;}
+      if(event.key==='ArrowUp'&&recallCalcHistory(-1,event.target)){event.preventDefault();return;}
+      if(event.key==='ArrowDown'&&recallCalcHistory(1,event.target)){event.preventDefault();return;}
+    }
+  };
   const keys=['C','%','⌫','÷','7','8','9','×','4','5','6','−','1','2','3','+','±','0','.','='];
   for(const key of keys){const button=document.createElement('button');button.textContent=key;button.ariaLabel=key==='⌫'?'Backspace':key==='C'?'Clear':key;button.className=key==='='?'equals':/[^0-9.]/.test(key)?'operator':'';button.onmousedown=event=>event.preventDefault();button.onclick=()=>{let text=$('#calc-expression').value;if(key==='C')text='';else if(key==='⌫')text=text.slice(0,-1);else if(key==='='){updateCalculator(text,{equal:true});return;}else if(key==='±')text=text.startsWith('-(')&&text.endsWith(')')?text.slice(2,-1):'-('+(text||'0')+')';else{if(calcAfterEquals)text=/^[0-9.]$/.test(key)?'':formatNumber(calcValue);text+=key;}calcAfterEquals=false;updateCalculator(text);};$('#calc-keys').append(button);}
   $('#document-pane').addEventListener('contextmenu',event=>{event.preventDefault();const selection=editor.selection();const numeric=inspectNumericSelection(selection.text);openPopup([
@@ -703,7 +914,7 @@ function wireUI(){
     if(ctrl&&['b','i'].includes(key.toLowerCase())&&editor.mode==='raw'&&lastFocus==='document'){event.preventDefault();editor.format(key.toLowerCase()==='b'?'bold':'italic');return;}
     if(!native&&ctrl){const action={n:()=>event.shiftKey?platform.newWindow():command('new-document'),o:()=>command('open'),s:()=>save(event.shiftKey),f:()=>findOpen(),h:()=>findOpen(true)}[key.toLowerCase()];if(action){event.preventDefault();action();return;}}
     if(!native&&key==='F1'){event.preventDefault();help();}
-    if(key==='Escape'&&!$('#find-bar').hidden){$('#find-bar').hidden=true;editor.focus();}
+    if(key==='Escape'&&!$('#find-bar').hidden){event.preventDefault();closeFind();return;}
   },true);
   const hasDroppedFiles=event=>{
     const types=event.dataTransfer?.types;
@@ -729,8 +940,19 @@ function wireUI(){
       }
     }
   });
-  $('#find-input').oninput=refreshFind;$('#find-input').onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();findNext(event.shiftKey?-1:1);}};
-  $('#find-next').onclick=()=>findNext(1);$('#find-prev').onclick=()=>findNext(-1);$('#find-close').onclick=()=>{$('#find-bar').hidden=true;editor.focus();};$('#replace-one').onclick=replaceOne;$('#replace-all').onclick=()=>{refreshFindIfNeeded();editor.replaceMatches(matches,$('#replace-input').value);refreshFind();};
+  $('#find-case').onclick=event=>toggleFindOption('caseSensitive',event.currentTarget);
+  $('#find-word').onclick=event=>toggleFindOption('wholeWord',event.currentTarget);
+  $('#find-regex').onclick=event=>toggleFindOption('regex',event.currentTarget);
+  $('#find-input').oninput=refreshFind;
+  $('#find-input').onkeydown=event=>{
+    if(event.key==='Enter'){event.preventDefault();findNext(event.shiftKey?-1:1);}
+    else if(event.key==='Escape'){event.preventDefault();closeFind();}
+  };
+  $('#replace-input').onkeydown=event=>{
+    if(event.key==='Enter'){event.preventDefault();replaceOne();}
+    else if(event.key==='Escape'){event.preventDefault();closeFind();}
+  };
+  $('#find-next').onclick=()=>findNext(1);$('#find-prev').onclick=()=>findNext(-1);$('#find-close').onclick=closeFind;$('#replace-one').onclick=replaceOne;$('#replace-all').onclick=replaceAll;
   $('#sidebar-resizer').addEventListener('pointerdown',event=>{const startX=event.clientX,startWidth=$('#sidebar').offsetWidth;event.target.setPointerCapture(event.pointerId);const move=e=>{document.documentElement.style.setProperty('--sidebar-width',Math.max(250,Math.min(innerWidth-260,startWidth+startX-e.clientX))+'px');sheet.refresh();};const end=()=>{event.target.removeEventListener('pointermove',move);event.target.removeEventListener('pointerup',end);};event.target.addEventListener('pointermove',move);event.target.addEventListener('pointerup',end);});
   $('#sidebar-resizer').onkeydown=event=>{if(['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();const width=$('#sidebar').offsetWidth+(event.key==='ArrowLeft'?20:-20);document.documentElement.style.setProperty('--sidebar-width',Math.max(250,Math.min(innerWidth-260,width))+'px');sheet.refresh();}};
   for(const button of document.querySelectorAll('[data-action]'))button.onclick=()=>command(button.dataset.action);

@@ -20,6 +20,8 @@ import { tokenizeCode } from '../src/ui/code-lexer.js';
 import { mapDocumentPositions } from '../src/ui/source-position.js';
 import { htmlSourceExtensions } from '../src/ui/html-source.js';
 import { configureMarkdownTabs } from '../src/core/code-indent.js';
+import { createWorkbook, setCell } from '../src/core/workbook.js';
+import { serializeDocument } from '../src/core/markdown-workbook.js';
 
 function createVendorRealm() {
   const ctx = { console, performance };
@@ -411,4 +413,61 @@ test('Bundled offline worker executes cleanly and anti-gaming / standalone-modul
   assert.equal(replies[0].error, undefined);
   assert.equal(replies[0].doc.content[0].type, 'heading');
   assert.equal(replies[0].doc.content[0].content[0].text, 'Worker Title');
+});
+
+test('P1-GATE2-3: findLastWorkbookStart and fastSplitRawBody hit cache on complete v2:start..v2:end and v1:start..v1:end blocks', () => {
+  const mainSrc = readFileSync('src/main.js', 'utf8');
+  assert.doesNotMatch(mainSrc, /lastIndexOf\(['"]<!-- markpad:workbook:v['"]\)/, 'must not match :end --> via prefix lastIndexOf');
+
+  const startIdx = mainSrc.indexOf('function findLastWorkbookStart(');
+  const endIdx = mainSrc.indexOf('function pruneOrphanedLinkedCellsLocal(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected workbook tail helpers in src/main.js');
+  const snippet = `
+    let lastRawWorkbookTail = '', lastRawSeparator = '';
+    ${mainSrc.slice(startIdx, endIdx)}
+    globalThis.__wbTail = {
+      findLastWorkbookStart,
+      rememberRawWorkbookTail,
+      fastSplitRawBody,
+      state: () => ({ lastRawWorkbookTail, lastRawSeparator }),
+    };
+  `;
+  const ctx = {};
+  ctx.globalThis = ctx;
+  vm.runInNewContext(snippet, ctx);
+  const { findLastWorkbookStart, rememberRawWorkbookTail, fastSplitRawBody, state } = ctx.__wbTail;
+
+  // v2 workbook (triggered by defaultColumnWidth + linkedCells)
+  const wbV2 = createWorkbook();
+  setCell(wbV2, wbV2.activeSheetId, 'A1', '100');
+  setCell(wbV2, wbV2.activeSheetId, 'B1', '=A1*2');
+  wbV2.sheets[0].defaultColumnWidth = 140;
+  const fullV2 = serializeDocument('# Intro\n\nOriginal prose.', wbV2);
+  assert.match(fullV2, /<!-- markpad:workbook:v2:start -->/);
+  assert.match(fullV2, /<!-- markpad:workbook:v2:end -->/);
+  assert.equal(findLastWorkbookStart(fullV2), fullV2.indexOf('<!-- markpad:workbook:v2:start -->'));
+
+  rememberRawWorkbookTail(fullV2);
+  assert.ok(state().lastRawWorkbookTail.startsWith('<!-- markpad:workbook:v2:start -->'));
+  assert.ok(state().lastRawWorkbookTail.includes('<!-- markpad:workbook:v2:end -->'));
+
+  const editedV2 = fullV2.replace('Original prose.', 'Edited prose during Raw typing.');
+  const splitV2 = fastSplitRawBody(editedV2);
+  assert.equal(splitV2.unchanged, true);
+  assert.equal(splitV2.body, '# Intro\n\nEdited prose during Raw typing.');
+
+  // Modifying the workbook tail invalidates the cache safely.
+  const tamperedV2 = fullV2.replace('| 200 |', '| 999 |');
+  assert.equal(fastSplitRawBody(tamperedV2).unchanged, false);
+
+  // v1 workbook with CRLF line endings
+  const wbV1 = createWorkbook();
+  setCell(wbV1, wbV1.activeSheetId, 'A1', '42');
+  const fullV1 = serializeDocument('Line one\r\nLine two', wbV1, { useCRLF: true });
+  assert.match(fullV1, /<!-- markpad:workbook:v1:start -->/);
+  assert.match(fullV1, /<!-- markpad:workbook:v1:end -->/);
+  rememberRawWorkbookTail(fullV1);
+  const splitV1 = fastSplitRawBody(fullV1.replace('Line two', 'Line two edited'));
+  assert.equal(splitV1.unchanged, true);
+  assert.equal(splitV1.body, 'Line one\r\nLine two edited');
 });
