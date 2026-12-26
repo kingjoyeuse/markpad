@@ -97,7 +97,7 @@ function lex(source) {
       add('reference', quotedReference[2].toUpperCase(), {sheet: quotedReference[1].replaceAll("''", "'")});
       pos += quotedReference[0].length; continue;
     }
-    const sheetReference = rest.match(/^([A-Za-z_][A-Za-z0-9_. ]*)!(\$?[A-Za-z]{1,3}\$?\d+)/);
+    const sheetReference = rest.match(/^([A-Za-z_](?:[A-Za-z0-9_. ]{0,98}[A-Za-z0-9_.])?)!(\$?[A-Za-z]{1,3}\$?\d+)/);
     if (sheetReference) {
       add('reference', sheetReference[2].toUpperCase(), {sheet: sheetReference[1]}); pos += sheetReference[0].length; continue;
     }
@@ -143,10 +143,13 @@ function lex(source) {
   add('end', ''); return tokens;
 }
 
+const AST_CACHE_LIMIT = 4096;
+const astCache = new Map();
+
 function parse(source) {
   const tokens = lex(source); let index = 0; let depth = 0;
   const peek = () => tokens[index];
-  const take = value => { if (peek().value === value) { index++; return true; } return false; };
+  const take = value => { if (peek()?.type === 'operator' && peek().value === value) { index++; return true; } return false; };
   const require = value => { if (!take(value)) throw new FormulaError('#VALUE!', `Expected ${value}.`); };
   const guard = fn => {
     if (++depth > MAX_DEPTH) throw new FormulaError('#NUM!', 'This expression is nested too deeply.');
@@ -174,7 +177,6 @@ function parse(source) {
       }
       if (token.value === 'TRUE' || token.value === 'FALSE') return {type:'literal', value:token.value === 'TRUE'};
       if (token.value === 'PI') return {type:'literal', value:Math.PI};
-      if (token.value === 'E') return {type:'literal', value:Math.E};
       throw new FormulaError('#NAME?', `Unknown name: ${token.value}`);
     }
     throw new FormulaError('#VALUE!', 'An operand is missing.');
@@ -183,20 +185,39 @@ function parse(source) {
   // Mathematical precedence: -2^2 = -(2^2), and exponentiation associates right.
   function power() { let node = postfix(); if (take('^')) node = {type:'binary', op:'^', left:node, right:unary()}; return node; }
   function unary() { return guard(() => take('+') ? {type:'unary', op:'+', node:unary()} : take('-') ? {type:'unary', op:'-', node:unary()} : power()); }
-  function multiply() { let node = unary(); while (['*','/'].includes(peek().value)) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:unary()}; } return node; }
-  function add() { let node = multiply(); while (['+','-'].includes(peek().value)) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:multiply()}; } return node; }
+  function multiply() { let node = unary(); while (peek()?.type === 'operator' && (peek().value === '*' || peek().value === '/')) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:unary()}; } return node; }
+  function add() { let node = multiply(); while (peek()?.type === 'operator' && (peek().value === '+' || peek().value === '-')) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:multiply()}; } return node; }
   function concatenate() { let node = add(); while (take('&')) node = {type:'binary', op:'&', left:node, right:add()}; return node; }
-  function comparison() { let node = concatenate(); while (['=','==','!=','<>','<','>','<=','>='].includes(peek().value)) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:concatenate()}; } return node; }
+  function comparison() { let node = concatenate(); while (peek()?.type === 'operator' && ['=','==','!=','<>','<','>','<=','>='].includes(peek().value)) { const op = tokens[index++].value; node = {type:'binary', op, left:node, right:concatenate()}; } return node; }
   const tree = comparison();
   if (peek().type !== 'end') throw new FormulaError('#VALUE!', `Unexpected token: ${peek().value}`);
   return tree;
 }
 
+function parseCached(source) {
+  const cached = astCache.get(source);
+  if (cached !== undefined) {
+    astCache.delete(source);
+    astCache.set(source, cached);
+    return cached;
+  }
+  const tree = parse(source);
+  if (source.length <= 4096) {
+    if (astCache.size >= AST_CACHE_LIMIT) astCache.delete(astCache.keys().next().value);
+    astCache.set(source, tree);
+  }
+  return tree;
+}
+
 function isError(value) { return typeof value === 'string' && /^#(?:REF!|VALUE!|DIV\/0!|NUM!|NAME\?|N\/A|CYCLE!|ERROR!)/.test(value); }
 function checkError(value) { if (isError(value)) throw new FormulaError(value); return value; }
-function numeric(value) {
+function requireScalar(value) {
   checkError(value);
   if (Array.isArray(value)) throw new FormulaError('#VALUE!', 'A range cannot be used as a single value.');
+  return value;
+}
+function numeric(value) {
+  requireScalar(value);
   if (typeof value === 'number') return finite(value);
   if (typeof value === 'boolean') return Number(value);
   if (value === '' || value == null) return 0;
@@ -205,29 +226,107 @@ function numeric(value) {
   return parsed;
 }
 function truthy(value) {
-  checkError(value);
+  requireScalar(value);
   if (typeof value === 'boolean') return value;
   if (value === '' || value == null) return false;
   return numeric(value) !== 0;
 }
+function toText(value) {
+  return formatNumber(requireScalar(value));
+}
 function flatten(values) { return values.flat(Infinity); }
+
+function snap15(value) {
+  if (!Number.isFinite(value) || value === 0 || Number.isSafeInteger(value)) return Object.is(value, -0) ? 0 : value;
+  return Number(value.toPrecision(15));
+}
+
+function decimalRound(name, value, digits) {
+  if (Math.abs(digits) > 308) throw new FormulaError('#NUM!');
+  if (value === 0) return 0;
+  const sign = Math.sign(value);
+  const abs = Math.abs(value);
+  const snapped = snap15(abs);
+  const [mantissa, expStr] = snapped.toExponential().split('e');
+  const exp = Number(expStr);
+  const dot = mantissa.indexOf('.');
+  const fracLen = dot === -1 ? 0 : mantissa.length - dot - 1;
+  const shiftedExp = exp + digits;
+  if (shiftedExp >= fracLen) return finite(sign * snapped);
+  if (shiftedExp < -1) {
+    if (name === 'ROUNDUP') return finite(sign * Number(`1e${-digits}`));
+    return 0;
+  }
+  const scaled = Number(`${mantissa}e${shiftedExp}`);
+  const rounded = name === 'ROUNDUP' ? Math.ceil(scaled) : name === 'ROUNDDOWN' ? Math.floor(scaled) : Math.floor(scaled + 0.5);
+  return finite(sign * Number(`${rounded}e${-digits}`));
+}
+
+function decimalFloorCeil(name, value, step) {
+  if (!step) return 0;
+  if (Number.isSafeInteger(value) && Number.isSafeInteger(step)) {
+    const rem = value % step;
+    if (rem === 0) return finite(value);
+    if (name === 'FLOOR') {
+      const diff = rem < 0 ? rem + step : rem;
+      return finite(value - diff);
+    }
+    const diff = rem > 0 ? step - rem : -rem;
+    return finite(value + diff);
+  }
+  const q = snap15(value / step);
+  const k = name === 'FLOOR' ? Math.floor(q) : Math.ceil(q);
+  return finite(snap15(k * step));
+}
+
+function decimalMod(a, b) {
+  if (b === 0) throw new FormulaError('#DIV/0!');
+  if (Number.isSafeInteger(a) && Number.isSafeInteger(b)) {
+    const r = a % b;
+    if (r === 0) return 0;
+    return finite(r * b < 0 ? r + b : r);
+  }
+  const qExact = snap15(a / b);
+  if (Number.isInteger(qExact)) return 0;
+  const rem = snap15(a - b * Math.floor(qExact));
+  if (rem === 0 || Math.abs(rem) === Math.abs(b)) return 0;
+  return finite(rem);
+}
+
+function compareValues(a, b) {
+  requireScalar(a);
+  requireScalar(b);
+  const va = a ?? '';
+  const vb = b ?? '';
+  const rank = v => typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2;
+  const ra = rank(va), rb = rank(vb);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  if (ra === 0) return va < vb ? -1 : va > vb ? 1 : 0;
+  if (ra === 1) {
+    const la = va.toLowerCase(), lb = vb.toLowerCase();
+    return la < lb ? -1 : la > lb ? 1 : 0;
+  }
+  return va === vb ? 0 : va ? 1 : -1;
+}
+
 function arithmetic(op, a, b) {
   if (op === '&') {
-    const lhs=String(checkError(a) ?? ''), rhs=String(checkError(b) ?? '');
-    if (lhs.length+rhs.length>100000) throw new FormulaError('#NUM!', 'The text result is too large.');
-    return lhs+rhs;
+    const lhs = toText(a), rhs = toText(b);
+    if (lhs.length + rhs.length > 100000) throw new FormulaError('#NUM!', 'The text result is too large.');
+    return lhs + rhs;
   }
   if (['=','==','!=','<>','<','>','<=','>='].includes(op)) {
-    checkError(a); checkError(b);
-    const lhs = typeof a === 'string' ? a.toLowerCase() : a;
-    const rhs = typeof b === 'string' ? b.toLowerCase() : b;
-    return ({'=':()=>lhs === rhs, '==':()=>lhs === rhs, '!=':()=>lhs !== rhs, '<>':()=>lhs !== rhs,
-      '<':()=>lhs < rhs, '>':()=>lhs > rhs, '<=':()=>lhs <= rhs, '>=':()=>lhs >= rhs})[op]();
+    const cmp = compareValues(a, b);
+    return ({'=':()=>cmp === 0, '==':()=>cmp === 0, '!=':()=>cmp !== 0, '<>':()=>cmp !== 0,
+      '<':()=>cmp < 0, '>':()=>cmp > 0, '<=':()=>cmp <= 0, '>=':()=>cmp >= 0})[op]();
   }
   const lhs = numeric(a); const rhs = numeric(b);
   if (op === '/' && rhs === 0) throw new FormulaError('#DIV/0!', 'Cannot divide by zero.');
   return finite(({'+':()=>lhs+rhs, '-':()=>lhs-rhs, '*':()=>lhs*rhs, '/':()=>lhs/rhs, '^':()=>lhs**rhs})[op]());
 }
+
+const AGGREGATE_FUNCTIONS = new Set(['SUM', 'COUNT', 'COUNTA', 'AVERAGE', 'MIN', 'MAX', 'AND', 'OR', 'CONCAT', 'CONCATENATE']);
+const SCALAR_FUNCTIONS = new Set(['NOT', 'ABS', 'SQRT', 'POWER', 'MOD', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'FLOOR', 'CEILING', 'INT', 'EXP', 'LEN', 'LOWER', 'UPPER', 'TRIM', 'LEFT', 'RIGHT', 'MID']);
 
 function execute(tree, context) {
   let steps = 0;
@@ -250,41 +349,92 @@ function execute(tree, context) {
     if (node.type !== 'function') throw new FormulaError('#ERROR!');
     const name = node.name;
     const arity = (min, max = min) => { if (node.args.length < min || node.args.length > max) throw new FormulaError('#VALUE!', `${name} expects ${min === max ? min : `${min}–${max}`} arguments.`); };
-    if (name === 'IF') { arity(2,3); return truthy(child(node.args[0])) ? child(node.args[1]) : node.args[2] ? child(node.args[2]) : false; }
-    if (name === 'IFERROR') { arity(2); try { return checkError(child(node.args[0])); } catch (error) { if (!(error instanceof FormulaError)) throw error; return child(node.args[1]); } }
+    if (name === 'IF') {
+      arity(2, 3);
+      const cond = requireScalar(child(node.args[0]));
+      const chosen = truthy(cond) ? child(node.args[1]) : (node.args[2] ? child(node.args[2]) : false);
+      return requireScalar(chosen);
+    }
+    if (name === 'IFERROR') {
+      arity(2);
+      try { return requireScalar(child(node.args[0])); }
+      catch (error) {
+        if (!(error instanceof FormulaError)) throw error;
+        return requireScalar(child(node.args[1]));
+      }
+    }
     if (name === 'PI') { arity(0); return Math.PI; }
-    const values = flatten(node.args.map(child));
-    values.forEach(checkError);
-    const numericValues = () => values.filter(value => typeof value === 'number');
-    if (name === 'SUM') return finite(numericValues().reduce((sum,value)=>sum+value,0));
-    if (name === 'COUNT') return numericValues().length;
-    if (name === 'COUNTA') return values.filter(value=>value !== '' && value != null).length;
-    if (name === 'AVERAGE') { const nums = numericValues(); if (!nums.length) throw new FormulaError('#DIV/0!'); return finite(nums.reduce((sum,value)=>sum+value,0)/nums.length); }
-    if (name === 'MIN' || name === 'MAX') { const nums = numericValues(); return nums.length ? finite(nums.reduce((best,value)=>(name === 'MIN'?Math.min:Math.max)(best,value))) : 0; }
-    if (name === 'AND') { arity(1,255); return values.every(truthy); }
-    if (name === 'OR') { arity(1,255); return values.some(truthy); }
-    if (name === 'NOT') { arity(1); return !truthy(values[0]); }
-    if (name === 'ABS') { arity(1); return Math.abs(numeric(values[0])); }
-    if (name === 'SQRT') { arity(1); return finite(Math.sqrt(numeric(values[0]))); }
-    if (name === 'POWER') { arity(2); return finite(numeric(values[0]) ** numeric(values[1])); }
-    if (name === 'MOD') { arity(2); const a=numeric(values[0]), b=numeric(values[1]); if (b === 0) throw new FormulaError('#DIV/0!'); return finite(a-b*Math.floor(a/b)); }
+
+    if (AGGREGATE_FUNCTIONS.has(name)) {
+      const values = flatten(node.args.map(child));
+      values.forEach(checkError);
+      const numericValues = () => values.filter(value => typeof value === 'number');
+      if (name === 'SUM') return finite(numericValues().reduce((sum, value) => sum + value, 0));
+      if (name === 'COUNT') return numericValues().length;
+      if (name === 'COUNTA') return values.filter(value => value !== '' && value != null).length;
+      if (name === 'AVERAGE') { const nums = numericValues(); if (!nums.length) throw new FormulaError('#DIV/0!'); return finite(nums.reduce((sum, value) => sum + value, 0) / nums.length); }
+      if (name === 'MIN' || name === 'MAX') { const nums = numericValues(); return nums.length ? finite(nums.reduce((best, value) => (name === 'MIN' ? Math.min : Math.max)(best, value))) : 0; }
+      if (name === 'AND') { arity(1, 255); return values.every(truthy); }
+      if (name === 'OR') { arity(1, 255); return values.some(truthy); }
+      if (name === 'CONCAT' || name === 'CONCATENATE') {
+        let total = 0;
+        const parts = values.map(value => {
+          const text = formatNumber(value);
+          total += text.length;
+          if (total > 100000) throw new FormulaError('#NUM!', 'The text result is too large.');
+          return text;
+        });
+        return parts.join('');
+      }
+    }
+
+    if (!SCALAR_FUNCTIONS.has(name)) throw new FormulaError('#NAME?', `Unsupported function: ${name}`);
+
+    const args = node.args.map(arg => requireScalar(child(arg)));
+    if (name === 'NOT') { arity(1); return !truthy(args[0]); }
+    if (name === 'ABS') { arity(1); return Math.abs(numeric(args[0])); }
+    if (name === 'SQRT') { arity(1); return finite(Math.sqrt(numeric(args[0]))); }
+    if (name === 'POWER') { arity(2); return finite(numeric(args[0]) ** numeric(args[1])); }
+    if (name === 'MOD') { arity(2); return decimalMod(numeric(args[0]), numeric(args[1])); }
     if (name === 'ROUND' || name === 'ROUNDUP' || name === 'ROUNDDOWN') {
-      arity(1,2); const value=numeric(values[0]), digits=values.length>1?Math.trunc(numeric(values[1])):0;
-      if (Math.abs(digits) > 308) throw new FormulaError('#NUM!');
-      const scale=10**digits, absolute=Math.abs(value)*scale;
-      const rounded=name === 'ROUNDUP' ? Math.ceil(absolute) : name === 'ROUNDDOWN' ? Math.floor(absolute) : Math.floor(absolute+0.5+Number.EPSILON*absolute);
-      return finite(Math.sign(value)*rounded/scale);
+      arity(1, 2);
+      const value = numeric(args[0]);
+      const digits = args.length > 1 ? Math.trunc(numeric(args[1])) : 0;
+      return decimalRound(name, value, digits);
     }
     if (name === 'FLOOR' || name === 'CEILING') {
-      arity(1,2); const value=numeric(values[0]), step=values.length>1?Math.abs(numeric(values[1])):1;
-      if (!step) return 0;
-      return finite((name === 'FLOOR'?Math.floor:Math.ceil)(value/step)*step);
+      arity(1, 2);
+      const value = numeric(args[0]);
+      const step = args.length > 1 ? Math.abs(numeric(args[1])) : 1;
+      return decimalFloorCeil(name, value, step);
     }
-    if (name === 'INT') { arity(1); return Math.floor(numeric(values[0])); }
-    if (name === 'LEN') { arity(1); return String(values[0] ?? '').length; }
-    if (name === 'CONCAT' || name === 'CONCATENATE') {
-      if (values.reduce((length,value)=>length+String(value ?? '').length,0)>100000) throw new FormulaError('#NUM!', 'The text result is too large.');
-      return values.join('');
+    if (name === 'INT') { arity(1); return Math.floor(numeric(args[0])); }
+    if (name === 'EXP') { arity(1); return finite(Math.exp(numeric(args[0]))); }
+    if (name === 'LEN') { arity(1); return toText(args[0]).length; }
+    if (name === 'LOWER') { arity(1); return toText(args[0]).toLowerCase(); }
+    if (name === 'UPPER') { arity(1); return toText(args[0]).toUpperCase(); }
+    if (name === 'TRIM') { arity(1); return toText(args[0]).trim().replace(/ +/g, ' '); }
+    if (name === 'LEFT') {
+      arity(1, 2);
+      const text = toText(args[0]);
+      const count = args.length > 1 ? Math.trunc(numeric(args[1])) : 1;
+      if (count < 0) throw new FormulaError('#VALUE!');
+      return text.slice(0, count);
+    }
+    if (name === 'RIGHT') {
+      arity(1, 2);
+      const text = toText(args[0]);
+      const count = args.length > 1 ? Math.trunc(numeric(args[1])) : 1;
+      if (count < 0) throw new FormulaError('#VALUE!');
+      return count === 0 ? '' : text.slice(-count);
+    }
+    if (name === 'MID') {
+      arity(3);
+      const text = toText(args[0]);
+      const start = Math.trunc(numeric(args[1]));
+      const count = Math.trunc(numeric(args[2]));
+      if (start < 1 || count < 0) throw new FormulaError('#VALUE!');
+      return text.slice(start - 1, start - 1 + count);
     }
     throw new FormulaError('#NAME?', `Unsupported function: ${name}`);
   }
@@ -293,12 +443,15 @@ function execute(tree, context) {
 
 export function evaluateExpression(input, context = {}) {
   let source = String(input).trim().replace(/[×⋅]/g, '*').replace(/÷/g, '/').replace(/\u2212/g, '-');
-  if (source.startsWith('=')) source = source.slice(1).trim();
+  const isFormula = source.startsWith('=');
+  if (isFormula) source = source.slice(1).trim();
   if (!source) throw new FormulaError('#VALUE!', 'Enter a number or expression.');
   if (source.length > MAX_EXPRESSION_LENGTH) throw new FormulaError('#NUM!', 'This expression is too large.');
-  const number = parseNumberLiteral(source);
-  if (number !== null) return number;
-  return execute(parse(source), context);
+  if (!isFormula) {
+    const number = parseNumberLiteral(source);
+    if (number !== null) return number;
+  }
+  return execute(parseCached(source), context);
 }
 
 export function formatNumber(value) {
@@ -306,6 +459,7 @@ export function formatNumber(value) {
   if (typeof value !== 'number') return String(value ?? '');
   if (!Number.isFinite(value)) return '#NUM!';
   if (Object.is(value, -0) || value === 0) return '0';
+  if (Number.isSafeInteger(value)) return String(value);
   // Hide binary floating point noise, without pretending to provide decimal
   // accounting arithmetic. Storage always retains the formula/input string.
   return String(Number(value.toPrecision(15)));
