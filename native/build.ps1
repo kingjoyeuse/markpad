@@ -29,7 +29,8 @@ $Sources = @(
     "src\ui\mp_editor_view.c",
     "src\ui\mp_find_bar.c",
     "src\ui\mp_dialogs.c",
-    "src\ui\mp_sidebars_stub.c",
+    "src\ui\mp_calc_pane.c",
+    "src\ui\mp_sheet_pane.c",
     "src\ui\mp_main.c"
 )
 
