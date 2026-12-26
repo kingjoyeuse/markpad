@@ -82,6 +82,9 @@ function evaluation(workbook) {
       return cached;
     }
     const input=Object.hasOwn(sheet.cells,canonical) ? sheet.cells[canonical] : '';
+    if (input === '') {
+      cache.set(key,null); return null;
+    }
     if (!input.startsWith('=')) {
       const value=input.startsWith("'") ? input.slice(1) : /^(?:TRUE|FALSE)$/i.test(input) ? input.toUpperCase() === 'TRUE' : parseNumberLiteral(input) ?? input;
       cache.set(key,value); return value;
@@ -90,25 +93,46 @@ function evaluation(workbook) {
     visiting.set(key,frame.index);
     activeFrames.push(frame);
     let settled=false;
+    const readRangeBounds=(start,end,sheetName)=>{
+      const target=findSheet(sheetName,sheet);
+      if (!target) throw new FormulaError('#REF!');
+      const a=parseCellAddress(start), b=parseCellAddress(end);
+      const rowStart=Math.min(a.row,b.row), rowEnd=Math.max(a.row,b.row);
+      const colStart=Math.min(a.col,b.col), colEnd=Math.max(a.col,b.col);
+      const rows=rowEnd-rowStart+1, cols=colEnd-colStart+1;
+      const area=rows*cols;
+      if (area>MAX_RANGE_CELLS) throw new FormulaError('#NUM!', 'The selected ranges are too large.');
+      remainingRangeCells -= area;
+      if (remainingRangeCells<0) {
+        markEphemeral();
+        throw new FormulaError('#NUM!', 'The selected ranges are too large.');
+      }
+      return {target,rowStart,rowEnd,colStart,colEnd,rows,cols};
+    };
     try {
       const value=evaluateExpression(input,{
         resolveReference:(reference,sheetName)=>get(findSheet(sheetName,sheet),reference,depth+1),
         resolveRange:(start,end,sheetName)=>{
-          const target=findSheet(sheetName,sheet);
-          if (!target) throw new FormulaError('#REF!');
-          const a=parseCellAddress(start), b=parseCellAddress(end);
-          const rowStart=Math.min(a.row,b.row), rowEnd=Math.max(a.row,b.row);
-          const colStart=Math.min(a.col,b.col), colEnd=Math.max(a.col,b.col);
-          const area=(rowEnd-rowStart+1)*(colEnd-colStart+1);
-          if (area>MAX_RANGE_CELLS) throw new FormulaError('#NUM!', 'The selected ranges are too large.');
-          remainingRangeCells -= area;
-          if (remainingRangeCells<0) {
-            markEphemeral();
-            throw new FormulaError('#NUM!', 'The selected ranges are too large.');
-          }
+          const {target,rowStart,rowEnd,colStart,colEnd}=readRangeBounds(start,end,sheetName);
           const values=[];
           for (let row=rowStart;row<=rowEnd;row++) for (let col=colStart;col<=colEnd;col++) values.push(get(target,cellAddress(row,col),depth+1));
           return values;
+        },
+        resolveRangeMatrix:(start,end,sheetName)=>{
+          const {target,rowStart,rowEnd,colStart,colEnd,rows,cols}=readRangeBounds(start,end,sheetName);
+          const matrix=[];
+          for (let row=rowStart;row<=rowEnd;row++) {
+            const line=[];
+            for (let col=colStart;col<=colEnd;col++) {
+              try { line.push(get(target,cellAddress(row,col),depth+1)); }
+              catch (error) {
+                if (error instanceof FormulaError && error.code !== '#CYCLE!') line.push(error.code);
+                else throw error;
+              }
+            }
+            matrix.push(line);
+          }
+          return {rows,cols,matrix};
         }
       });
       if (Array.isArray(value)) throw new FormulaError('#VALUE!', 'A cell formula must produce one value.');
@@ -134,7 +158,7 @@ function evaluation(workbook) {
       }
     }
   }
-  return (sheetId,address)=>{ remainingRangeCells=MAX_RANGE_CELLS; return get(findSheet(sheetId,null),address); };
+  return (sheetId,address)=>{ remainingRangeCells=MAX_RANGE_CELLS; return get(findSheet(sheetId,null),address) ?? ''; };
 }
 
 export function getCellValue(workbook,sheetId,address) {

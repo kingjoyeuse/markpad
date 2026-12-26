@@ -463,10 +463,11 @@ test('P1-5 & P2-5: safe integers, =($5) consistency, clean text formatting, tota
   assert.equal(evaluateExpression('=LEN(TRUE)'), 4);
   assert.equal(evaluateExpression('=LEN(FALSE)'), 5);
 
-  // Comparison consistency & total ordering: number < string < boolean
+  // Comparison consistency & total ordering for explicit typed values: number < string < boolean
   const cwb = createWorkbook();
   const cs = cwb.sheets[0].id;
-  // A1 is empty (""), A2 is 0, A3 is "abc", A4 is FALSE, A5 is TRUE, A6 is 5
+  // A1 is explicit empty string (""), A2 is 0, A3 is "abc", A4 is FALSE, A5 is TRUE, A6 is 5; Z99 is untouched empty
+  setCell(cwb, cs, 'A1', "'");
   setCell(cwb, cs, 'A2', '0');
   setCell(cwb, cs, 'A3', 'abc');
   setCell(cwb, cs, 'A4', 'FALSE');
@@ -492,6 +493,29 @@ test('P1-5 & P2-5: safe integers, =($5) consistency, clean text formatting, tota
       assert.equal(ge, i >= j, `${a}>=${b}`);
       assert.equal(Number(lt) + Number(eq) + Number(gt), 1, `trichotomy ${a} vs ${b}`);
     }
+  }
+
+  // P1-GATE2-1: untouched empty cells coerce to peer zero-value (0 / "" / FALSE), while explicit strings stay > numbers
+  const blankChecks = [
+    ['=Z99=0', true],
+    ['=0=Z99', true],
+    ['=Z99=""', true],
+    ['=""=Z99', true],
+    ['=Z99=FALSE', true],
+    ['=Z99=TRUE', false],
+    ['=Z99=Z98', true],
+    ['=Z99>100', false],
+    ['=Z99>0', false],
+    ['=Z99<5', true],
+    ['=Z99>-5', true],
+    ['=IF(Z99>100,"OVER","OK")', 'OK'],
+    ['="abc">100', true],
+    ['=A1>100', true],
+    ['=A1=0', false],
+  ];
+  for (const [formula, expected] of blankChecks) {
+    setCell(cwb, cs, 'D1', formula);
+    assert.equal(getCellValue(cwb, cs, 'D1'), expected, formula);
   }
 
   // No bare E; keep PI, PI(), and EXP(1)

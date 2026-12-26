@@ -1,4 +1,5 @@
 import {validateWorkbook,parseCellAddress,cellAddress,columnName,MAX_ROWS,MAX_COLUMNS} from './workbook.js';
+import {parseNumberLiteral} from './numbers.js';
 
 /** Sparse size index; a million default-height rows don't allocate a million DOM nodes or entries. */
 export class AxisGeometry{
@@ -80,4 +81,135 @@ export function referenceAtCaret(formula,caret){
   if(caret>=m.index&&caret<=m.index+m[0].length)result={start:m.index,end:m.index+m[0].length,text:m[0]};
  }
  return result;
+}
+
+function hasUnquotedTab(text) {
+  let inQuotes = false, atFieldStart = true;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') i++;
+        else inQuotes = false;
+      }
+    } else if (atFieldStart && ch === '"') {
+      inQuotes = true;
+      atFieldStart = false;
+    } else if (ch === '\t') {
+      return true;
+    } else if (ch === '\n') {
+      atFieldStart = true;
+    } else {
+      atFieldStart = false;
+    }
+  }
+  return false;
+}
+
+function parseRFC4180(text, delimiter) {
+  const rows = [[]];
+  const quotedRows = [[]];
+  let field = '', inQuotes = false, fieldWasQuoted = false, atFieldStart = true;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (atFieldStart && ch === '"') {
+      inQuotes = true;
+      fieldWasQuoted = true;
+      atFieldStart = false;
+    } else if (ch === delimiter) {
+      rows.at(-1).push(field);
+      quotedRows.at(-1).push(fieldWasQuoted);
+      field = '';
+      fieldWasQuoted = false;
+      atFieldStart = true;
+    } else if (ch === '\n') {
+      rows.at(-1).push(field);
+      quotedRows.at(-1).push(fieldWasQuoted);
+      rows.push([]);
+      quotedRows.push([]);
+      field = '';
+      fieldWasQuoted = false;
+      atFieldStart = true;
+    } else {
+      field += ch;
+      atFieldStart = false;
+    }
+  }
+  rows.at(-1).push(field);
+  quotedRows.at(-1).push(fieldWasQuoted);
+  if (text.endsWith('\n') && rows.length > 1 && rows.at(-1).length === 1 && rows.at(-1)[0] === '' && !quotedRows.at(-1)[0]) {
+    rows.pop();
+    quotedRows.pop();
+  }
+  return { rows: rows.length ? rows : [['']], quotedRows, unclosedQuote: inQuotes };
+}
+
+const THOUSANDS_NUMBER_RE = /^[+-]?\s*(?:\p{Sc}\s*)?[+-]?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*\p{Sc})?$/u;
+const PREFIX_THOUSANDS_LEFT_RE = /[^\d\s+-]\s*[+-]?\s*\d{1,3}$/u;
+const THOUSANDS_RIGHT_RE = /^\d{3}(?:\.\d+)?(?:\s*\))?(?:[^\d]|$)/;
+const BARE_THOUSANDS_LEFT_RE = /^[+-]?\d{1,3}$/;
+const THOUSANDS_PROSE_RIGHT_RE = /^\d{3}(?:\.\d+)?\s+\p{L}/u;
+
+function isSingleFormattedNumber(text) {
+  let trimmed = String(text ?? '').trim().replace(/\u2212/g, '-');
+  if (!trimmed || !trimmed.includes(',')) return false;
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    if (!/\p{Sc}/u.test(trimmed)) return false;
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (THOUSANDS_NUMBER_RE.test(trimmed)) return true;
+  if (/\p{Sc}/u.test(trimmed) && parseNumberLiteral(trimmed) !== null) return true;
+  return false;
+}
+
+/** Smart RFC-4180 TSV + CSV paste parser preserving single-cell formatted numbers and prose. */
+export function parseDelimitedTable(text) {
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
+  if (normalized === '') return [['']];
+  if (hasUnquotedTab(normalized)) return parseRFC4180(normalized, '\t').rows;
+  if (normalized.includes(',')) {
+    const csv = parseRFC4180(normalized, ',');
+    if (!csv.unclosedQuote && csv.rows.length > 0) {
+      const colCount = csv.rows[0].length;
+      if (csv.rows.length >= 2 && colCount >= 2 && csv.rows.every(row => row.length === colCount)) {
+        const hasAnyQuoted = csv.quotedRows.some(row => row.some(Boolean));
+        if (hasAnyQuoted) return csv.rows;
+        const lines = normalized.endsWith('\n') ? normalized.slice(0, -1).split('\n') : normalized.split('\n');
+        const allFormattedNumbers = lines.length > 0 && lines.every(line => isSingleFormattedNumber(line));
+        if (!allFormattedNumbers) return csv.rows;
+      } else if (csv.rows.length === 1 && colCount >= 2) {
+        const row = csv.rows[0];
+        const quoted = csv.quotedRows[0];
+        const singleLine = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+        let safeCsv = !isSingleFormattedNumber(singleLine);
+        if (safeCsv) {
+          for (let i = 0; i < row.length - 1; i++) {
+            if (!quoted[i] && !quoted[i + 1]) {
+              if (PREFIX_THOUSANDS_LEFT_RE.test(row[i]) && THOUSANDS_RIGHT_RE.test(row[i + 1])) {
+                safeCsv = false;
+                break;
+              }
+              if (BARE_THOUSANDS_LEFT_RE.test(row[i].trim()) && THOUSANDS_PROSE_RIGHT_RE.test(row[i + 1])) {
+                safeCsv = false;
+                break;
+              }
+              if (/\p{L}/u.test(row[i]) && /^\s/.test(row[i + 1])) {
+                safeCsv = false;
+                break;
+              }
+            }
+          }
+        }
+        if (safeCsv) return csv.rows;
+      }
+    }
+  }
+  return parseRFC4180(normalized, '\t').rows;
 }
