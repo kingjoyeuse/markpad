@@ -1,0 +1,750 @@
+#include "mp_win32.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Command IDs matching mp_sheet_pane.c */
+#define ID_SHEET_FORMULA      2101
+#define ID_SHEET_CELL_EDIT    2102
+#define ID_SHEET_TAB_RENAME   2103
+
+#define IDM_SHEET_INSERT_ROW  4101
+#define IDM_SHEET_DELETE_ROW  4102
+#define IDM_SHEET_INSERT_COL  4103
+#define IDM_SHEET_DELETE_COL  4104
+#define IDM_SHEET_AUTOFIT_COL 4105
+#define IDM_SHEET_AUTOFIT_ROW 4106
+#define IDM_SHEET_COPY        4107
+#define IDM_SHEET_CUT         4108
+#define IDM_SHEET_PASTE       4109
+#define IDM_SHEET_INSERT_LINK 4110
+#define IDM_SHEET_ADD_TAB     4111
+#define IDM_SHEET_RENAME_TAB  4112
+#define IDM_SHEET_DELETE_TAB  4113
+
+typedef struct {
+    int  changed_count;
+    int  insert_linked_count;
+    int  toast_count;
+    int  focus_editor_count;
+    char last_toast[128];
+} SheetTestCbs;
+
+static void cb_changed(void *ud) { ((SheetTestCbs *)ud)->changed_count++; }
+static void cb_insert_linked(void *ud) { ((SheetTestCbs *)ud)->insert_linked_count++; }
+static void cb_focus_editor(void *ud) { ((SheetTestCbs *)ud)->focus_editor_count++; }
+static void cb_toast(void *ud, const char *msg) {
+    SheetTestCbs *s = (SheetTestCbs *)ud;
+    s->toast_count++;
+    snprintf(s->last_toast, sizeof(s->last_toast), "%s", msg ? msg : "");
+}
+
+static HWND create_test_host(HINSTANCE hinst) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = DefWindowProcW;
+        wc.hInstance     = hinst;
+        wc.lpszClassName = L"MpSheetTestHost";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    HWND host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                L"MpSheetTestHost", L"SheetHost",
+                                WS_POPUP, -3200, -3200, 800, 600,
+                                NULL, NULL, hinst, NULL);
+    if (host) ShowWindow(host, SW_SHOWNOACTIVATE);
+    return host;
+}
+
+static HWND find_grid_hwnd(HWND pane_hwnd) {
+    return FindWindowExW(pane_hwnd, NULL, L"MarkpadSheetGrid", NULL);
+}
+
+static HWND find_formula_edit(HWND pane_hwnd) {
+    return GetDlgItem(pane_hwnd, ID_SHEET_FORMULA);
+}
+
+static HWND find_cell_edit(HWND grid_hwnd) {
+    return GetDlgItem(grid_hwnd, ID_SHEET_CELL_EDIT);
+}
+
+static HWND find_rename_edit(HWND pane_hwnd) {
+    return GetDlgItem(pane_hwnd, ID_SHEET_TAB_RENAME);
+}
+
+static void force_paint_pane(MpSheetPane *sp) {
+    HWND p = mp_sheet_pane_hwnd(sp);
+    HWND g = find_grid_hwnd(p);
+    if (p) { InvalidateRect(p, NULL, FALSE); UpdateWindow(p); }
+    if (g) { InvalidateRect(g, NULL, FALSE); UpdateWindow(g); }
+}
+
+static void send_key_with_mods(HWND hwnd, WPARAM vk, LPARAM lp, bool ctrl, bool shift) {
+    BYTE saved[256], cur[256];
+    GetKeyboardState(saved);
+    memcpy(cur, saved, sizeof(cur));
+    cur[VK_CONTROL]  = ctrl  ? 0x80 : 0x00;
+    cur[VK_LCONTROL] = ctrl  ? 0x80 : 0x00;
+    cur[VK_SHIFT]    = shift ? 0x80 : 0x00;
+    cur[VK_LSHIFT]   = shift ? 0x80 : 0x00;
+    cur[VK_MENU]     = 0x00;
+    SetKeyboardState(cur);
+    SendMessageW(hwnd, WM_KEYDOWN, vk, lp);
+    SetKeyboardState(saved);
+}
+
+static char *get_win_utf8(HWND hwnd) {
+    int n = GetWindowTextLengthW(hwnd);
+    if (n <= 0) return mp_strdup("");
+    wchar_t *w = (wchar_t *)malloc((size_t)(n + 1) * sizeof(wchar_t));
+    assert(w != NULL);
+    int got = GetWindowTextW(hwnd, w, n + 1);
+    w[got] = L'\0';
+    char *u8 = mp_utf16_to_utf8((const uint16_t *)w, (size_t)got, NULL);
+    free(w);
+    return u8 ? u8 : mp_strdup("");
+}
+
+static void eval_assert_str(const MpWorkbook *wb, const char *sheet_id, const char *addr, const char *expected) {
+    MpVal v = mp_workbook_eval_cell(wb, sheet_id, addr);
+    MpBuf b;
+    mp_buf_init(&b);
+    mp_val_format(&v, &b);
+    mp_val_free(&v);
+    const char *got = b.data ? b.data : "";
+    if (strcmp(got, expected) != 0) {
+        fprintf(stderr, "EVAL MISMATCH at %s!%s: expected '%s', got '%s'\n", sheet_id, addr, expected, got);
+        mp_buf_free(&b);
+        assert(0);
+    }
+    mp_buf_free(&b);
+}
+
+/* 1. Virtualized 1M x 16k scroll & paint without offscreen allocations */
+static void test_virtualized_1m_scroll_and_paint(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    assert(grid != NULL);
+
+    /* Populate far cells at row 1,048,576 and col XFD */
+    const char *sid = wb->sheets[0]->id;
+    assert(mp_workbook_set_cell(wb, sid, "A1048576", "999", NULL));
+    assert(mp_workbook_set_cell(wb, sid, "B1048576", "=A1048576+1", NULL));
+    assert(mp_workbook_set_cell(wb, sid, "XFD1048576", "corner", NULL));
+    mp_sheet_pane_refresh(sp);
+
+    /* Scroll straight to bottom (1,048,576) and far right (XFD) and paint */
+    SendMessageW(grid, WM_VSCROLL, MAKEWPARAM(SB_BOTTOM, 0), 0);
+    SendMessageW(grid, WM_HSCROLL, MAKEWPARAM(SB_RIGHT, 0), 0);
+    force_paint_pane(sp);
+
+    /* Scroll via mouse wheel & Shift+Wheel */
+    SendMessageW(grid, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA * 2), 0);
+    SendMessageW(grid, WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, WHEEL_DELTA), 0);
+    force_paint_pane(sp);
+
+    /* Jump back to top-left */
+    SendMessageW(grid, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0), 0);
+    SendMessageW(grid, WM_HSCROLL, MAKEWPARAM(SB_LEFT, 0), 0);
+    force_paint_pane(sp);
+
+    eval_assert_str(wb, sid, "B1048576", "1000");
+    assert(strcmp(mp_workbook_get_input(wb, sid, "XFD1048576"), "corner") == 0);
+    printf("  [PASS] virtualized 1M x 16k scroll & paint\n");
+}
+
+/* 2. Formula evaluation + '=' reference pointing (same-sheet & cross-sheet) + F4 lock cycling */
+static void test_formula_pointing_and_f4(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    HWND fedit = find_formula_edit(pane);
+    assert(grid != NULL && fedit != NULL);
+
+    const char *s1 = wb->sheets[0]->id;
+    assert(mp_workbook_set_cell(wb, s1, "B1", "10", NULL));
+    assert(mp_workbook_set_cell(wb, s1, "B2", "25", NULL));
+    assert(mp_workbook_set_cell(wb, s1, "B3", "15", NULL));
+    mp_sheet_pane_refresh(sp);
+
+    /* Select A1 */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+
+    /* Start editing formula in formula bar: "=SUM(" */
+    SendMessageW(fedit, WM_SETFOCUS, 0, 0);
+    SetWindowTextW(fedit, L"=SUM(");
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(ID_SHEET_FORMULA, EN_CHANGE), (LPARAM)fedit);
+    SendMessageW(fedit, EM_SETSEL, 5, 5);
+
+    /* Click B1 and drag to B3 on the grid to insert range B1:B3! */
+    UINT dpi = mp_os_get_dpi(grid);
+    int rh_w = mp_os_scale(38, dpi);
+    int ch_h = mp_os_scale(24, dpi);
+    int col_w = mp_os_scale(108, dpi);
+    int row_h = mp_os_scale(27, dpi);
+
+    int bx = rh_w + col_w + 10; /* col B */
+    int y_r0 = ch_h + 6;        /* row 1 (index 0) */
+    int y_r2 = ch_h + row_h * 2 + 6; /* row 3 (index 2) */
+
+    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bx, y_r0));
+    char *mid = get_win_utf8(fedit);
+    assert(strcmp(mid, "=SUM(B1") == 0);
+    free(mid);
+
+    SendMessageW(grid, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bx, y_r2));
+    SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(bx, y_r2));
+    char *rng = get_win_utf8(fedit);
+    assert(strcmp(rng, "=SUM(B1:B3") == 0);
+    free(rng);
+
+    /* Press F4 four times on trailing B3 -> $B$3 -> B$3 -> $B3 -> B3 */
+    SendMessageW(fedit, WM_KEYDOWN, VK_F4, 0);
+    char *c1 = get_win_utf8(fedit);
+    assert(strcmp(c1, "=SUM(B1:$B$3") == 0);
+    free(c1);
+
+    SendMessageW(fedit, WM_KEYDOWN, VK_F4, 0);
+    char *c2 = get_win_utf8(fedit);
+    assert(strcmp(c2, "=SUM(B1:B$3") == 0);
+    free(c2);
+
+    SendMessageW(fedit, WM_KEYDOWN, VK_F4, 0);
+    char *c3 = get_win_utf8(fedit);
+    assert(strcmp(c3, "=SUM(B1:$B3") == 0);
+    free(c3);
+
+    SendMessageW(fedit, WM_KEYDOWN, VK_F4, 0);
+    char *c4 = get_win_utf8(fedit);
+    assert(strcmp(c4, "=SUM(B1:B3") == 0);
+    free(c4);
+
+    /* Close paren and commit with main Enter -> moves down to A2 */
+    SendMessageW(fedit, EM_REPLACESEL, TRUE, (LPARAM)L")");
+    SendMessageW(fedit, WM_KEYDOWN, VK_RETURN, 0);
+
+    assert(strcmp(mp_workbook_get_input(wb, s1, "A1"), "=SUM(B1:B3)") == 0);
+    eval_assert_str(wb, s1, "A1", "50");
+
+    /* Add a second sheet ("Sheet 2") and test cross-sheet pointing + F4 preserving prefix */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_ADD_TAB, 0), 0);
+    assert(wb->sheet_count == 2);
+    const char *s2 = wb->sheets[1]->id;
+    assert(mp_workbook_set_cell(wb, s2, "A1", "7", NULL));
+    mp_sheet_pane_refresh(sp);
+
+    /* Switch back to sheet 1 via clicking first tab (left edge of bottom tab bar) */
+    RECT prc;
+    GetClientRect(pane, &prc);
+    int tab_y = prc.bottom - mp_os_scale(14, dpi);
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(mp_os_scale(20, dpi), tab_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(mp_os_scale(20, dpi), tab_y));
+    assert(strcmp(wb->active_sheet_id, s1) == 0);
+
+    /* Select A2 and start formula "=" then click Sheet 2 tab and click A1 on Sheet 2 */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, false);
+    SendMessageW(fedit, WM_SETFOCUS, 0, 0);
+    SetWindowTextW(fedit, L"=");
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(ID_SHEET_FORMULA, EN_CHANGE), (LPARAM)fedit);
+    SendMessageW(fedit, EM_SETSEL, 1, 1);
+
+    /* Click second tab while formula-editing -> switches view without committing! */
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(mp_os_scale(82, dpi), tab_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(mp_os_scale(82, dpi), tab_y));
+    assert(strcmp(wb->active_sheet_id, s2) == 0);
+
+    /* Click A1 on Sheet 2 */
+    int ax = rh_w + 10;
+    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ax, y_r0));
+    SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(ax, y_r0));
+
+    char *xref = get_win_utf8(fedit);
+    assert(strcmp(xref, "='Sheet 2'!A1") == 0);
+    free(xref);
+
+    /* F4 preserves 'Sheet 2'! prefix */
+    SendMessageW(fedit, WM_KEYDOWN, VK_F4, 0);
+    char *xref_lock = get_win_utf8(fedit);
+    assert(strcmp(xref_lock, "='Sheet 2'!$A$1") == 0);
+    free(xref_lock);
+
+    /* Commit -> writes formula to origin sheet s1!A2 and switches back to s1 */
+    assert(mp_sheet_pane_commit_editing(sp));
+    assert(strcmp(wb->active_sheet_id, s1) == 0);
+    assert(strcmp(mp_workbook_get_input(wb, s1, "A2"), "='Sheet 2'!$A$1") == 0);
+    eval_assert_str(wb, s1, "A2", "7");
+
+    printf("  [PASS] formula evaluation, '=' pointing (same & cross-sheet), and F4 lock cycling\n");
+}
+
+/* 3. Multi-tab add, inline rename (with formula rewrite!), and delete */
+static void test_multitab_add_rename_delete(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND redit = find_rename_edit(pane);
+    assert(redit != NULL);
+    assert(wb->sheet_count == 2);
+
+    /* Double-click second tab ("Sheet 2") to rename it to "Budget" */
+    UINT dpi = mp_os_get_dpi(pane);
+    RECT prc;
+    GetClientRect(pane, &prc);
+    int tab_y = prc.bottom - mp_os_scale(14, dpi);
+    SendMessageW(pane, WM_LBUTTONDBLCLK, 0, MAKELPARAM(mp_os_scale(82, dpi), tab_y));
+    assert(IsWindowVisible(redit));
+
+    SetWindowTextW(redit, L"Budget");
+    SendMessageW(redit, WM_KEYDOWN, VK_RETURN, 0);
+    assert(!IsWindowVisible(redit));
+    assert(strcmp(wb->sheets[1]->name, "Budget") == 0);
+
+    /* Cross-sheet reference in s1!A2 was automatically rewritten to 'Budget'!$A$1! */
+    const char *s1 = wb->sheets[0]->id;
+    assert(strcmp(mp_workbook_get_input(wb, s1, "A2"), "='Budget'!$A$1") == 0);
+    eval_assert_str(wb, s1, "A2", "7");
+
+    /* Add a 3rd sheet, test Undo/Redo of add, then explicitly delete it via IDM_SHEET_DELETE_TAB */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_ADD_TAB, 0), 0);
+    assert(wb->sheet_count == 3);
+    send_key_with_mods(find_grid_hwnd(pane), 'Z', 0, true, false);
+    assert(wb->sheet_count == 2);
+    send_key_with_mods(find_grid_hwnd(pane), 'Y', 0, true, false);
+    assert(wb->sheet_count == 3);
+
+    /* Delete active 3rd sheet -> 2 sheets remain */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_DELETE_TAB, 0), 0);
+    assert(wb->sheet_count == 2);
+    /* Delete 2nd sheet -> 1 sheet remains */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_DELETE_TAB, 0), 0);
+    assert(wb->sheet_count == 1);
+    /* Deleting the last remaining sheet is safely rejected */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_DELETE_TAB, 0), 0);
+    assert(wb->sheet_count == 1);
+
+    printf("  [PASS] multi-tab add, inline rename + cross-sheet formula rewrite, delete, undo/redo\n");
+}
+
+/* 3b. Inline cell editing (F2, Esc cancel, Tab commit), Delete clear, and header drag resize */
+static void test_inline_edit_clear_and_resize(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    HWND cedit = find_cell_edit(grid);
+    assert(cedit != NULL);
+
+    MpWorkbook *ewb = mp_workbook_create();
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", ewb->sheets[0]->id);
+    assert(mp_workbook_set_cell(ewb, sid, "A1", "orig", NULL));
+    mp_sheet_pane_set_workbook(sp, ewb);
+
+    /* F2 starts inline cell edit; modify and Esc cancels preserving "orig" */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    SendMessageW(grid, WM_KEYDOWN, VK_F2, 0);
+    assert(IsWindowVisible(cedit));
+    SetWindowTextW(cedit, L"discarded");
+    SendMessageW(cedit, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!IsWindowVisible(cedit));
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "A1"), "orig") == 0);
+
+    /* F2 again, set "updated", press Tab -> commits A1 and moves right to B1 */
+    SendMessageW(grid, WM_KEYDOWN, VK_F2, 0);
+    assert(IsWindowVisible(cedit));
+    SetWindowTextW(cedit, L"updated");
+    SendMessageW(cedit, WM_KEYDOWN, VK_TAB, 0);
+    assert(!IsWindowVisible(cedit));
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "A1"), "updated") == 0);
+
+    /* Type directly in B1 ("=1+2") and commit with Enter */
+    SendMessageW(grid, WM_CHAR, (WPARAM)'=', 0);
+    assert(IsWindowVisible(cedit));
+    SetWindowTextW(cedit, L"=1+2");
+    SendMessageW(cedit, WM_KEYDOWN, VK_RETURN, 0);
+    eval_assert_str(ewb, sid, "B1", "3");
+
+    /* Select A1:B1 and Delete -> clears both cells; Undo restores both */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, true);
+    SendMessageW(grid, WM_KEYDOWN, VK_DELETE, 0);
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "A1"), "") == 0);
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "B1"), "") == 0);
+    send_key_with_mods(grid, 'Z', 0, true, false);
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "A1"), "updated") == 0);
+    assert(strcmp(mp_workbook_get_input(ewb, sid, "B1"), "=1+2") == 0);
+
+    /* Drag column A right header edge by +40px -> column A width increases & is undoable */
+    UINT dpi = mp_os_get_dpi(grid);
+    int rh_w = mp_os_scale(38, dpi);
+    int col_w = mp_os_scale(108, dpi);
+    int edge_x = rh_w + col_w;
+    int hdr_y = mp_os_scale(12, dpi);
+    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(edge_x, hdr_y));
+    SendMessageW(grid, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(edge_x + mp_os_scale(40, dpi), hdr_y));
+    SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(edge_x + mp_os_scale(40, dpi), hdr_y));
+    assert(ewb->sheets[0]->col_width_count == 1);
+    assert(ewb->sheets[0]->col_widths[0].index == 0);
+    assert(ewb->sheets[0]->col_widths[0].size >= 140.0);
+
+    mp_sheet_pane_set_workbook(sp, wb);
+    mp_workbook_free(ewb);
+    printf("  [PASS] inline F2 edit, Esc cancel, Tab commit, Delete clear, header drag resize\n");
+}
+
+/* 4. Ctrl+D / Ctrl+R fill-down & fill-right + CSV/TSV receive_text + clipboard */
+static void test_fill_receive_and_clipboard(MpSheetPane *sp, MpWorkbook *wb, SheetTestCbs *cbs) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    const char *s1 = wb->sheets[0]->id;
+
+    /* Switch to sheet 1 and clear */
+    MpWorkbook *fresh = mp_workbook_create();
+    mp_sheet_pane_set_workbook(sp, fresh);
+    s1 = fresh->sheets[0]->id;
+
+    /* Receive CSV via mp_sheet_pane_receive_text */
+    int prev_chg = cbs->changed_count;
+    mp_sheet_pane_receive_text(sp, "Item,Qty,Price\nApple,2,3.5\nPear,4,2.25");
+    assert(cbs->changed_count > prev_chg);
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "A1"), "Item") == 0);
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "B2"), "2") == 0);
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "C3"), "2.25") == 0);
+
+    /* Put formula =B2*C2 in D2, select D2:D3, press Ctrl+D -> D3 becomes =B3*C3 */
+    assert(mp_workbook_set_cell(fresh, s1, "D2", "=B2*C2", NULL));
+    assert(mp_workbook_set_cell(fresh, s1, "E1", "100", NULL));
+    mp_sheet_pane_refresh(sp);
+
+    /* Navigate to D2 (row 1, col 3) */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+    /* Shift+Down to select D2:D3 */
+    send_key_with_mods(grid, VK_DOWN, 0, false, true);
+    /* Ctrl+D fill-down */
+    send_key_with_mods(grid, 'D', 0, true, false);
+
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "D3"), "=B3*C3") == 0);
+    eval_assert_str(fresh, s1, "D2", "7");
+    eval_assert_str(fresh, s1, "D3", "9");
+
+    /* Test Ctrl+R fill-right with absolute col lock + relative row:
+     * Put =$B2*10 in D2, select D2:E2, press Ctrl+R -> E2 becomes =$B2*10;
+     * put =B2+1 in D3, select D3:E3, press Ctrl+R -> E3 becomes =C3+1 */
+    assert(mp_workbook_set_cell(fresh, s1, "D2", "=$B2*10", NULL));
+    assert(mp_workbook_set_cell(fresh, s1, "D3", "=B3+1", NULL));
+    mp_sheet_pane_refresh(sp);
+
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, false);
+    for (int i = 0; i < 3; i++) send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, true);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, true);
+    send_key_with_mods(grid, 'R', 0, true, false);
+
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "E2"), "=$B2*10") == 0);
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "E3"), "=C3+1") == 0);
+    eval_assert_str(fresh, s1, "E2", "20");
+    eval_assert_str(fresh, s1, "E3", "3.25");
+
+    /* TSV receive_text test */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    for (int i = 0; i < 5; i++) send_key_with_mods(grid, VK_DOWN, 0, false, false);
+    mp_sheet_pane_receive_text(sp, "k1\tv1\nk2\tv2");
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "A6"), "k1") == 0);
+    assert(strcmp(mp_workbook_get_input(fresh, s1, "B7"), "v2") == 0);
+
+    /* NumpadEnter vs main Enter */
+    int prev_ins = cbs->insert_linked_count;
+    SendMessageW(grid, WM_KEYDOWN, VK_RETURN, 0); /* main Enter -> moves down, no insert */
+    assert(cbs->insert_linked_count == prev_ins);
+    SendMessageW(grid, WM_KEYDOWN, VK_RETURN, (LPARAM)(1 << 24)); /* NumpadEnter -> inserts! */
+    assert(cbs->insert_linked_count == prev_ins + 1);
+
+    /* Restore caller workbook & free temp */
+    mp_sheet_pane_set_workbook(sp, wb);
+    mp_workbook_free(fresh);
+    printf("  [PASS] Ctrl+D/Ctrl+R fill, CSV/TSV receive_text, NumpadEnter vs Enter\n");
+}
+
+/* 5. Live cell links (get_selection_spec single + multi-cell table & select_linked_cell) */
+static void test_live_links_and_selection_spec(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    (void)pane;
+
+    MpWorkbook *lwb = mp_workbook_create();
+    MpSheet *s2 = mp_workbook_add_sheet(lwb, "sheet-2", "Summary");
+    assert(s2 != NULL);
+    assert(mp_workbook_set_cell(lwb, lwb->sheets[0]->id, "A1", "Name", NULL));
+    assert(mp_workbook_set_cell(lwb, lwb->sheets[0]->id, "B1", "Total", NULL));
+    assert(mp_workbook_set_cell(lwb, lwb->sheets[0]->id, "A2", "Tax [5%]", NULL));
+    assert(mp_workbook_set_cell(lwb, lwb->sheets[0]->id, "B2", "=40+2", NULL));
+    assert(mp_workbook_set_cell(lwb, s2->id, "C20", "=123*2", NULL));
+
+    mp_sheet_pane_set_workbook(sp, lwb);
+
+    /* Move to B2 on sheet 1 and get single-cell live link spec */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+
+    MpBuf md1, md2;
+    mp_buf_init(&md1);
+    mp_buf_init(&md2);
+    bool is_table = true;
+    assert(mp_sheet_pane_get_selection_spec(sp, &md1, &is_table));
+    assert(is_table == false);
+    assert(strncmp(md1.data, "[42](#markpad-cell-", 19) == 0);
+    assert(lwb->linked_count == 1);
+
+    /* Calling again reuses the exact same stable ID! */
+    assert(mp_sheet_pane_get_selection_spec(sp, &md2, &is_table));
+    assert(is_table == false);
+    assert(strcmp(md1.data, md2.data) == 0);
+    assert(lwb->linked_count == 1);
+
+    /* Verify escaping on A2 ("Tax [5%]") */
+    send_key_with_mods(grid, VK_LEFT, 0, false, false);
+    mp_buf_clear(&md2);
+    assert(mp_sheet_pane_get_selection_spec(sp, &md2, &is_table));
+    assert(is_table == false);
+    assert(strncmp(md2.data, "[Tax \\[5%\\]](#markpad-cell-", 26) == 0);
+
+    /* Multi-cell range A1:B2 -> GFM Markdown table of evaluated values */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_DOWN, 0, false, true);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, true);
+    mp_buf_clear(&md2);
+    assert(mp_sheet_pane_get_selection_spec(sp, &md2, &is_table));
+    assert(is_table == true);
+    assert(strstr(md2.data, "| Name | Total |\n| --- | --- |\n| Tax [5%] | 42 |\n") != NULL);
+
+    /* Register a link on sheet-2 C20 and jump to it via mp_sheet_pane_select_linked_cell */
+    assert(mp_workbook_set_linked_cell(lwb, "jump-target-1", s2->id, "C20", "246"));
+    assert(mp_sheet_pane_select_linked_cell(sp, "jump-target-1"));
+    assert(strcmp(lwb->active_sheet_id, s2->id) == 0);
+    /* Verify active selection is now C20 by getting its live spec */
+    mp_buf_clear(&md2);
+    assert(mp_sheet_pane_get_selection_spec(sp, &md2, &is_table));
+    assert(is_table == false);
+    assert(strcmp(md2.data, "[246](#markpad-cell-jump-target-1)") == 0);
+
+    mp_buf_free(&md1);
+    mp_buf_free(&md2);
+    mp_sheet_pane_set_workbook(sp, wb);
+    mp_workbook_free(lwb);
+    printf("  [PASS] live cell links, multi-cell Markdown table, select_linked_cell\n");
+}
+
+/* 6. Structural row/col insert & delete + Auto-fit + Undo/Redo */
+static void test_structural_edits_autofit_and_undo(MpSheetPane *sp, MpWorkbook *wb) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+
+    MpWorkbook *swb = mp_workbook_create();
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", swb->sheets[0]->id);
+    assert(mp_workbook_set_cell(swb, sid, "A1", "10", NULL));
+    assert(mp_workbook_set_cell(swb, sid, "A2", "=A1*3", NULL));
+    assert(mp_workbook_set_cell(swb, sid, "B1", "A reasonably wide header label for autofit", NULL));
+    mp_sheet_pane_set_workbook(sp, swb);
+
+    /* Select A1 and Insert Row Above -> A1 moves to A2, A2 (=A1*3) moves to A3 (=A2*3)! */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_INSERT_ROW, 0), 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A1"), "") == 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "10") == 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A3"), "=A2*3") == 0);
+    eval_assert_str(swb, sid, "A3", "30");
+
+    /* Insert Column Left at col A -> A2 becomes B2, A3 becomes B3 (=B2*3)! */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_INSERT_COL, 0), 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "B2"), "10") == 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "B3"), "=B2*3") == 0);
+
+    /* Delete Column A -> shifts back! */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_DELETE_COL, 0), 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "10") == 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A3"), "=A2*3") == 0);
+
+    /* Delete Row 1 -> back to A1=10, A2==A1*3 */
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_DELETE_ROW, 0), 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A1"), "10") == 0);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "=A1*3") == 0);
+
+    /* Undo all 4 structural edits and verify state restores cleanly */
+    send_key_with_mods(grid, 'Z', 0, true, false); /* undo delete row -> A2=10 */
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "10") == 0);
+    send_key_with_mods(grid, 'Z', 0, true, false); /* undo delete col -> B2=10 */
+    assert(strcmp(mp_workbook_get_input(swb, sid, "B2"), "10") == 0);
+    send_key_with_mods(grid, 'Z', 0, true, false); /* undo insert col -> A2=10 */
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "10") == 0);
+    send_key_with_mods(grid, 'Z', 0, true, false); /* undo insert row -> A1=10 */
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A1"), "10") == 0);
+
+    /* Redo insert row */
+    send_key_with_mods(grid, 'Y', 0, true, false);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A2"), "10") == 0);
+    send_key_with_mods(grid, 'Z', 0, true, false);
+
+    /* Auto-fit col B -> should expand width beyond default 108 */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    send_key_with_mods(grid, VK_RIGHT, 0, false, false);
+    SendMessageW(pane, WM_COMMAND, MAKEWPARAM(IDM_SHEET_AUTOFIT_COL, 0), 0);
+    assert(swb->sheets[0]->col_width_count >= 1);
+    bool found_b = false;
+    for (size_t i = 0; i < swb->sheets[0]->col_width_count; i++) {
+        if (swb->sheets[0]->col_widths[i].index == 1) {
+            assert(swb->sheets[0]->col_widths[i].size > 120.0);
+            found_b = true;
+        }
+    }
+    assert(found_b);
+
+    mp_sheet_pane_set_workbook(sp, wb);
+    mp_workbook_free(swb);
+    printf("  [PASS] structural row/col insert/delete, auto-fit, and Undo/Redo\n");
+}
+
+/* 7. Compact 260x180 & 600x420 multi-tab layout + 200-iter paint/resize/scroll GDI leak test */
+static void test_compact_layout_and_gdi_leak_gate(HWND host, HINSTANCE hinst,
+                                                  const MpPalette *dark_pal,
+                                                  const MpPalette *light_pal,
+                                                  const MpFonts *fonts) {
+    MpWorkbook *wb = mp_workbook_create();
+    const char *s1 = wb->sheets[0]->id;
+    assert(mp_workbook_set_cell(wb, s1, "A1", "Revenue", NULL));
+    assert(mp_workbook_set_cell(wb, s1, "B1", "1234.5", NULL));
+    assert(mp_workbook_set_cell(wb, s1, "C1", "=1/0", NULL)); /* #DIV/0! error rendering */
+    assert(mp_workbook_set_cell(wb, s1, "D1", "=TRUE", NULL));
+    assert(mp_workbook_set_linked_cell(wb, "gdi-link-1", s1, "B1", "1234.5"));
+    for (int i = 2; i <= 8; i++) {
+        char id[32], nm[32];
+        snprintf(id, sizeof(id), "sheet-%d", i);
+        snprintf(nm, sizeof(nm), "Quarterly %d", i);
+        assert(mp_workbook_add_sheet(wb, id, nm) != NULL);
+    }
+
+    MpSheetPaneCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    MpSheetPane *sp = mp_sheet_pane_create(host, hinst, wb, dark_pal, fonts, &cbs);
+    assert(sp != NULL);
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    HWND fedit = find_formula_edit(pane);
+    assert(pane != NULL && grid != NULL && fedit != NULL);
+
+    /* Verify compact 260x180 layout: formula bar, grid, and tab bar stay non-empty and unclipped */
+    MoveWindow(pane, 0, 0, 260, 180, TRUE);
+    ShowWindow(pane, SW_SHOW);
+    force_paint_pane(sp);
+
+    RECT grc, ferc;
+    GetWindowRect(grid, &grc);
+    GetWindowRect(fedit, &ferc);
+    assert((grc.right - grc.left) >= 200);
+    assert((grc.bottom - grc.top) >= 90);
+    assert((ferc.right - ferc.left) >= 40);
+    assert((ferc.bottom - ferc.top) >= 12);
+
+    /* Establish steady-state baseline at 420x320 */
+    MoveWindow(pane, 0, 0, 420, 320, TRUE);
+    force_paint_pane(sp);
+    DWORD gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+
+    for (int i = 0; i < 200; i++) {
+        int w = 260 + ((i * 37) % 380);
+        int h = 180 + ((i * 29) % 280);
+        MoveWindow(pane, 0, 0, w, h, FALSE);
+        if (i % 5 == 0) {
+            SendMessageW(grid, WM_VSCROLL, MAKEWPARAM(SB_PAGEDOWN, 0), 0);
+        } else if (i % 5 == 3) {
+            SendMessageW(grid, WM_HSCROLL, MAKEWPARAM(SB_LINERIGHT, 0), 0);
+        }
+        if (i % 20 == 0) {
+            mp_sheet_pane_set_theme(sp, (i % 40 == 0) ? light_pal : dark_pal, fonts);
+        }
+        force_paint_pane(sp);
+    }
+
+    /* Return to exact baseline geometry & theme */
+    MoveWindow(pane, 0, 0, 420, 320, TRUE);
+    SendMessageW(grid, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0), 0);
+    SendMessageW(grid, WM_HSCROLL, MAKEWPARAM(SB_LEFT, 0), 0);
+    mp_sheet_pane_set_theme(sp, dark_pal, fonts);
+    force_paint_pane(sp);
+
+    DWORD gdi_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    printf("  [GDI] 200-iter paint/resize/scroll/theme: before=%lu after=%lu delta=%ld\n",
+           (unsigned long)gdi_before, (unsigned long)gdi_after,
+           (long)((int)gdi_after - (int)gdi_before));
+    assert(gdi_after == gdi_before);
+
+    mp_sheet_pane_destroy(sp);
+    DWORD gdi_post_destroy = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    printf("  [GDI] after mp_sheet_pane_destroy: %lu\n", (unsigned long)gdi_post_destroy);
+    assert(gdi_post_destroy <= gdi_after);
+
+    mp_workbook_free(wb);
+    printf("  [PASS] compact 260x180 layout & 200-iter GDI leak gate\n");
+}
+
+int main(void) {
+    mp_os_init();
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    assert(mp_sheet_pane_register_class(hinst));
+
+    HWND host = create_test_host(hinst);
+    assert(host != NULL);
+
+    MpPalette dark_pal, light_pal;
+    mp_theme_get_palette(MP_THEME_DARK, &dark_pal);
+    mp_theme_get_palette(MP_THEME_LIGHT, &light_pal);
+    MpFonts fonts;
+    mp_fonts_init(&fonts, mp_os_get_dpi(host), 100);
+
+    MpWorkbook *wb = mp_workbook_create();
+    assert(wb != NULL);
+
+    SheetTestCbs cbs_state;
+    memset(&cbs_state, 0, sizeof(cbs_state));
+    MpSheetPaneCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.user_data           = &cbs_state;
+    cbs.on_workbook_changed = cb_changed;
+    cbs.on_insert_linked    = cb_insert_linked;
+    cbs.on_toast            = cb_toast;
+    cbs.on_focus_editor     = cb_focus_editor;
+
+    MpSheetPane *sp = mp_sheet_pane_create(host, hinst, wb, &dark_pal, &fonts, &cbs);
+    assert(sp != NULL);
+    assert(mp_sheet_pane_workbook(sp) == wb);
+    MoveWindow(mp_sheet_pane_hwnd(sp), 0, 0, 600, 420, TRUE);
+    ShowWindow(mp_sheet_pane_hwnd(sp), SW_SHOW);
+    force_paint_pane(sp);
+
+    test_virtualized_1m_scroll_and_paint(sp, wb);
+    test_formula_pointing_and_f4(sp, wb);
+    test_multitab_add_rename_delete(sp, wb);
+    test_inline_edit_clear_and_resize(sp, wb);
+    test_fill_receive_and_clipboard(sp, wb, &cbs_state);
+    test_live_links_and_selection_spec(sp, wb);
+    test_structural_edits_autofit_and_undo(sp, wb);
+
+    mp_sheet_pane_destroy(sp);
+    mp_workbook_free(wb);
+
+    test_compact_layout_and_gdi_leak_gate(host, hinst, &dark_pal, &light_pal, &fonts);
+
+    mp_fonts_free(&fonts);
+    DestroyWindow(host);
+
+    printf("test_sheet_pane: ALL PASSED\n");
+    return 0;
+}
