@@ -23,25 +23,6 @@ function node(tag, className, text) {
   return element;
 }
 
-function parseTSV(input) {
-  const text = String(input).replace(/\r\n?/g, '\n');
-  const rows = [[]];
-  let field = '', quoted = false;
-  for (let index = 0; index < text.length; index++) {
-    const character = text[index];
-    if (character === '"' && (quoted || field === '')) {
-      if (quoted && text[index + 1] === '"') { field += '"'; index++; }
-      else quoted = !quoted;
-    } else if (!quoted && (character === '\t' || character === '\n')) {
-      rows.at(-1).push(field); field = '';
-      if (character === '\n') rows.push([]);
-    } else field += character;
-  }
-  rows.at(-1).push(field);
-  if (text.endsWith('\n') && rows.at(-1).length === 1 && rows.at(-1)[0] === '') rows.pop();
-  return rows.length ? rows : [['']];
-}
-
 function quoteTSV(value) {
   const text = String(value ?? '');
   return /[\t\r\n"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;

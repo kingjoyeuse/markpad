@@ -11,7 +11,7 @@ import {
   computeFindDecorations,
   createFindHighlight,
 } from '../src/ui/find-highlight.js';
-import { inspectNumericSelection, formatNumber } from '../src/core/numbers.js';
+import { inspectNumericSelection, evaluateCalculatorExpression, formatNumber } from '../src/core/numbers.js';
 
 function createVendorRealm() {
   const ctx = { console, performance };
@@ -298,7 +298,7 @@ test('FindHighlight extension is strictly zero-cost DecorationSet.empty when ina
 
 test('Calculator history (max 50 + Up/Down recall + draft restore), ans adapter, and Help docs', () => {
   const mainSrc = readFileSync('src/main.js', 'utf8');
-  const startIdx = mainSrc.indexOf('// Single calculator evaluation adapter');
+  const startIdx = mainSrc.indexOf('function evalCalcInput(');
   const endIdx = mainSrc.indexOf('function sendToCalculator(');
   assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected calculator adapter/history helpers in src/main.js');
 
@@ -320,6 +320,7 @@ test('Calculator history (max 50 + Up/Down recall + draft restore), ans adapter,
   };
   const ctx = {
     inspectNumericSelection,
+    evaluateCalculatorExpression,
     formatNumber,
     document: mockDoc,
     $: sel => elements[sel],
@@ -375,6 +376,18 @@ test('Calculator history (max 50 + Up/Down recall + draft restore), ans adapter,
   assert.equal(input.value, '20 * 2');
   assert.equal(recallCalcHistory(1, input), true);
   assert.equal(input.value, '99 +');
+
+  // Variable assignment, ans reuse, and unit conversion flow through updateCalculator
+  updateCalculator('tax = 0.08', { equal: true });
+  assert.equal(state().calcVars.tax, 0.08);
+  updateCalculator('100 * (1 + tax)', { equal: true });
+  assert.equal(state().calcValue, 108);
+  assert.equal(state().calcVars.ans, 108);
+  updateCalculator('ans * 2', { equal: true });
+  assert.equal(state().calcValue, 216);
+  updateCalculator('72 f to c', { equal: true });
+  assert.ok(Math.abs(state().calcValue - 22.22222222222222) < 1e-9);
+  assert.match(state().calcFormatted, /°?c$/i);
 
   // History caps cleanly at 50 entries
   for (let i = 1; i <= 60; i++) updateCalculator(`${i} + 1`, { equal: true });
