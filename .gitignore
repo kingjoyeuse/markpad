@@ -4,6 +4,10 @@ dist/
 artifacts/
 test-results/
 tests/artifacts/
+native/build/
+*.obj
+*.pdb
+*.ilk
 __pycache__/
 *.pyc
 *.log
