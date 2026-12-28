@@ -117,16 +117,17 @@ static void calc_layout_probe(HWND pane, bool has_vars, int row, int col,
     int kp_avail_h = (ins_top - ins_gap) - kp_top;
     int cell_w = ((right - left) - kp_gap * 3) / 4;
     int cell_h = (kp_avail_h - kp_gap * 4) / 5;
-    int target_row_h = compact ? mp_os_scale(20, dpi) : mp_os_scale(has_vars ? 24 : 26, dpi);
+    int min_row_h = mp_os_scale(17, dpi);
+    int target_row_h = compact ? min_row_h : mp_os_scale(has_vars ? 24 : 26, dpi);
     if (cell_h > target_row_h) cell_h = target_row_h;
+    if (cell_h < min_row_h) cell_h = min_row_h;
 
     if (out_kx) *out_kx = left + col * (cell_w + kp_gap) + cell_w / 2;
     if (out_ky) *out_ky = kp_top + row * (cell_h + kp_gap) + cell_h / 2;
     if (out_ins_y) {
         int kp_used_bot = kp_top + 5 * cell_h + 4 * kp_gap;
         int nat_ins = kp_used_bot + ins_gap;
-        if (nat_ins + ins_h <= h - pad_bot) ins_top = nat_ins;
-        *out_ins_y = ins_top + ins_h / 2;
+        *out_ins_y = nat_ins + ins_h / 2;
     }
 }
 
@@ -139,14 +140,36 @@ static void test_receive_and_eval_inline(MpCalcPane *cp, CalcTestCbState *st) {
     /* Expression input must be right-aligned (ES_RIGHT) like Electron */
     assert((GetWindowLongPtrW(edit, GWL_STYLE) & ES_RIGHT) != 0);
 
+    /* Fresh Calculator must insert "0" cleanly (P1-7) */
     memset(st, 0, sizeof(*st));
-    mp_calc_pane_receive(cp, "2 + 3 * 4");
+    assert(mp_calc_pane_insert_result(cp));
+    assert(st->insert_count == 1);
+    assert(strcmp(st->last_inserted, "0") == 0);
+
+    /* Preview-only mp_calc_pane_receive (P1-7): does NOT mutate ans until commit/insert */
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_receive(cp, "2 + 3 * 4"));
+    char out[128];
+    /* ans is NOT yet 14 before commit/insert */
+    assert(!mp_calc_pane_eval_inline(cp, "ans * 2", out, sizeof(out)));
+
+    /* Insert commits dirty preview and updates ans to 14 */
     assert(mp_calc_pane_insert_result(cp));
     assert(st->insert_count == 1);
     assert(strcmp(st->last_inserted, "14") == 0);
 
+    /* Blank / invalid receive must return false without touching existing ans or input */
+    assert(!mp_calc_pane_receive(cp, "   "));
+    assert(!mp_calc_pane_receive(cp, "not an expression ???"));
+    assert(mp_calc_pane_eval_inline(cp, "ans * 2", out, sizeof(out)));
+    assert(strcmp(out, " = 28") == 0);
+
+    /* Valid receive in preview mode must NOT overwrite existing ans = 14 */
+    assert(mp_calc_pane_receive(cp, "100 + 23"));
+    assert(mp_calc_pane_eval_inline(cp, "ans * 2", out, sizeof(out)));
+    assert(strcmp(out, " = 28") == 0);
+
     /* Inline evaluation must NOT mutate ans or history */
-    char out[128];
     assert(mp_calc_pane_eval_inline(cp, "10 + 5", out, sizeof(out)));
     assert(strcmp(out, " = 15") == 0);
 
@@ -224,12 +247,15 @@ static void test_electron_keypad_and_bottom_insert(MpCalcPane *cp, CalcTestCbSta
     int kx = 0, ky = 0;
     char buf[128];
 
-    /* 1. Click C (Row 0, Col 0) -> clears entry and committed state */
+    /* 1. Click C (Row 0, Col 0) -> clears entry and resets committed result to "0" (P1-7) */
     calc_keypad_cell_center(pane, true, 0, 0, &kx, &ky);
     send_click(pane, kx, ky);
     get_edit_utf8(edit, buf, sizeof(buf));
     assert(buf[0] == '\0');
-    assert(!mp_calc_pane_insert_result(cp));
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_insert_result(cp));
+    assert(st->insert_count == 1);
+    assert(strcmp(st->last_inserted, "0") == 0);
 
     /* 2. Click digits 5, 0, %, ×, 2, 0, 0, = -> evaluates 50% * 200 = 100 */
     calc_keypad_cell_center(pane, true, 2, 1, &kx, &ky); send_click(pane, kx, ky); /* 5 */
@@ -330,8 +356,16 @@ static void test_history_and_enter_vs_numpad_enter(MpCalcPane *cp, CalcTestCbSta
     assert(st->insert_count == 2);
     assert(strcmp(st->last_inserted, "81") == 0);
 
-    /* Esc returns focus to editor */
+    /* Esc clears non-empty expression first (resetting to "0"), then focuses editor when already empty (P2-6) */
     int prev_focus = st->focus_editor_count;
+    SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(buf[0] == '\0');
+    assert(st->focus_editor_count == prev_focus);
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_insert_result(cp));
+    assert(strcmp(st->last_inserted, "0") == 0);
+
     SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(st->focus_editor_count == prev_focus + 1);
 
@@ -362,39 +396,78 @@ static void test_theme_and_compact_layout(MpCalcPane *cp, CalcTestCbState *st) {
     mp_theme_get_palette(MP_THEME_LIGHT, &light);
     mp_theme_get_palette(MP_THEME_DARK, &dark);
 
-    MpFonts fonts;
-    mp_fonts_init(&fonts, mp_os_get_dpi(pane), 100);
+    MpFonts fonts, fonts_200;
+    UINT dpi = mp_os_get_dpi(pane);
+    mp_fonts_init(&fonts, dpi, 100);
+    mp_fonts_init(&fonts_200, dpi, 200);
 
-    /* Switch themes and paint */
+    /* Switch themes and verify 200% zoom does NOT inflate #calc-expression font (P1-6) */
     mp_calc_pane_set_theme(cp, &light, &fonts);
     force_paint(pane);
+    HFONT f100 = (HFONT)SendMessageW(edit, WM_GETFONT, 0, 0);
+    LOGFONTW lf100;
+    memset(&lf100, 0, sizeof(lf100));
+    assert(f100 != NULL && GetObjectW(f100, sizeof(lf100), &lf100) == sizeof(lf100));
+
+    mp_calc_pane_set_theme(cp, &dark, &fonts_200);
+    force_paint(pane);
+    HFONT f200 = (HFONT)SendMessageW(edit, WM_GETFONT, 0, 0);
+    LOGFONTW lf200;
+    memset(&lf200, 0, sizeof(lf200));
+    assert(f200 != NULL && GetObjectW(f200, sizeof(lf200), &lf200) == sizeof(lf200));
+    assert(abs(lf200.lfHeight) == abs(lf100.lfHeight));
+    assert(abs(lf200.lfHeight) == mp_os_scale(13, dpi));
+
     mp_calc_pane_set_theme(cp, &dark, &fonts);
     force_paint(pane);
 
-    /* Compact 280x170 dp card (matching 600x420 @ 150% DPI screenshot 05): keypad & bottom insert stay visible! */
-    UINT dpi = mp_os_get_dpi(pane);
-    mp_calc_pane_receive(cp, "7 + 8");
+    /* Compact 280x170 dp card (matching 600x420 @ 150% DPI screenshot 05):
+     * Keypad stays readable (>= max(17dp, key_font_h + 4)) and card scrolls vertically via WM_MOUSEWHEEL! */
+    assert(mp_calc_pane_receive(cp, "7 + 8"));
     int cw = mp_os_scale(280, dpi);
     int ch = mp_os_scale(170, dpi);
     MoveWindow(pane, 0, 0, cw, ch, TRUE);
     force_paint(pane);
 
-    /* Verify keypad key '9' (Row 1, Col 2) is visible & clickable at 170dp compact height */
-    int kx = 0, ky = 0, ins_y = 0;
-    calc_layout_probe(pane, true, 1, 2, &kx, &ky, &ins_y);
+    RECT erc_top;
+    GetWindowRect(edit, &erc_top);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&erc_top, 2);
+
+    /* Verify keypad key '9' (Row 1, Col 2) is clickable at readable height >= 17dp */
+    int kx = 0, ky = 0;
+    calc_layout_probe(pane, true, 1, 2, &kx, &ky, NULL);
+    int ky_r0 = 0;
+    calc_layout_probe(pane, true, 0, 2, NULL, &ky_r0, NULL);
+    assert((ky - ky_r0) >= mp_os_scale(17, dpi));
     send_click(pane, kx, ky);
     char cbuf[64];
     get_edit_utf8(edit, cbuf, sizeof(cbuf));
     assert(strcmp(cbuf, "9") == 0);
 
-    /* Verify bottom insert button works at 170dp compact height */
+    /* Scroll down via WM_MOUSEWHEEL to reveal bottom insert button in compact 170dp card */
+    SendMessageW(pane, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA * 4), 0);
+    force_paint(pane);
+    RECT erc_scrolled;
+    GetWindowRect(edit, &erc_scrolled);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&erc_scrolled, 2);
+    assert(erc_scrolled.top < erc_top.top);
+
+    /* Click bottom insert button near the bottom of the scrolled compact card */
     memset(st, 0, sizeof(*st));
-    send_click(pane, cw / 2, ins_y);
+    send_click(pane, cw / 2, ch - mp_os_scale(12, dpi));
     assert(st->insert_count == 1);
     assert(strcmp(st->last_inserted, "9") == 0);
 
-    /* Compact 240x140 layout: zero crash, EDIT strictly inside client rect (zero clipping) */
-    mp_calc_pane_receive(cp, "tax = 0.08");
+    /* Scroll back up to top and verify edit_expr returns to original position */
+    SendMessageW(pane, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA * 6), 0);
+    force_paint(pane);
+    RECT erc_back;
+    GetWindowRect(edit, &erc_back);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&erc_back, 2);
+    assert(erc_back.top == erc_top.top);
+
+    /* Compact 240x140 layout: zero crash, EDIT strictly inside client rect at scroll_y = 0 */
+    assert(mp_calc_pane_receive(cp, "tax = 0.08"));
     MoveWindow(pane, 0, 0, 240, 140, TRUE);
     force_paint(pane);
 
@@ -409,7 +482,7 @@ static void test_theme_and_compact_layout(MpCalcPane *cp, CalcTestCbState *st) {
     assert((erc.right - erc.left) >= 40);
     assert((erc.bottom - erc.top) >= 10);
 
-    /* Extreme narrow/short & zero resize doesn't crash */
+    /* Extreme narrow/short & zero resize doesn't crash, and tall resize resets scroll_y = 0 */
     MoveWindow(pane, 0, 0, 120, 80, TRUE);
     force_paint(pane);
     MoveWindow(pane, 0, 0, 0, 0, TRUE);
@@ -417,6 +490,7 @@ static void test_theme_and_compact_layout(MpCalcPane *cp, CalcTestCbState *st) {
     MoveWindow(pane, 0, 0, 280, 320, TRUE);
     force_paint(pane);
 
+    mp_fonts_free(&fonts_200);
     mp_fonts_free(&fonts);
 }
 
@@ -440,12 +514,16 @@ static void test_200_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
     MoveWindow(pane, 0, 0, 280, 320, TRUE);
     mp_calc_pane_set_theme(cp, pal_dark, fonts);
     force_paint(pane);
-    DWORD gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD gdi_before  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD user_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
 
     for (int i = 0; i < 200; i++) {
         int w = (i % 4 == 0) ? 240 : (240 + (i % 5) * 35);
         int h = (i % 4 == 0) ? 170 : (140 + (i % 6) * 38);
         MoveWindow(pane, 0, 0, w, h, TRUE);
+        if (i % 4 == 0) {
+            SendMessageW(pane, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+        }
         if (i % 5 == 0) {
             mp_calc_pane_set_theme(cp, (i % 10 == 0) ? pal_light : pal_dark, fonts);
         }
@@ -456,11 +534,15 @@ static void test_200_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
     MoveWindow(pane, 0, 0, 280, 320, TRUE);
     mp_calc_pane_set_theme(cp, pal_dark, fonts);
     force_paint(pane);
-    DWORD gdi_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-    printf("  [GDI] 200-iter paint/resize/theme: before=%lu after=%lu delta=%ld\n",
+    DWORD gdi_after  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD user_after = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    printf("  [GDI/USER] 200-iter paint/resize/theme/wheel: GDI %lu->%lu (delta=%ld) USER %lu->%lu (delta=%ld)\n",
            (unsigned long)gdi_before, (unsigned long)gdi_after,
-           (long)((int)gdi_after - (int)gdi_before));
+           (long)((int)gdi_after - (int)gdi_before),
+           (unsigned long)user_before, (unsigned long)user_after,
+           (long)((int)user_after - (int)user_before));
     assert(gdi_after == gdi_before);
+    assert(user_after == user_before);
 
     mp_calc_pane_destroy(cp);
     DWORD gdi_post_destroy = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
