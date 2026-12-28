@@ -297,6 +297,15 @@ static MpThemePref theme_pref_from_str(const char *s) {
     return MP_THEME_SYSTEM;
 }
 
+static bool is_blank_utf8(const char *s, size_t len) {
+    if (!s || len == 0) return true;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+    }
+    return true;
+}
+
 static bool is_edit_hwnd(HWND hwnd) {
     if (!hwnd) return false;
     wchar_t cls[32];
@@ -577,7 +586,7 @@ static void mp_app_set_theme(MpThemePref pref) {
 static void mp_window_set_zoom(MpWindow *w, int pct) {
     if (!w) return;
     if (pct < 50) pct = 50;
-    if (pct > 250) pct = 250;
+    if (pct > 300) pct = 300;
     if (pct == w->zoom_pct) return;
     w->zoom_pct = pct;
     mp_fonts_free(&w->fonts);
@@ -655,11 +664,18 @@ static void mp_window_send_to_calc(MpWindow *w) {
     if (!w || !w->editor || !w->calc_pane) return;
     size_t slen = 0;
     char *sel = mp_editor_get_selection_text(w->editor, &slen);
-    mp_window_set_calc_open(w, true, true);
-    if (sel && slen > 0) {
-        mp_calc_pane_receive(w->calc_pane, sel);
+    if (!sel || is_blank_utf8(sel, slen)) {
+        free(sel);
+        mp_window_show_toast(w, "Select a number or equation to send to the calculator");
+        return;
     }
+    bool ok = mp_calc_pane_receive(w->calc_pane, sel);
     free(sel);
+    if (ok) {
+        mp_window_set_calc_open(w, true, true);
+    } else {
+        mp_window_show_toast(w, "Selection is not a valid number or equation");
+    }
 }
 
 static void mp_window_eval_inline(MpWindow *w) {
@@ -684,10 +700,14 @@ static void mp_window_send_to_sheet(MpWindow *w) {
     if (!w || !w->editor || !w->sheet_pane) return;
     size_t slen = 0;
     char *sel = mp_editor_get_selection_text(w->editor, &slen);
-    mp_window_set_sheet_open(w, true, true);
-    if (sel && slen > 0) {
-        mp_sheet_pane_receive_text(w->sheet_pane, sel);
+    if (!sel || slen == 0) {
+        free(sel);
+        mp_window_show_toast(w, "Select text to send to the spreadsheet");
+        return;
     }
+    mp_window_set_sheet_open(w, true, false);
+    mp_sheet_pane_receive_text(w->sheet_pane, sel);
+    mp_sheet_pane_focus(w->sheet_pane);
     free(sel);
 }
 
@@ -697,8 +717,18 @@ static void mp_window_insert_from_sheet(MpWindow *w) {
     mp_buf_init(&md);
     bool is_table = false;
     if (mp_sheet_pane_get_selection_spec(w->sheet_pane, &md, &is_table) && md.len > 0) {
-        (void)is_table;
-        mp_editor_insert_text(w->editor, md.data, md.len, false);
+        if (is_table) {
+            MpBuf wrapped;
+            mp_buf_init(&wrapped);
+            if (mp_buf_push_bytes(&wrapped, "\n\n", 2) &&
+                mp_buf_push_bytes(&wrapped, md.data, md.len) &&
+                mp_buf_push_bytes(&wrapped, "\n\n", 2)) {
+                mp_editor_insert_text(w->editor, wrapped.data, wrapped.len, false);
+            }
+            mp_buf_free(&wrapped);
+        } else {
+            mp_editor_insert_text(w->editor, md.data, md.len, false);
+        }
         SetFocus(mp_editor_hwnd(w->editor));
     } else {
         mp_window_show_toast(w, "No spreadsheet selection to insert");
@@ -756,12 +786,7 @@ static void mp_window_refresh_find_from(MpWindow *w, bool jump_to_nearest,
         return;
     }
 
-    size_t body_len = 0;
-    char *body = mp_editor_get_body(w->editor, &body_len);
-    if (body) {
-        mp_find_matches(body, body_len, query, strlen(query), &opts, &w->find_res);
-        free(body);
-    }
+    mp_editor_find_matches(w->editor, query, strlen(query), &opts, &w->find_res);
     free(query);
 
     if (w->find_res.count > 0) {
@@ -937,8 +962,30 @@ static bool mp_window_load_document_bytes(MpWindow *w, const char *raw_utf8, siz
     else memset(&w->disk_fp, 0, sizeof(w->disk_fp));
     w->dirty = dirty;
     w->externally_modified = false;
-    w->saved_bytes = has_fp ? (uint64_t)raw_len : 0;
+    w->saved_bytes = (has_fp && fp && fp->exists)
+                         ? fp->size
+                         : ((has_fp || (wpath && wpath[0] && !dirty)) ? (uint64_t)raw_len : 0);
     w->prospective_bytes = (uint64_t)raw_len;
+
+    bool has_sheet_cells = false;
+    if (w->workbook) {
+        for (size_t i = 0; i < w->workbook->sheet_count; i++) {
+            if (w->workbook->sheets[i] && w->workbook->sheets[i]->cell_count > 0) {
+                has_sheet_cells = true;
+                break;
+            }
+        }
+    }
+    if (has_sheet_cells) {
+        mp_window_set_sheet_open(w, true, false);
+    }
+
+    mp_window_sync_live_links(w, NULL);
+    w->dirty = dirty;
+    if (!dirty && w->hwnd) {
+        KillTimer(w->hwnd, TIMER_CHECKPOINT);
+        w->checkpoint_needed = false;
+    }
 
     if (fast_raw) {
         char sz[32], msg[192];
@@ -1225,6 +1272,7 @@ static void mp_window_new_document(MpWindow *w) {
         return;
     }
     mp_window_replace_workbook(w, mp_workbook_create());
+    w->saved_bytes = 0;
     mp_editor_set_body(w->editor, "", 0, MP_MODE_FORMATTED);
     mp_window_update_title(w);
     mp_window_update_status(w, true);
@@ -2266,11 +2314,16 @@ static void sb_paint(MpWindow *w) {
         free(wstate);
     }
 
-    /* 3. Muted UTF-8 file size: Size: 230 B [ (unsaved) ] */
+    /* 3. Muted UTF-8 file size: Size: <saved> -> <prospective> / Size: <prospective> (unsaved) */
     char size_now[32];
     mp_format_bytes(w->prospective_bytes, size_now, sizeof(size_now));
     char size_lbl[96];
-    if (w->dirty) {
+    bool has_path = (w->file_path && w->file_path[0]);
+    if (has_path && w->dirty && w->saved_bytes != w->prospective_bytes) {
+        char size_saved[32];
+        mp_format_bytes(w->saved_bytes, size_saved, sizeof(size_saved));
+        snprintf(size_lbl, sizeof(size_lbl), "Size: %s \xE2\x86\x92 %s", size_saved, size_now);
+    } else if (!has_path && w->dirty) {
         snprintf(size_lbl, sizeof(size_lbl), "Size: %s (unsaved)", size_now);
     } else {
         snprintf(size_lbl, sizeof(size_lbl), "Size: %s", size_now);
@@ -2570,6 +2623,14 @@ static LRESULT CALLBACK ribbon_tab_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
  * Floating Left-Edge Resize Strip (hwnd_splitter)
  * ============================================================================ */
 
+static void splitter_invalidate_behind(MpWindow *w) {
+    if (!w || !w->hwnd_splitter || !w->editor || !mp_editor_hwnd(w->editor)) return;
+    RECT rc_ed;
+    GetClientRect(w->hwnd_splitter, &rc_ed);
+    MapWindowPoints(w->hwnd_splitter, mp_editor_hwnd(w->editor), (LPPOINT)&rc_ed, 2);
+    InvalidateRect(mp_editor_hwnd(w->editor), &rc_ed, FALSE);
+}
+
 static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     MpWindow *w = (MpWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
@@ -2584,10 +2645,17 @@ static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (!w) break;
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            COLORREF fill = (w->dragging_splitter || w->splitter_hover) ? g_app.pal.accent_soft : g_app.pal.bg;
-            mp_fill_rect(hdc, &rc, fill);
+            if (w->dragging_splitter || w->splitter_hover) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                int bar_w = mp_os_scale(2, w->dpi);
+                if (bar_w < 1) bar_w = 1;
+                int cw = rc.right - rc.left;
+                if (bar_w > cw) bar_w = cw;
+                int bx = rc.left + (cw - bar_w) / 2;
+                RECT bar = { bx, rc.top, bx + bar_w, rc.bottom };
+                mp_fill_rect(hdc, &bar, g_app.pal.accent);
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -2619,6 +2687,7 @@ static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 int w96 = MulDiv(px_w, 96, (int)(w->dpi ? w->dpi : 96));
                 if (w96 < 240) w96 = 240;
                 if (w96 != w->sidebar_w96) {
+                    splitter_invalidate_behind(w);
                     w->sidebar_w96 = w96;
                     mp_window_layout(w);
                     if (w->sheet_pane) mp_sheet_pane_refresh(w->sheet_pane);
@@ -2631,6 +2700,7 @@ static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 w->splitter_tracking = false;
                 if (w->splitter_hover) {
                     w->splitter_hover = false;
+                    if (!w->dragging_splitter) splitter_invalidate_behind(w);
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
@@ -2646,12 +2716,14 @@ static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (w && w->dragging_splitter) {
                 w->dragging_splitter = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
+                if (!w->splitter_hover) splitter_invalidate_behind(w);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
         case WM_CAPTURECHANGED:
             if (w && w->dragging_splitter) {
                 w->dragging_splitter = false;
+                if (!w->splitter_hover) splitter_invalidate_behind(w);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -2927,8 +2999,9 @@ static void mp_window_layout(MpWindow *w) {
     if (side_w > cw - sb_inset) side_w = cw - sb_inset;
     if (side_w < 80) side_w = (cw > 80) ? 80 : cw;
 
-    int calc_base   = (ws_h <= mp_os_scale(560, dpi)) ? mp_os_scale(170, dpi) : mp_os_scale(286, dpi);
-    int min_sheet_h = (ws_h <= mp_os_scale(560, dpi)) ? mp_os_scale(180, dpi) : mp_os_scale(110, dpi);
+    bool compact_h  = (ch <= mp_os_scale(560, dpi));
+    int calc_base   = compact_h ? mp_os_scale(170, dpi) : mp_os_scale(286, dpi);
+    int min_sheet_h = compact_h ? mp_os_scale(180, dpi) : mp_os_scale(110, dpi);
     int calc_h = calc_base;
     if (calc_h > ws_h - min_sheet_h) calc_h = ws_h - min_sheet_h;
     if (calc_h < mp_os_scale(120, dpi)) calc_h = ws_h / 2;
@@ -3154,6 +3227,18 @@ static void cb_editor_link_clicked(void *ud, const char *href) {
     }
 }
 
+static void cb_editor_send_to_calc(void *ud) {
+    mp_window_send_to_calc((MpWindow *)ud);
+}
+
+static void cb_editor_eval_inline(void *ud) {
+    mp_window_eval_inline((MpWindow *)ud);
+}
+
+static void cb_editor_send_to_sheet(void *ud) {
+    mp_window_send_to_sheet((MpWindow *)ud);
+}
+
 static void cb_toast(void *ud, const char *msg) {
     mp_window_show_toast((MpWindow *)ud, msg);
 }
@@ -3272,12 +3357,48 @@ static void mp_window_handle_command(MpWindow *w, WORD id) {
             break;
         }
 
-        case IDM_EDIT_UNDO:        if (w->editor) mp_editor_undo(w->editor); break;
-        case IDM_EDIT_REDO:        if (w->editor) mp_editor_redo(w->editor); break;
-        case IDM_EDIT_CUT:         if (w->editor) mp_editor_cut(w->editor); break;
-        case IDM_EDIT_COPY:        if (w->editor) mp_editor_copy(w->editor); break;
-        case IDM_EDIT_PASTE:       if (w->editor) mp_editor_paste(w->editor); break;
-        case IDM_EDIT_SELECT_ALL:  if (w->editor) mp_editor_select_all(w->editor); break;
+        case IDM_EDIT_UNDO: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, WM_UNDO, 0, 0);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_undo(w->sheet_pane);
+            else if (w->editor) mp_editor_undo(w->editor);
+            break;
+        }
+        case IDM_EDIT_REDO: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, WM_UNDO, 0, 0);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_redo(w->sheet_pane);
+            else if (w->editor) mp_editor_redo(w->editor);
+            break;
+        }
+        case IDM_EDIT_CUT: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, WM_CUT, 0, 0);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_cut(w->sheet_pane);
+            else if (w->editor) mp_editor_cut(w->editor);
+            break;
+        }
+        case IDM_EDIT_COPY: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, WM_COPY, 0, 0);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_copy(w->sheet_pane);
+            else if (w->editor) mp_editor_copy(w->editor);
+            break;
+        }
+        case IDM_EDIT_PASTE: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, WM_PASTE, 0, 0);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_paste(w->sheet_pane);
+            else if (w->editor) mp_editor_paste(w->editor);
+            break;
+        }
+        case IDM_EDIT_SELECT_ALL: {
+            HWND foc = GetFocus();
+            if (is_edit_hwnd(foc)) SendMessageW(foc, EM_SETSEL, 0, (LPARAM)-1);
+            else if (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane)) mp_sheet_pane_select_all(w->sheet_pane);
+            else if (w->editor) mp_editor_select_all(w->editor);
+            break;
+        }
         case IDM_EDIT_FIND:        mp_window_open_find(w, false); break;
         case IDM_EDIT_REPLACE:     mp_window_open_find(w, true); break;
         case IDM_EDIT_LINK:        mp_window_edit_link(w); break;
@@ -3348,7 +3469,10 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
     bool shift = (GetKeyState(VK_SHIFT) < 0);
     bool alt   = (GetKeyState(VK_MENU) < 0);
     bool is_numpad_enter = (vk == VK_RETURN) && ((msg->lParam & (1L << 24)) != 0);
-    bool in_edit = is_edit_hwnd(GetFocus());
+    HWND foc = GetFocus();
+    bool in_edit = is_edit_hwnd(foc);
+    bool editor_has_focus = (w->editor && foc == mp_editor_hwnd(w->editor));
+    bool sheet_has_focus  = (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane));
 
     /* 1. ALWAYS check 3-modifier Alt+Ctrl+Shift+Right FIRST */
     if (ctrl && alt && shift && vk == VK_RIGHT) {
@@ -3376,7 +3500,7 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
             mp_window_insert_from_sheet(w);
             return true;
         }
-        if (!in_edit && w->editor) {
+        if (editor_has_focus) {
             if (vk == '0') { mp_editor_format(w->editor, MP_FMT_PARAGRAPH); return true; }
             if (vk == '1') { mp_editor_format(w->editor, MP_FMT_H1);        return true; }
             if (vk == '2') { mp_editor_format(w->editor, MP_FMT_H2);        return true; }
@@ -3394,13 +3518,18 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
     if (ctrl && shift && !alt) {
         if (vk == 'N') { mp_app_create_window(); return true; }
         if (vk == 'S') { mp_window_save(w, true); return true; }
-        if (!in_edit && w->editor) {
-            if (vk == 'Z') { mp_editor_redo(w->editor);                       return true; }
-            if (vk == 'C') { mp_editor_format(w->editor, MP_FMT_CODE_BLOCK);  return true; }
-            if (vk == 'X') { mp_editor_format(w->editor, MP_FMT_STRIKE);      return true; }
-            if (vk == '7') { mp_editor_format(w->editor, MP_FMT_ORDERED_LIST);return true; }
-            if (vk == '8') { mp_editor_format(w->editor, MP_FMT_BULLET_LIST); return true; }
-            if (vk == '9') { mp_editor_format(w->editor, MP_FMT_BLOCKQUOTE);  return true; }
+        if (vk == 'Z') {
+            if (in_edit || sheet_has_focus) return false;
+            if (w->editor) { mp_editor_redo(w->editor); return true; }
+            return false;
+        }
+        if (editor_has_focus) {
+            if (vk == 'C') { mp_editor_format(w->editor, MP_FMT_CODE_BLOCK);   return true; }
+            if (vk == 'X') { mp_editor_format(w->editor, MP_FMT_STRIKE);       return true; }
+            if (vk == '7') { mp_editor_format(w->editor, MP_FMT_ORDERED_LIST); return true; }
+            if (vk == '8') { mp_editor_format(w->editor, MP_FMT_BULLET_LIST);  return true; }
+            if (vk == 'L') { mp_editor_format(w->editor, MP_FMT_BULLET_LIST);  return true; }
+            if (vk == '9') { mp_editor_format(w->editor, MP_FMT_BLOCKQUOTE);   return true; }
         }
     }
 
@@ -3413,7 +3542,7 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
             case 'W': PostMessageW(w->hwnd, WM_CLOSE, 0, 0); return true;
             case 'F': mp_window_open_find(w, false); return true;
             case 'H': mp_window_open_find(w, true); return true;
-            case 'K': mp_window_edit_link(w); return true;
+            case 'K': if (editor_has_focus) { mp_window_edit_link(w); return true; } break;
             case VK_OEM_PLUS:
             case VK_ADD:
                 mp_window_adjust_zoom(w, 10);
@@ -3426,12 +3555,18 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
             case VK_NUMPAD0:
                 mp_window_set_zoom(w, 100);
                 return true;
-            case 'B': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_BOLD);        return true; } break;
-            case 'I': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_ITALIC);      return true; } break;
-            case 'U': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_UNDERLINE);   return true; } break;
-            case 'E': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_INLINE_CODE); return true; } break;
-            case 'Z': if (!in_edit && w->editor) { mp_editor_undo(w->editor); return true; } break;
-            case 'Y': if (!in_edit && w->editor) { mp_editor_redo(w->editor); return true; } break;
+            case 'B': if (editor_has_focus) { mp_editor_format(w->editor, MP_FMT_BOLD);        return true; } break;
+            case 'I': if (editor_has_focus) { mp_editor_format(w->editor, MP_FMT_ITALIC);      return true; } break;
+            case 'U': if (editor_has_focus) { mp_editor_format(w->editor, MP_FMT_UNDERLINE);   return true; } break;
+            case 'E': if (editor_has_focus) { mp_editor_format(w->editor, MP_FMT_INLINE_CODE); return true; } break;
+            case 'Z':
+                if (in_edit || sheet_has_focus) return false;
+                if (w->editor) { mp_editor_undo(w->editor); return true; }
+                break;
+            case 'Y':
+                if (in_edit || sheet_has_focus) return false;
+                if (w->editor) { mp_editor_redo(w->editor); return true; }
+                break;
             default: break;
         }
     }
@@ -3446,7 +3581,7 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
         return true;
     }
     if (!ctrl && !alt && !shift && vk == VK_ESCAPE &&
-        mp_find_bar_is_open(w->find_bar) && w->editor && GetFocus() == mp_editor_hwnd(w->editor)) {
+        mp_find_bar_is_open(w->find_bar) && editor_has_focus) {
         mp_find_bar_close(w->find_bar);
         return true;
     }
@@ -3501,6 +3636,9 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             ecbs.on_live_cell_clicked = cb_editor_live_cell_clicked;
             ecbs.on_link_clicked = cb_editor_link_clicked;
             ecbs.on_toast = cb_toast;
+            ecbs.on_send_to_calc = cb_editor_send_to_calc;
+            ecbs.on_eval_inline = cb_editor_eval_inline;
+            ecbs.on_send_to_sheet = cb_editor_send_to_sheet;
             w->editor = mp_editor_create(hwnd, g_app.hinst, &g_app.pal, &w->fonts, &ecbs);
 
             MpFindBarCallbacks fcbs;
@@ -3532,7 +3670,7 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             /* Floating left-edge resize strip (hidden until Calc or Sheet opens) */
             w->hwnd_splitter = CreateWindowExW(
-                0, MP_SPLITTER_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS,
+                WS_EX_TRANSPARENT, MP_SPLITTER_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS,
                 0, 0, 5, 100, hwnd, NULL, g_app.hinst, w);
 
             /* Independent upper-right #calc-tab and lower-right #sheet-tab (31x34 dp) */
@@ -3578,6 +3716,21 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             mp_window_update_status(w, true);
             mp_window_layout(w);
             return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+            if (mmi) {
+                UINT dpi = mp_os_get_dpi(hwnd);
+                RECT r = { 0, 0, mp_os_scale(600, dpi), mp_os_scale(420, dpi) };
+                DWORD style   = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+                DWORD exstyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (style == 0) style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+                AdjustWindowRectEx(&r, style, TRUE, exstyle);
+                mmi->ptMinTrackSize.x = r.right - r.left;
+                mmi->ptMinTrackSize.y = r.bottom - r.top;
+                return 0;
+            }
+            break;
         }
         case WM_SIZE:
             if (w && wParam != SIZE_MINIMIZED) {
