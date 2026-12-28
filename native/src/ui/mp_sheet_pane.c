@@ -14,19 +14,22 @@
 #define ID_SHEET_TAB_RENAME 2103
 
 /* Context menu / command IDs */
-#define IDM_SHEET_INSERT_ROW  4101
-#define IDM_SHEET_DELETE_ROW  4102
-#define IDM_SHEET_INSERT_COL  4103
-#define IDM_SHEET_DELETE_COL  4104
-#define IDM_SHEET_AUTOFIT_COL 4105
-#define IDM_SHEET_AUTOFIT_ROW 4106
-#define IDM_SHEET_COPY        4107
-#define IDM_SHEET_CUT         4108
-#define IDM_SHEET_PASTE       4109
-#define IDM_SHEET_INSERT_LINK 4110
-#define IDM_SHEET_ADD_TAB     4111
-#define IDM_SHEET_RENAME_TAB  4112
-#define IDM_SHEET_DELETE_TAB  4113
+#define IDM_SHEET_INSERT_ROW       4101
+#define IDM_SHEET_DELETE_ROW       4102
+#define IDM_SHEET_INSERT_COL       4103
+#define IDM_SHEET_DELETE_COL       4104
+#define IDM_SHEET_AUTOFIT_COL      4105
+#define IDM_SHEET_AUTOFIT_ROW      4106
+#define IDM_SHEET_COPY             4107
+#define IDM_SHEET_CUT              4108
+#define IDM_SHEET_PASTE            4109
+#define IDM_SHEET_INSERT_LINK      4110
+#define IDM_SHEET_ADD_TAB          4111
+#define IDM_SHEET_RENAME_TAB       4112
+#define IDM_SHEET_DELETE_TAB       4113
+#define IDM_SHEET_INSERT_ROW_BELOW 4114
+#define IDM_SHEET_INSERT_COL_RIGHT 4115
+#define IDM_SHEET_CMD_MAX          IDM_SHEET_INSERT_COL_RIGHT
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
@@ -50,6 +53,12 @@
 #define SHEET_VSCROLL_RANGE   65535
 #define SHEET_UNDO_MAX        64
 #define SHEET_MAX_CLIP_BYTES  (16u * 1024u * 1024u)
+#define SHEET_MAX_AXIS_SPANS  64
+
+typedef struct {
+    int32_t start;
+    int32_t end; /* inclusive */
+} SheetAxisSpan;
 
 /* ============================================================================
  * Internal Structures
@@ -67,6 +76,8 @@ typedef struct {
 typedef enum {
     GRID_HIT_NONE = 0,
     GRID_HIT_CORNER,
+    GRID_HIT_DEFAULT_COL_RESIZE,
+    GRID_HIT_DEFAULT_ROW_RESIZE,
     GRID_HIT_COL_HEADER,
     GRID_HIT_ROW_HEADER,
     GRID_HIT_COL_RESIZE,
@@ -125,8 +136,14 @@ struct MpSheetPane {
     int32_t              anchor_col;
     int32_t              point_row;
     int32_t              point_col;
+    bool                 axis_sel_active;
+    MpAxis               axis_sel_axis;
+    int32_t              axis_sel_anchor;
+    SheetAxisSpan        axis_spans[SHEET_MAX_AXIS_SPANS];
+    size_t               axis_span_count;
     int32_t              scroll_row;
     int32_t              scroll_col;
+    bool                 hscroll_hidden;
     int                  wheel_v_accum;
     int                  wheel_h_accum;
 
@@ -154,6 +171,7 @@ struct MpSheetPane {
     /* Mouse drag state on grid */
     bool                 dragging_sel;
     bool                 resizing_axis;
+    bool                 resize_all;
     MpAxis               resize_axis;
     int32_t              resize_index;
     int                  resize_start_px;
@@ -339,8 +357,83 @@ static MpSheet *sheet_active(const MpSheetPane *sp) {
     return sp->wb->sheets[0];
 }
 
+static void sheet_axis_clear(MpSheetPane *sp) {
+    if (!sp) return;
+    sp->axis_sel_active = false;
+    sp->axis_span_count = 0;
+}
+
+static bool sheet_axis_contains(const MpSheetPane *sp, MpAxis axis, int32_t index) {
+    if (!sp || !sp->axis_sel_active || sp->axis_sel_axis != axis) return false;
+    for (size_t i = 0; i < sp->axis_span_count; i++) {
+        if (index >= sp->axis_spans[i].start && index <= sp->axis_spans[i].end) return true;
+    }
+    return false;
+}
+
+static int64_t sheet_axis_count(const MpSheetPane *sp) {
+    if (!sp || !sp->axis_sel_active) return 0;
+    int64_t total = 0;
+    for (size_t i = 0; i < sp->axis_span_count; i++) {
+        total += (int64_t)sp->axis_spans[i].end - (int64_t)sp->axis_spans[i].start + 1;
+    }
+    return total;
+}
+
+static void sheet_axis_normalize(MpSheetPane *sp) {
+    if (!sp || sp->axis_span_count == 0) return;
+    for (size_t i = 0; i < sp->axis_span_count; i++) {
+        if (sp->axis_spans[i].start > sp->axis_spans[i].end) {
+            int32_t tmp = sp->axis_spans[i].start;
+            sp->axis_spans[i].start = sp->axis_spans[i].end;
+            sp->axis_spans[i].end = tmp;
+        }
+    }
+    /* Insertion sort by start ascending */
+    for (size_t i = 1; i < sp->axis_span_count; i++) {
+        SheetAxisSpan key = sp->axis_spans[i];
+        size_t j = i;
+        while (j > 0 && sp->axis_spans[j - 1].start > key.start) {
+            sp->axis_spans[j] = sp->axis_spans[j - 1];
+            j--;
+        }
+        sp->axis_spans[j] = key;
+    }
+    /* Merge overlapping or adjacent spans */
+    size_t out = 0;
+    for (size_t i = 0; i < sp->axis_span_count; i++) {
+        if (out > 0 && sp->axis_spans[i].start <= sp->axis_spans[out - 1].end + 1) {
+            if (sp->axis_spans[i].end > sp->axis_spans[out - 1].end) {
+                sp->axis_spans[out - 1].end = sp->axis_spans[i].end;
+            }
+        } else {
+            sp->axis_spans[out++] = sp->axis_spans[i];
+        }
+    }
+    sp->axis_span_count = out;
+}
+
 static void sheet_sel_bounds(const MpSheetPane *sp, int32_t *r0, int32_t *r1,
                              int32_t *c0, int32_t *c1) {
+    if (sp && sp->axis_sel_active && sp->axis_span_count > 0) {
+        const MpSheet *sh = sheet_active(sp);
+        int32_t mr = 0, mc = 0;
+        if (sh) mp_sheet_bounds(sh, &mr, &mc);
+        int32_t first = sp->axis_spans[0].start;
+        int32_t last  = sp->axis_spans[sp->axis_span_count - 1].end;
+        if (sp->axis_sel_axis == MP_AXIS_ROW) {
+            if (r0) *r0 = first;
+            if (r1) *r1 = last;
+            if (c0) *c0 = 0;
+            if (c1) *c1 = mc > 0 ? mc - 1 : 0;
+        } else {
+            if (r0) *r0 = 0;
+            if (r1) *r1 = mr > 0 ? mr - 1 : 0;
+            if (c0) *c0 = first;
+            if (c1) *c1 = last;
+        }
+        return;
+    }
     int32_t ar = sp ? sp->anchor_row : 0;
     int32_t pr = sp ? sp->point_row : 0;
     int32_t ac = sp ? sp->anchor_col : 0;
@@ -349,6 +442,117 @@ static void sheet_sel_bounds(const MpSheetPane *sp, int32_t *r0, int32_t *r1,
     if (r1) *r1 = ar > pr ? ar : pr;
     if (c0) *c0 = ac < pc ? ac : pc;
     if (c1) *c1 = ac > pc ? ac : pc;
+}
+
+static bool sheet_is_cell_selected(const MpSheetPane *sp, int32_t row, int32_t col) {
+    if (!sp) return false;
+    if (sp->axis_sel_active && sp->axis_span_count > 0) {
+        return sheet_axis_contains(sp, sp->axis_sel_axis,
+                                   sp->axis_sel_axis == MP_AXIS_ROW ? row : col);
+    }
+    int32_t r0, r1, c0, c1;
+    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+    return row >= r0 && row <= r1 && col >= c0 && col <= c1;
+}
+
+static void sheet_axis_select(MpSheetPane *sp, MpAxis axis, int32_t index, bool ctrl, bool shift) {
+    if (!sp) return;
+    int32_t max_idx = (axis == MP_AXIS_ROW) ? (MP_WB_MAX_ROWS - 1) : (MP_WB_MAX_COLS - 1);
+    index = clamp_i32(index, 0, max_idx);
+    bool same_axis = (sp->axis_sel_active && sp->axis_sel_axis == axis && sp->axis_span_count > 0);
+
+    if (shift && same_axis) {
+        int32_t s = sp->axis_sel_anchor < index ? sp->axis_sel_anchor : index;
+        int32_t e = sp->axis_sel_anchor > index ? sp->axis_sel_anchor : index;
+        if (!ctrl) {
+            sp->axis_span_count = 1;
+            sp->axis_spans[0].start = s;
+            sp->axis_spans[0].end = e;
+        } else {
+            if (sp->axis_span_count < SHEET_MAX_AXIS_SPANS) {
+                sp->axis_spans[sp->axis_span_count].start = s;
+                sp->axis_spans[sp->axis_span_count].end = e;
+                sp->axis_span_count++;
+            }
+            sheet_axis_normalize(sp);
+        }
+    } else if (ctrl && same_axis) {
+        if (sheet_axis_contains(sp, axis, index)) {
+            for (size_t i = 0; i < sp->axis_span_count; i++) {
+                int32_t a = sp->axis_spans[i].start;
+                int32_t b = sp->axis_spans[i].end;
+                if (index < a || index > b) continue;
+                if (a == b) {
+                    if (i + 1 < sp->axis_span_count) {
+                        memmove(&sp->axis_spans[i], &sp->axis_spans[i + 1],
+                                (sp->axis_span_count - i - 1) * sizeof(SheetAxisSpan));
+                    }
+                    sp->axis_span_count--;
+                } else if (index == a) {
+                    sp->axis_spans[i].start = index + 1;
+                } else if (index == b) {
+                    sp->axis_spans[i].end = index - 1;
+                } else if (sp->axis_span_count < SHEET_MAX_AXIS_SPANS) {
+                    if (i + 1 < sp->axis_span_count) {
+                        memmove(&sp->axis_spans[i + 2], &sp->axis_spans[i + 1],
+                                (sp->axis_span_count - i - 1) * sizeof(SheetAxisSpan));
+                    }
+                    sp->axis_spans[i].end = index - 1;
+                    sp->axis_spans[i + 1].start = index + 1;
+                    sp->axis_spans[i + 1].end = b;
+                    sp->axis_span_count++;
+                }
+                break;
+            }
+            if (sp->axis_span_count == 0) {
+                sp->axis_sel_active = false;
+            } else {
+                sp->axis_sel_anchor = index;
+            }
+        } else {
+            if (sp->axis_span_count < SHEET_MAX_AXIS_SPANS) {
+                sp->axis_spans[sp->axis_span_count].start = index;
+                sp->axis_spans[sp->axis_span_count].end = index;
+                sp->axis_span_count++;
+                sheet_axis_normalize(sp);
+                sp->axis_sel_anchor = index;
+            }
+        }
+    } else {
+        sp->axis_sel_active = true;
+        sp->axis_sel_axis = axis;
+        sp->axis_sel_anchor = index;
+        sp->axis_span_count = 1;
+        sp->axis_spans[0].start = index;
+        sp->axis_spans[0].end = index;
+    }
+
+    if (axis == MP_AXIS_ROW) {
+        sp->anchor_row = index;
+        sp->anchor_col = 0;
+        sp->point_row  = index;
+        sp->point_col  = 0;
+    } else {
+        sp->anchor_row = 0;
+        sp->anchor_col = index;
+        sp->point_row  = 0;
+        sp->point_col  = index;
+    }
+}
+
+static void sheet_select_used(MpSheetPane *sp) {
+    if (!sp || !sp->wb) return;
+    mp_sheet_pane_commit_editing(sp);
+    const MpSheet *sh = sheet_active(sp);
+    int32_t mr = 0, mc = 0;
+    if (sh) mp_sheet_bounds(sh, &mr, &mc);
+    sheet_axis_clear(sp);
+    sp->anchor_row = 0;
+    sp->anchor_col = 0;
+    sp->point_row  = mr > 0 ? mr - 1 : 0;
+    sp->point_col  = mc > 0 ? mc - 1 : 0;
+    sheet_sync_formula_bar(sp);
+    sheet_repaint_all(sp);
 }
 
 static void sheet_notify_changed(MpSheetPane *sp) {
@@ -405,8 +609,8 @@ static int sheet_get_row_height_px(const MpSheet *sh, int32_t row, UINT dpi) {
     return h < 14 ? 14 : h;
 }
 
-static int sheet_col_header_h(UINT dpi) {
-    return mp_os_scale(24, dpi);
+static int sheet_col_header_h(const MpSheetPane *sp, UINT dpi) {
+    return mp_os_scale((sp && sp->is_compact) ? 20 : 24, dpi);
 }
 
 static int sheet_row_header_w(const MpSheetPane *sp, UINT dpi) {
@@ -494,6 +698,7 @@ static bool sheet_undo_or_redo(MpSheetPane *sp, bool is_redo) {
             sp->wb->active_sheet_id = dup;
         }
     }
+    sheet_axis_clear(sp);
     sp->anchor_row = clamp_i32(entry.anchor_row, 0, MP_WB_MAX_ROWS - 1);
     sp->anchor_col = clamp_i32(entry.anchor_col, 0, MP_WB_MAX_COLS - 1);
     sp->point_row  = clamp_i32(entry.point_row,  0, MP_WB_MAX_ROWS - 1);
@@ -568,7 +773,7 @@ static void sheet_generate_link_id(MpSheetPane *sp, const char *sheet_id, const 
 
 static int32_t sheet_visible_row_count(const MpSheetPane *sp, int grid_h, UINT dpi) {
     const MpSheet *sh = sheet_active(sp);
-    int y = sheet_col_header_h(dpi);
+    int y = sheet_col_header_h(sp, dpi);
     int32_t count = 0;
     int32_t r = sp ? sp->scroll_row : 0;
     while (y < grid_h && r < MP_WB_MAX_ROWS) {
@@ -608,12 +813,34 @@ static int32_t sheet_max_scroll_col(const MpSheetPane *sp, int grid_w, UINT dpi)
 
 static void sheet_update_scrollbars(MpSheetPane *sp) {
     if (!sp || !sp->grid_hwnd) return;
+    UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
+    const MpSheet *sh = sheet_active(sp);
+
+    /* Hide SB_HORZ in ultra-compact cards so grid_client_h - col_hdr_h >= row_h ALWAYS holds */
+    int grid_outer_h = sp->rc_grid.bottom - sp->rc_grid.top;
+    if (grid_outer_h <= 0) {
+        RECT wrc;
+        GetWindowRect(sp->grid_hwnd, &wrc);
+        grid_outer_h = wrc.bottom - wrc.top;
+    }
+    int col_hdr_h = sheet_col_header_h(sp, dpi);
+    int row_h = sheet_get_row_height_px(sh, sp->scroll_row, dpi);
+    int hscroll_h = GetSystemMetrics(SM_CYHSCROLL);
+    bool need_hide_h = (grid_outer_h > 0) && (grid_outer_h - col_hdr_h - hscroll_h < row_h);
+
+    if (need_hide_h) {
+        sp->hscroll_hidden = true;
+        ShowScrollBar(sp->grid_hwnd, SB_HORZ, FALSE);
+    } else if (sp->hscroll_hidden) {
+        sp->hscroll_hidden = false;
+        ShowScrollBar(sp->grid_hwnd, SB_HORZ, TRUE);
+    }
+
     RECT rc;
     GetClientRect(sp->grid_hwnd, &rc);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
-    UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
 
     int32_t max_r = sheet_max_scroll_row(sp, h, dpi);
     sp->scroll_row = clamp_i32(sp->scroll_row, 0, max_r);
@@ -640,16 +867,18 @@ static void sheet_update_scrollbars(MpSheetPane *sp) {
     si.nPos   = v_pos;
     SetScrollInfo(sp->grid_hwnd, SB_VERT, &si, TRUE);
 
-    /* Horizontal scrollbar: 16,384 columns fits 1:1 in 16-bit range */
-    int32_t vis_c = sheet_visible_col_count(sp, w, dpi);
-    memset(&si, 0, sizeof(si));
-    si.cbSize = sizeof(si);
-    si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS;
-    si.nMin   = 0;
-    si.nMax   = MP_WB_MAX_COLS - 1;
-    si.nPage  = (UINT)(vis_c > 0 ? vis_c : 1);
-    si.nPos   = sp->scroll_col;
-    SetScrollInfo(sp->grid_hwnd, SB_HORZ, &si, TRUE);
+    /* Horizontal scrollbar: 16,384 columns fits 1:1 in 16-bit range (skip SetScrollInfo while hidden) */
+    if (!sp->hscroll_hidden) {
+        int32_t vis_c = sheet_visible_col_count(sp, w, dpi);
+        memset(&si, 0, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin   = 0;
+        si.nMax   = MP_WB_MAX_COLS - 1;
+        si.nPage  = (UINT)(vis_c > 0 ? vis_c : 1);
+        si.nPos   = sp->scroll_col;
+        SetScrollInfo(sp->grid_hwnd, SB_HORZ, &si, TRUE);
+    }
 }
 
 static bool sheet_cell_rect(const MpSheetPane *sp, int32_t target_row, int32_t target_col,
@@ -663,7 +892,7 @@ static bool sheet_cell_rect(const MpSheetPane *sp, int32_t target_row, int32_t t
     UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
     const MpSheet *sh = sheet_active(sp);
     int rh_w = sheet_row_header_w(sp, dpi);
-    int ch_h = sheet_col_header_h(dpi);
+    int ch_h = sheet_col_header_h(sp, dpi);
 
     if (target_row < sp->scroll_row || target_col < sp->scroll_col) return false;
 
@@ -701,7 +930,7 @@ static void sheet_ensure_visible(MpSheetPane *sp, int32_t row, int32_t col) {
     if (w <= 0 || h <= 0) return;
     UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
     const MpSheet *sh = sheet_active(sp);
-    int ch_h = sheet_col_header_h(dpi);
+    int ch_h = sheet_col_header_h(sp, dpi);
     int rh_w = sheet_row_header_w(sp, dpi);
 
     if (row < sp->scroll_row) {
@@ -1183,15 +1412,11 @@ static void sheet_clear_selection(MpSheetPane *sp) {
     MpSheet *sh = sheet_active(sp);
     if (!sh) return;
 
-    int32_t r0, r1, c0, c1;
-    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
-
-    /* Only clear occupied cells inside [r0..r1, c0..c1] so even a huge range is O(stored)! */
+    /* Only clear occupied cells inside selection so even a huge range is O(stored)! */
     bool any = false;
     for (size_t i = 0; i < sh->slot_cap; i++) {
         if (sh->slots[i].key == SHEET_KEY_EMPTY || sh->slots[i].key == SHEET_KEY_TOMB) continue;
-        if (sh->slots[i].row >= r0 && sh->slots[i].row <= r1 &&
-            sh->slots[i].col >= c0 && sh->slots[i].col <= c1) {
+        if (sheet_is_cell_selected(sp, sh->slots[i].row, sh->slots[i].col)) {
             any = true;
             break;
         }
@@ -1206,8 +1431,7 @@ static void sheet_clear_selection(MpSheetPane *sp) {
     if (coords) {
         for (size_t i = 0; i < sh->slot_cap; i++) {
             if (sh->slots[i].key == SHEET_KEY_EMPTY || sh->slots[i].key == SHEET_KEY_TOMB) continue;
-            if (sh->slots[i].row >= r0 && sh->slots[i].row <= r1 &&
-                sh->slots[i].col >= c0 && sh->slots[i].col <= c1) {
+            if (sheet_is_cell_selected(sp, sh->slots[i].row, sh->slots[i].col)) {
                 if (n < cap) {
                     coords[n].row = sh->slots[i].row;
                     coords[n].col = sh->slots[i].col;
@@ -1458,25 +1682,56 @@ static void sheet_autofit_row(MpSheetPane *sp, int32_t row) {
     sheet_repaint_all(sp);
 }
 
-static void sheet_structural_edit(MpSheetPane *sp, MpAxis axis, bool remove) {
+static void sheet_structural_edit(MpSheetPane *sp, MpAxis axis, bool remove, bool after) {
     if (!sp || !sp->wb) return;
     mp_sheet_pane_commit_editing(sp);
     MpSheet *sh = sheet_active(sp);
     if (!sh) return;
 
-    int32_t r0, r1, c0, c1;
-    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
-    int32_t index = (axis == MP_AXIS_ROW) ? r0 : c0;
-    int32_t count = (axis == MP_AXIS_ROW) ? (r1 - r0 + 1) : (c1 - c0 + 1);
-    if (count < 1) count = 1;
+    MpWorkbook *work = NULL;
+    int32_t first_at = 0;
 
-    MpWorkbook *next = mp_workbook_edit_axis(sp->wb, sh->id, axis, index, count, remove);
-    if (!next) {
-        sheet_notify_toast(sp, "Structural edit cannot exceed worksheet bounds");
-        return;
+    if (sp->axis_sel_active && sp->axis_sel_axis == axis && sp->axis_span_count > 0) {
+        work = mp_workbook_clone(sp->wb);
+        if (!work) return;
+        first_at = sp->axis_spans[0].start;
+        for (size_t idx = sp->axis_span_count; idx > 0; idx--) {
+            SheetAxisSpan span = sp->axis_spans[idx - 1];
+            int32_t pos = after ? (span.end + 1) : span.start;
+            int32_t count = span.end - span.start + 1;
+            if (count < 1) count = 1;
+            MpWorkbook *next = mp_workbook_edit_axis(work, sh->id, axis, pos, count, remove);
+            mp_workbook_free(work);
+            if (!next) {
+                sheet_notify_toast(sp, "Structural edit cannot exceed worksheet bounds");
+                return;
+            }
+            work = next;
+        }
+    } else {
+        int32_t r0, r1, c0, c1;
+        sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+        int32_t pos = (axis == MP_AXIS_ROW) ? (after ? (r1 + 1) : r0) : (after ? (c1 + 1) : c0);
+        int32_t count = (axis == MP_AXIS_ROW) ? (r1 - r0 + 1) : (c1 - c0 + 1);
+        if (count < 1) count = 1;
+        first_at = (axis == MP_AXIS_ROW) ? r0 : c0;
+        work = mp_workbook_edit_axis(sp->wb, sh->id, axis, pos, count, remove);
+        if (!work) {
+            sheet_notify_toast(sp, "Structural edit cannot exceed worksheet bounds");
+            return;
+        }
     }
+
     sheet_push_undo(sp);
-    workbook_swap_in_place(sp->wb, next);
+    workbook_swap_in_place(sp->wb, work);
+    if (sp->axis_sel_active && sp->axis_sel_axis == axis) {
+        sheet_axis_clear(sp);
+        if (axis == MP_AXIS_ROW) {
+            sp->anchor_row = sp->point_row = clamp_i32(first_at, 0, MP_WB_MAX_ROWS - 1);
+        } else {
+            sp->anchor_col = sp->point_col = clamp_i32(first_at, 0, MP_WB_MAX_COLS - 1);
+        }
+    }
     sheet_notify_changed(sp);
     sheet_sync_formula_bar(sp);
     sheet_update_scrollbars(sp);
@@ -1782,6 +2037,7 @@ static void sheet_switch_to_index(MpSheetPane *sp, size_t idx, bool allow_formul
     sp->wb->active_sheet_id = dup;
 
     if (!formula_pointing) {
+        sheet_axis_clear(sp);
         sp->anchor_row = 0;
         sp->anchor_col = 0;
         sp->point_row  = 0;
@@ -1850,6 +2106,7 @@ static bool sheet_add_new_sheet(MpSheetPane *sp, bool start_rename) {
         free(sp->wb->active_sheet_id);
         sp->wb->active_sheet_id = dup;
     }
+    sheet_axis_clear(sp);
     sp->anchor_row = 0;
     sp->anchor_col = 0;
     sp->point_row  = 0;
@@ -1996,6 +2253,7 @@ static bool sheet_delete_sheet_at(MpSheetPane *sp, size_t idx) {
 
     sheet_push_undo(sp);
     workbook_swap_in_place(sp->wb, next);
+    sheet_axis_clear(sp);
     sp->anchor_row = 0;
     sp->anchor_col = 0;
     sp->point_row  = 0;
@@ -2095,7 +2353,7 @@ static void sheet_update_selection_info(MpSheetPane *sp) {
 
     int32_t r0, r1, c0, c1;
     sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
-    bool is_multi = (r0 != r1 || c0 != c1);
+    bool is_multi = sp->axis_sel_active || (r0 != r1 || c0 != c1);
     const MpSheet *sh = sheet_active(sp);
 
     if (is_multi && sh) {
@@ -2108,7 +2366,7 @@ static void sheet_update_selection_info(MpSheetPane *sp) {
             const MpCellSlot *sl = &sh->slots[i];
             if (sl->key == SHEET_KEY_EMPTY || sl->key == SHEET_KEY_TOMB) continue;
             if (!sl->input || sl->input[0] == '\0') continue;
-            if (sl->row < r0 || sl->row > r1 || sl->col < c0 || sl->col > c1) continue;
+            if (!sheet_is_cell_selected(sp, sl->row, sl->col)) continue;
             total_count++;
             if (ev) {
                 char addr[16];
@@ -2134,18 +2392,27 @@ static void sheet_update_selection_info(MpSheetPane *sp) {
             return;
         }
 
-        char a0[16], a1[16];
-        mp_format_cell_address(r0, c0, a0);
-        mp_format_cell_address(r1, c1, a1);
+        char desc[48];
+        if (sp->axis_sel_active) {
+            int64_t ac = sheet_axis_count(sp);
+            snprintf(desc, sizeof(desc), "%lld %s", (long long)ac,
+                     sp->axis_sel_axis == MP_AXIS_ROW ? (ac == 1 ? "row" : "rows")
+                                                      : (ac == 1 ? "column" : "columns"));
+        } else {
+            char a0[16], a1[16];
+            mp_format_cell_address(r0, c0, a0);
+            mp_format_cell_address(r1, c1, a1);
+            snprintf(desc, sizeof(desc), "%s:%s", a0, a1);
+        }
         if (numeric_count == 1) {
             char s_sum[48];
             if (!mp_format_number(sum, s_sum, sizeof(s_sum))) snprintf(s_sum, sizeof(s_sum), "0");
             snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
-                     "%s:%s \xC2\xB7 Count: %u \xC2\xB7 Sum: %s",
-                     a0, a1, (unsigned)total_count, s_sum);
+                     "%s \xC2\xB7 Count: %u \xC2\xB7 Sum: %s",
+                     desc, (unsigned)total_count, s_sum);
         } else {
             snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
-                     "%s:%s \xC2\xB7 Count: %u", a0, a1, (unsigned)total_count);
+                     "%s \xC2\xB7 Count: %u", desc, (unsigned)total_count);
         }
         return;
     }
@@ -2179,12 +2446,12 @@ static void sheet_layout(MpSheetPane *sp) {
 
     if (w <= 4 || h <= 4) return;
 
-    bool compact = (h < mp_os_scale(240, dpi));
+    bool compact = (h < mp_os_scale(220, dpi));
     sp->is_compact = compact;
 
-    int pad_top = mp_os_scale(compact ? 4 : 8, dpi);
+    int pad_top = mp_os_scale(compact ? 2 : 8, dpi);
     int pad_x   = mp_os_scale(compact ? 6 : 8, dpi);
-    int frow_pb = mp_os_scale(compact ? 4 : 8, dpi);
+    int frow_pb = mp_os_scale(compact ? 2 : 8, dpi);
     int gap     = mp_os_scale(5, dpi);
 
     HFONT ff = sp->formula_font ? sp->formula_font : sp->fonts.sheet_cell;
@@ -2201,28 +2468,44 @@ static void sheet_layout(MpSheetPane *sp) {
         }
     }
 
-    int ctrl_h = mp_os_scale(compact ? 22 : 26, dpi);
-    if (ctrl_h < font_h + mp_os_scale(4, dpi)) ctrl_h = font_h + mp_os_scale(4, dpi);
-    int fbar_bottom = pad_top + ctrl_h + frow_pb;
+    int ctrl_h;
+    int fbar_bottom;
+    if (compact) {
+        fbar_bottom = mp_os_scale(26, dpi);
+        ctrl_h = fbar_bottom - pad_top - frow_pb;
+        if (ctrl_h < 14) ctrl_h = 14;
+    } else {
+        ctrl_h = mp_os_scale(26, dpi);
+        if (ctrl_h < font_h + mp_os_scale(4, dpi)) ctrl_h = font_h + mp_os_scale(4, dpi);
+        fbar_bottom = pad_top + ctrl_h + frow_pb;
+    }
 
-    int tab_h  = mp_os_scale(compact ? 26 : 32, dpi);
-    int info_h = mp_os_scale(compact ? 19 : 23, dpi);
-    int ins_h  = mp_os_scale(compact ? 24 : 29, dpi);
-    int ins_mt = mp_os_scale(compact ? 3 : 5, dpi);
-    int ins_mb = mp_os_scale(compact ? 4 : 7, dpi);
+    int tab_h  = mp_os_scale(compact ? 22 : 32, dpi);
+    int info_h = mp_os_scale(compact ? 18 : 23, dpi);
+    int ins_h  = mp_os_scale(compact ? 22 : 29, dpi);
+    int ins_mt = mp_os_scale(compact ? 2 : 5, dpi);
+    int ins_mb = mp_os_scale(compact ? 2 : 7, dpi);
     int ins_mx = mp_os_scale(compact ? 6 : 8, dpi);
 
-    /* Ensure the grid always retains usable vertical height even on extreme tiny panes */
-    int min_grid_h = mp_os_scale(44, dpi);
+    /* Ensure the grid ALWAYS retains >= col_hdr_h + 1 full data row even at 130dp compact height */
+    int col_hdr_h = sheet_col_header_h(sp, dpi);
+    int row_h = sheet_get_row_height_px(sheet_active(sp), sp->scroll_row, dpi);
+    int min_grid_h = col_hdr_h + row_h;
     int chrome_h = fbar_bottom + tab_h + info_h + ins_mt + ins_h + ins_mb;
     if (chrome_h + min_grid_h > h) {
         int excess = (chrome_h + min_grid_h) - h;
-        while (excess > 0 && tab_h  > mp_os_scale(20, dpi)) { tab_h--;  excess--; }
+        while (excess > 0 && tab_h  > mp_os_scale(18, dpi)) { tab_h--;  excess--; }
         while (excess > 0 && ins_h  > mp_os_scale(18, dpi)) { ins_h--;  excess--; }
-        while (excess > 0 && info_h > mp_os_scale(15, dpi)) { info_h--; excess--; }
-        while (excess > 0 && frow_pb > 2) { frow_pb--; fbar_bottom--; excess--; }
-        while (excess > 0 && ins_mb > 2)  { ins_mb--;  excess--; }
-        while (excess > 0 && ins_mt > 2)  { ins_mt--;  excess--; }
+        while (excess > 0 && info_h > mp_os_scale(14, dpi)) { info_h--; excess--; }
+        while (excess > 0 && fbar_bottom > mp_os_scale(22, dpi)) {
+            fbar_bottom--;
+            if (ctrl_h > 14) ctrl_h--;
+            excess--;
+        }
+        while (excess > 0 && ins_mb > 1)  { ins_mb--;  excess--; }
+        while (excess > 0 && ins_mt > 1)  { ins_mt--;  excess--; }
+        while (excess > 0 && pad_top > 1) { pad_top--; fbar_bottom--; excess--; }
+        while (excess > 0 && info_h > 0)  { info_h--;  excess--; }
     }
 
     int ins_bot  = h - ins_mb;
@@ -2283,6 +2566,7 @@ static void sheet_layout(MpSheetPane *sp) {
         MoveWindow(sp->grid_hwnd, sp->rc_grid.left, sp->rc_grid.top,
                    sp->rc_grid.right - sp->rc_grid.left,
                    sp->rc_grid.bottom - sp->rc_grid.top, TRUE);
+        sheet_update_scrollbars(sp);
     }
 
     /* Bottom sheet tab bar: [Tabs...][+] immediately adjacent, or [Tabs...][<][>][+] on overflow */
@@ -2418,8 +2702,21 @@ static GridHit sheet_grid_hit_test(const MpSheetPane *sp, POINT pt) {
     UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
     const MpSheet *sh = sheet_active(sp);
     int rh_w = sheet_row_header_w(sp, dpi);
-    int ch_h = sheet_col_header_h(dpi);
+    int ch_h = sheet_col_header_h(sp, dpi);
     int edge_tol = mp_os_scale(4, dpi);
+
+    /* Left-of-A seam (corner right edge / col 0 start) -> resize sheet-wide default col width */
+    if (pt.y < ch_h && sp->scroll_col == 0 && abs(pt.x - rh_w) <= edge_tol) {
+        h.kind = GRID_HIT_DEFAULT_COL_RESIZE;
+        h.col = 0;
+        return h;
+    }
+    /* Above-1 seam (corner bottom edge / row 0 start) -> resize sheet-wide default row height */
+    if (pt.x < rh_w && sp->scroll_row == 0 && abs(pt.y - ch_h) <= edge_tol) {
+        h.kind = GRID_HIT_DEFAULT_ROW_RESIZE;
+        h.row = 0;
+        return h;
+    }
 
     if (pt.x < rh_w && pt.y < ch_h) {
         h.kind = GRID_HIT_CORNER;
@@ -2543,13 +2840,13 @@ static void sheet_grid_paint(MpSheetPane *sp) {
     UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
     const MpSheet *sh = sheet_active(sp);
     int rh_w = sheet_row_header_w(sp, dpi);
-    int ch_h = sheet_col_header_h(dpi);
+    int ch_h = sheet_col_header_h(sp, dpi);
     int pad_x = mp_os_scale(5, dpi);
     int corner_sz = mp_os_scale(5, dpi);
 
     int32_t sel_r0, sel_r1, sel_c0, sel_c1;
     sheet_sel_bounds(sp, &sel_r0, &sel_r1, &sel_c0, &sel_c1);
-    bool multi_sel = (sel_r0 != sel_r1 || sel_c0 != sel_c1);
+    bool multi_sel = sp->axis_sel_active || (sel_r0 != sel_r1 || sel_c0 != sel_c1);
 
     /* Formula pointing reference highlight bounds (if pointing on current sheet) */
     bool show_ref_hl = sp->editing && sp->point_active && sh &&
@@ -2581,6 +2878,14 @@ static void sheet_grid_paint(MpSheetPane *sp) {
 
     /* 1. Paint visible data rows & cells */
     HGDIOBJ old_font = SelectObject(mem, sp->fonts.sheet_cell);
+    int cell_line_h = mp_os_scale(14, dpi);
+    {
+        TEXTMETRICW ctm;
+        memset(&ctm, 0, sizeof(ctm));
+        if (GetTextMetricsW(mem, &ctm) && ctm.tmHeight > 0) {
+            cell_line_h = ctm.tmHeight + ctm.tmExternalLeading;
+        }
+    }
     RECT active_cell_rc;
     bool active_cell_visible = false;
     RECT origin_cell_rc;
@@ -2594,7 +2899,9 @@ static void sheet_grid_paint(MpSheetPane *sp) {
     int y = ch_h;
     for (int32_t r = sp->scroll_row; y < h && r < MP_WB_MAX_ROWS; r++) {
         int rh = sheet_get_row_height_px(sh, r, dpi);
-        bool row_sel = (r >= sel_r0 && r <= sel_r1);
+        bool row_sel = sp->axis_sel_active
+                       ? (sp->axis_sel_axis == MP_AXIS_ROW && sheet_axis_contains(sp, MP_AXIS_ROW, r))
+                       : (r >= sel_r0 && r <= sel_r1);
 
         /* Row header */
         RECT rhr = { 0, y, rh_w, y + rh };
@@ -2617,7 +2924,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
             int32_t c = vis_cols_start + ci;
             RECT cr = { col_x[ci], y, col_x[ci] + col_w[ci], y + rh };
             bool is_anchor = (r == sp->anchor_row && c == sp->anchor_col);
-            bool in_sel = (r >= sel_r0 && r <= sel_r1 && c >= sel_c0 && c <= sel_c1);
+            bool in_sel = sheet_is_cell_selected(sp, r, c);
             bool in_ref = show_ref_hl && (r >= ref_r0 && r <= ref_r1 && c >= ref_c0 && c <= ref_c1);
 
             if (in_ref) {
@@ -2680,13 +2987,23 @@ static void sheet_grid_paint(MpSheetPane *sp) {
                     mp_val_free(&v);
 
                     if (disp.data && disp.len > 0) {
+                        bool multiline = (memchr(disp.data, '\n', disp.len) != NULL) ||
+                                         (rh > (cell_line_h * 8) / 5);
                         wchar_t *wt = sheet_utf8_to_wide(disp.data);
                         if (wt) {
                             SetTextColor(mem, fg);
-                            RECT tr = { cr.left + pad_x, cr.top + 1, cr.right - pad_x, cr.bottom - 1 };
-                            if (tr.right > tr.left) {
-                                DrawTextW(mem, wt, -1, &tr,
-                                          align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                            if (multiline) {
+                                int py = mp_os_scale(2, dpi);
+                                RECT tr = { cr.left + pad_x, cr.top + py, cr.right - pad_x, cr.bottom - py };
+                                if (tr.right > tr.left && tr.bottom > tr.top) {
+                                    DrawTextW(mem, wt, -1, &tr, align | DT_WORDBREAK | DT_NOPREFIX);
+                                }
+                            } else {
+                                RECT tr = { cr.left + pad_x, cr.top + 1, cr.right - pad_x, cr.bottom - 1 };
+                                if (tr.right > tr.left) {
+                                    DrawTextW(mem, wt, -1, &tr,
+                                              align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                                }
                             }
                             free(wt);
                         }
@@ -2710,7 +3027,9 @@ static void sheet_grid_paint(MpSheetPane *sp) {
     /* 3. Paint sticky column headers on top */
     for (int32_t ci = 0; ci < vis_col_cnt; ci++) {
         int32_t c = vis_cols_start + ci;
-        bool col_sel = (c >= sel_c0 && c <= sel_c1);
+        bool col_sel = sp->axis_sel_active
+                       ? (sp->axis_sel_axis == MP_AXIS_COL && sheet_axis_contains(sp, MP_AXIS_COL, c))
+                       : (c >= sel_c0 && c <= sel_c1);
         RECT chr = { col_x[ci], 0, col_x[ci] + col_w[ci], ch_h };
         mp_fill_rect(mem, &chr, col_sel ? sp->pal.selected : sp->pal.chrome);
         RECT ch_rgt = { chr.right - 1, 0, chr.right, ch_h };
@@ -2773,8 +3092,8 @@ static void sheet_pane_paint(MpSheetPane *sp) {
     int sm_rad   = mp_os_scale(3, dpi);
     SetBkMode(mem, TRANSPARENT);
 
-    /* 1. Floating card chrome: pal.panel fill + crisp 6dp rounded border in pal.line_strong */
-    mp_fill_rect(mem, &rc, sp->pal.panel);
+    /* 1. Floating card chrome: pre-fill with line_strong so clipped rounded corners have 0 border gaps */
+    mp_fill_rect(mem, &rc, sp->pal.line_strong);
     mp_draw_round_rect(mem, &rc, card_rad, sp->pal.panel, sp->pal.line_strong);
 
     /* Subtle 1px separator right above grid */
@@ -2936,7 +3255,7 @@ static void sheet_pane_paint(MpSheetPane *sp) {
         if (br.right > br.left) {
             int32_t r0, r1, c0, c1;
             sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
-            bool is_multi = (r0 != r1 || c0 != c1);
+            bool is_multi = sp->axis_sel_active || (r0 != r1 || c0 != c1);
             const wchar_t *left_lbl  = L"\x2190 Insert cell(s)";
             const wchar_t *right_lbl = is_multi ? L"Table" : L"Linked";
 
@@ -2974,22 +3293,44 @@ static void sheet_pane_paint(MpSheetPane *sp) {
 static void sheet_exec_cmd(MpSheetPane *sp, int cmd) {
     if (!sp) return;
     switch (cmd) {
-        case IDM_SHEET_INSERT_ROW:  sheet_structural_edit(sp, MP_AXIS_ROW, false); break;
-        case IDM_SHEET_DELETE_ROW:  sheet_structural_edit(sp, MP_AXIS_ROW, true);  break;
-        case IDM_SHEET_INSERT_COL:  sheet_structural_edit(sp, MP_AXIS_COL, false); break;
-        case IDM_SHEET_DELETE_COL:  sheet_structural_edit(sp, MP_AXIS_COL, true);  break;
+        case IDM_SHEET_INSERT_ROW:       sheet_structural_edit(sp, MP_AXIS_ROW, false, false); break;
+        case IDM_SHEET_INSERT_ROW_BELOW: sheet_structural_edit(sp, MP_AXIS_ROW, false, true);  break;
+        case IDM_SHEET_DELETE_ROW:       sheet_structural_edit(sp, MP_AXIS_ROW, true,  false); break;
+        case IDM_SHEET_INSERT_COL:       sheet_structural_edit(sp, MP_AXIS_COL, false, false); break;
+        case IDM_SHEET_INSERT_COL_RIGHT: sheet_structural_edit(sp, MP_AXIS_COL, false, true);  break;
+        case IDM_SHEET_DELETE_COL:       sheet_structural_edit(sp, MP_AXIS_COL, true,  false); break;
         case IDM_SHEET_AUTOFIT_COL: {
-            int32_t c0, c1;
-            sheet_sel_bounds(sp, NULL, NULL, &c0, &c1);
-            int32_t limit = c1 - c0 > 32 ? c0 + 32 : c1;
-            for (int32_t c = c0; c <= limit; c++) sheet_autofit_col(sp, c);
+            if (sp->axis_sel_active && sp->axis_sel_axis == MP_AXIS_COL && sp->axis_span_count > 0) {
+                int done = 0;
+                for (size_t i = 0; i < sp->axis_span_count && done < 32; i++) {
+                    for (int32_t c = sp->axis_spans[i].start; c <= sp->axis_spans[i].end && done < 32; c++) {
+                        sheet_autofit_col(sp, c);
+                        done++;
+                    }
+                }
+            } else {
+                int32_t c0, c1;
+                sheet_sel_bounds(sp, NULL, NULL, &c0, &c1);
+                int32_t limit = c1 - c0 > 32 ? c0 + 32 : c1;
+                for (int32_t c = c0; c <= limit; c++) sheet_autofit_col(sp, c);
+            }
             break;
         }
         case IDM_SHEET_AUTOFIT_ROW: {
-            int32_t r0, r1;
-            sheet_sel_bounds(sp, &r0, &r1, NULL, NULL);
-            int32_t limit = r1 - r0 > 32 ? r0 + 32 : r1;
-            for (int32_t r = r0; r <= limit; r++) sheet_autofit_row(sp, r);
+            if (sp->axis_sel_active && sp->axis_sel_axis == MP_AXIS_ROW && sp->axis_span_count > 0) {
+                int done = 0;
+                for (size_t i = 0; i < sp->axis_span_count && done < 32; i++) {
+                    for (int32_t r = sp->axis_spans[i].start; r <= sp->axis_spans[i].end && done < 32; r++) {
+                        sheet_autofit_row(sp, r);
+                        done++;
+                    }
+                }
+            } else {
+                int32_t r0, r1;
+                sheet_sel_bounds(sp, &r0, &r1, NULL, NULL);
+                int32_t limit = r1 - r0 > 32 ? r0 + 32 : r1;
+                for (int32_t r = r0; r <= limit; r++) sheet_autofit_row(sp, r);
+            }
             break;
         }
         case IDM_SHEET_COPY:        sheet_copy_selection(sp, false); break;
@@ -3037,10 +3378,13 @@ static void sheet_show_grid_context_menu(MpSheetPane *sp, POINT screen_pt) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_ROW,  L"Insert Row Above");
-    AppendMenuW(menu, MF_STRING, IDM_SHEET_DELETE_ROW,  L"Delete Row");
-    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_COL,  L"Insert Column Left");
-    AppendMenuW(menu, MF_STRING, IDM_SHEET_DELETE_COL,  L"Delete Column");
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_ROW,       L"Insert Row Above");
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_ROW_BELOW, L"Insert Row Below");
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_DELETE_ROW,       L"Delete Row");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_COL,       L"Insert Column Left");
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_INSERT_COL_RIGHT, L"Insert Column Right");
+    AppendMenuW(menu, MF_STRING, IDM_SHEET_DELETE_COL,       L"Delete Column");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_SHEET_AUTOFIT_COL, L"Auto-fit Column");
     AppendMenuW(menu, MF_STRING, IDM_SHEET_AUTOFIT_ROW, L"Auto-fit Row");
@@ -3184,6 +3528,86 @@ static LRESULT CALLBACK sheet_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wPa
  * Grid Child Window Procedure
  * ============================================================================ */
 
+static bool sheet_cell_occupied(const MpSheet *sh, int32_t r, int32_t c) {
+    if (!sh) return false;
+    const char *s = mp_sheet_get_input(sh, r, c);
+    return s != NULL && s[0] != '\0';
+}
+
+/* O(stored cells) Excel-style Ctrl+Arrow data-boundary jump (safe across 1M x 16k grid) */
+static void sheet_boundary_jump(const MpSheetPane *sp, int32_t dr, int32_t dc,
+                                int32_t *out_r, int32_t *out_c) {
+    int32_t r = sp ? sp->point_row : 0;
+    int32_t c = sp ? sp->point_col : 0;
+    const MpSheet *sh = sheet_active(sp);
+    if (!sh || (dr == 0 && dc == 0)) {
+        *out_r = r;
+        *out_c = c;
+        return;
+    }
+
+    int32_t nr = r + dr;
+    int32_t nc = c + dc;
+    if (nr < 0 || nr >= MP_WB_MAX_ROWS || nc < 0 || nc >= MP_WB_MAX_COLS) {
+        *out_r = r;
+        *out_c = c;
+        return;
+    }
+
+    if (sheet_cell_occupied(sh, r, c) && sheet_cell_occupied(sh, nr, nc)) {
+        /* Walk to end of contiguous populated run */
+        while (nr >= 0 && nr < MP_WB_MAX_ROWS && nc >= 0 && nc < MP_WB_MAX_COLS &&
+               sheet_cell_occupied(sh, nr, nc)) {
+            r = nr;
+            c = nc;
+            nr = r + dr;
+            nc = c + dc;
+        }
+        *out_r = r;
+        *out_c = c;
+        return;
+    }
+
+    /* Jump to nearest populated cell strictly in direction (dr, dc) along the same row/col */
+    bool found = false;
+    int32_t best_r = r;
+    int32_t best_c = c;
+    for (size_t i = 0; i < sh->slot_cap; i++) {
+        const MpCellSlot *sl = &sh->slots[i];
+        if (sl->key == SHEET_KEY_EMPTY || sl->key == SHEET_KEY_TOMB) continue;
+        if (!sl->input || sl->input[0] == '\0') continue;
+        if (dr > 0) {
+            if (sl->col == c && sl->row > r && (!found || sl->row < best_r)) {
+                found = true; best_r = sl->row; best_c = c;
+            }
+        } else if (dr < 0) {
+            if (sl->col == c && sl->row < r && (!found || sl->row > best_r)) {
+                found = true; best_r = sl->row; best_c = c;
+            }
+        } else if (dc > 0) {
+            if (sl->row == r && sl->col > c && (!found || sl->col < best_c)) {
+                found = true; best_r = r; best_c = sl->col;
+            }
+        } else if (dc < 0) {
+            if (sl->row == r && sl->col < c && (!found || sl->col > best_c)) {
+                found = true; best_r = r; best_c = sl->col;
+            }
+        }
+    }
+
+    if (found) {
+        *out_r = best_r;
+        *out_c = best_c;
+        return;
+    }
+
+    /* No populated cell ahead: jump to sheet edge */
+    if (dr > 0)      { *out_r = MP_WB_MAX_ROWS - 1; *out_c = c; }
+    else if (dr < 0) { *out_r = 0;                  *out_c = c; }
+    else if (dc > 0) { *out_r = r;                  *out_c = MP_WB_MAX_COLS - 1; }
+    else             { *out_r = r;                  *out_c = 0; }
+}
+
 static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lParam) {
     if (!sp || !sp->wb) return;
     bool ctrl  = (GetKeyState(VK_CONTROL) < 0);
@@ -3191,6 +3615,7 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
     bool alt   = (GetKeyState(VK_MENU) < 0);
 
     if (ctrl && !alt) {
+        if (wParam == 'A') { sheet_select_used(sp);           return; }
         if (wParam == 'C') { sheet_copy_selection(sp, false); return; }
         if (wParam == 'X') { sheet_copy_selection(sp, true);  return; }
         if (wParam == 'V') { sheet_paste_clipboard(sp);       return; }
@@ -3198,6 +3623,36 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
         if (wParam == 'R') { sheet_fill_axis(sp, false);      return; }
         if (wParam == 'Z') { sheet_undo_or_redo(sp, shift);   return; }
         if (wParam == 'Y') { sheet_undo_or_redo(sp, true);    return; }
+        if (wParam == VK_PRIOR || wParam == VK_NEXT) {
+            if (sp->wb->sheet_count > 1) {
+                const MpSheet *cur = sheet_active(sp);
+                size_t idx = 0;
+                for (size_t i = 0; i < sp->wb->sheet_count; i++) {
+                    if (sp->wb->sheets[i] == cur) { idx = i; break; }
+                }
+                if (wParam == VK_PRIOR && idx > 0) {
+                    sheet_switch_to_index(sp, idx - 1, false);
+                } else if (wParam == VK_NEXT && idx + 1 < sp->wb->sheet_count) {
+                    sheet_switch_to_index(sp, idx + 1, false);
+                }
+            }
+            return;
+        }
+    }
+
+    if (wParam == VK_SPACE && (ctrl || shift) && !alt) {
+        if (ctrl && shift) {
+            sheet_select_used(sp);
+        } else if (ctrl) {
+            sheet_axis_select(sp, MP_AXIS_COL, sp->anchor_col, false, false);
+            sheet_sync_formula_bar(sp);
+            sheet_repaint_all(sp);
+        } else {
+            sheet_axis_select(sp, MP_AXIS_ROW, sp->anchor_row, false, false);
+            sheet_sync_formula_bar(sp);
+            sheet_repaint_all(sp);
+        }
+        return;
     }
 
     if (wParam == VK_ESCAPE) {
@@ -3226,6 +3681,7 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
             if (sp->cbs.on_insert_linked) sp->cbs.on_insert_linked(sp->cbs.user_data);
             return;
         }
+        sheet_axis_clear(sp);
         int32_t dr = shift ? -1 : 1;
         sp->anchor_row = clamp_i32(sp->anchor_row + dr, 0, MP_WB_MAX_ROWS - 1);
         sp->point_row  = sp->anchor_row;
@@ -3237,6 +3693,7 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
     }
 
     if (wParam == VK_TAB) {
+        sheet_axis_clear(sp);
         int32_t dc = shift ? -1 : 1;
         sp->anchor_col = clamp_i32(sp->anchor_col + dc, 0, MP_WB_MAX_COLS - 1);
         sp->point_row  = sp->anchor_row;
@@ -3248,23 +3705,23 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
     }
 
     int32_t dr = 0, dc = 0;
+    bool is_arrow = false;
     RECT rc;
     GetClientRect(sp->grid_hwnd, &rc);
     UINT dpi = mp_os_get_dpi(sp->grid_hwnd);
     int32_t page = sheet_visible_row_count(sp, rc.bottom - rc.top, dpi);
 
-    if (wParam == VK_UP)    dr = -1;
-    else if (wParam == VK_DOWN)  dr = 1;
-    else if (wParam == VK_LEFT)  dc = -1;
-    else if (wParam == VK_RIGHT) dc = 1;
+    if (wParam == VK_UP)         { dr = -1; is_arrow = true; }
+    else if (wParam == VK_DOWN)  { dr = 1;  is_arrow = true; }
+    else if (wParam == VK_LEFT)  { dc = -1; is_arrow = true; }
+    else if (wParam == VK_RIGHT) { dc = 1;  is_arrow = true; }
     else if (wParam == VK_PRIOR) dr = -page;
     else if (wParam == VK_NEXT)  dr = page;
     else if (wParam == VK_HOME) {
+        sheet_axis_clear(sp);
         if (ctrl) {
-            sp->anchor_row = 0;
-            sp->anchor_col = 0;
-            if (!shift) { sp->point_row = 0; sp->point_col = 0; }
-            else { sp->point_row = 0; sp->point_col = 0; }
+            if (shift) { sp->point_row = 0; sp->point_col = 0; }
+            else { sp->anchor_row = sp->point_row = 0; sp->anchor_col = sp->point_col = 0; }
         } else if (shift) {
             sp->point_col = 0;
         } else {
@@ -3278,6 +3735,7 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
         sheet_repaint_all(sp);
         return;
     } else if (wParam == VK_END && ctrl) {
+        sheet_axis_clear(sp);
         const MpSheet *sh = sheet_active(sp);
         int32_t mr = 0, mc = 0;
         if (sh) mp_sheet_bounds(sh, &mr, &mc);
@@ -3293,7 +3751,19 @@ static void sheet_handle_grid_keydown(MpSheetPane *sp, WPARAM wParam, LPARAM lPa
         return;
     }
 
-    if (shift) {
+    sheet_axis_clear(sp);
+    if (ctrl && is_arrow) {
+        int32_t tr = sp->point_row, tc = sp->point_col;
+        sheet_boundary_jump(sp, dr, dc, &tr, &tc);
+        if (shift) {
+            sp->point_row = tr;
+            sp->point_col = tc;
+        } else {
+            sp->anchor_row = sp->point_row = tr;
+            sp->anchor_col = sp->point_col = tc;
+        }
+        sheet_ensure_visible(sp, tr, tc);
+    } else if (shift) {
         sp->point_row = clamp_i32(sp->point_row + dr, 0, MP_WB_MAX_ROWS - 1);
         sp->point_col = clamp_i32(sp->point_col + dc, 0, MP_WB_MAX_COLS - 1);
         sheet_ensure_visible(sp, sp->point_row, sp->point_col);
@@ -3366,7 +3836,7 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            if (id >= IDM_SHEET_INSERT_ROW && id <= IDM_SHEET_DELETE_TAB) {
+            if (id >= IDM_SHEET_INSERT_ROW && id <= IDM_SHEET_CMD_MAX) {
                 sheet_exec_cmd(sp, (int)id);
                 return 0;
             }
@@ -3513,11 +3983,11 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 GridHit hit = sheet_grid_hit_test(sp, pt);
-                if (hit.kind == GRID_HIT_COL_RESIZE) {
+                if (hit.kind == GRID_HIT_COL_RESIZE || hit.kind == GRID_HIT_DEFAULT_COL_RESIZE) {
                     SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
                     return TRUE;
                 }
-                if (hit.kind == GRID_HIT_ROW_RESIZE) {
+                if (hit.kind == GRID_HIT_ROW_RESIZE || hit.kind == GRID_HIT_DEFAULT_ROW_RESIZE) {
                     SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZENS));
                     return TRUE;
                 }
@@ -3548,9 +4018,28 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (sp->renaming_tab) sheet_finish_tab_rename(sp, true, false);
             SetFocus(hwnd);
 
+            if (hit.kind == GRID_HIT_DEFAULT_COL_RESIZE || hit.kind == GRID_HIT_DEFAULT_ROW_RESIZE) {
+                const MpSheet *sh = sheet_active(sp);
+                bool is_col = (hit.kind == GRID_HIT_DEFAULT_COL_RESIZE);
+                sp->resizing_axis     = true;
+                sp->resize_all        = true;
+                sp->resize_axis       = is_col ? MP_AXIS_COL : MP_AXIS_ROW;
+                sp->resize_index      = 0;
+                sp->resize_start_px   = is_col ? pt.x : pt.y;
+                sp->resize_start_size = is_col
+                                        ? (sh && sh->has_default_col_width ? sh->default_col_width : SHEET_DEFAULT_COL_W)
+                                        : (sh && sh->has_default_row_height ? sh->default_row_height : SHEET_DEFAULT_ROW_H);
+                sp->resize_moved = false;
+                mp_workbook_free(sp->resize_before_wb);
+                sp->resize_before_wb = mp_workbook_clone(sp->wb);
+                SetCapture(hwnd);
+                return 0;
+            }
+
             if (hit.kind == GRID_HIT_COL_RESIZE || hit.kind == GRID_HIT_ROW_RESIZE) {
                 const MpSheet *sh = sheet_active(sp);
                 sp->resizing_axis    = true;
+                sp->resize_all       = false;
                 sp->resize_axis      = (hit.kind == GRID_HIT_COL_RESIZE) ? MP_AXIS_COL : MP_AXIS_ROW;
                 sp->resize_index     = (hit.kind == GRID_HIT_COL_RESIZE) ? hit.col : hit.row;
                 sp->resize_start_px  = (hit.kind == GRID_HIT_COL_RESIZE) ? pt.x : pt.y;
@@ -3565,53 +4054,30 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             }
 
             if (hit.kind == GRID_HIT_COL_HEADER) {
-                if (GetKeyState(VK_SHIFT) < 0) {
-                    sp->point_col = hit.col;
-                } else {
-                    sp->anchor_col = hit.col;
-                    sp->point_col  = hit.col;
-                }
-                sp->anchor_row = 0;
-                const MpSheet *sh = sheet_active(sp);
-                int32_t mr = 0, mc = 0;
-                if (sh) mp_sheet_bounds(sh, &mr, &mc);
-                sp->point_row = mr > 0 ? mr - 1 : 0;
+                bool ctrl_down  = (GetKeyState(VK_CONTROL) < 0);
+                bool shift_down = (GetKeyState(VK_SHIFT) < 0);
+                sheet_axis_select(sp, MP_AXIS_COL, hit.col, ctrl_down, shift_down);
                 sheet_sync_formula_bar(sp);
                 sheet_repaint_all(sp);
                 return 0;
             }
 
             if (hit.kind == GRID_HIT_ROW_HEADER) {
-                if (GetKeyState(VK_SHIFT) < 0) {
-                    sp->point_row = hit.row;
-                } else {
-                    sp->anchor_row = hit.row;
-                    sp->point_row  = hit.row;
-                }
-                sp->anchor_col = 0;
-                const MpSheet *sh = sheet_active(sp);
-                int32_t mr = 0, mc = 0;
-                if (sh) mp_sheet_bounds(sh, &mr, &mc);
-                sp->point_col = mc > 0 ? mc - 1 : 0;
+                bool ctrl_down  = (GetKeyState(VK_CONTROL) < 0);
+                bool shift_down = (GetKeyState(VK_SHIFT) < 0);
+                sheet_axis_select(sp, MP_AXIS_ROW, hit.row, ctrl_down, shift_down);
                 sheet_sync_formula_bar(sp);
                 sheet_repaint_all(sp);
                 return 0;
             }
 
             if (hit.kind == GRID_HIT_CORNER) {
-                const MpSheet *sh = sheet_active(sp);
-                int32_t mr = 0, mc = 0;
-                if (sh) mp_sheet_bounds(sh, &mr, &mc);
-                sp->anchor_row = 0;
-                sp->anchor_col = 0;
-                sp->point_row  = mr > 0 ? mr - 1 : 0;
-                sp->point_col  = mc > 0 ? mc - 1 : 0;
-                sheet_sync_formula_bar(sp);
-                sheet_repaint_all(sp);
+                sheet_select_used(sp);
                 return 0;
             }
 
             if (hit.kind == GRID_HIT_CELL) {
+                sheet_axis_clear(sp);
                 if (GetKeyState(VK_SHIFT) < 0) {
                     sp->point_row = hit.row;
                     sp->point_col = hit.col;
@@ -3633,16 +4099,17 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (!sp || !sp->wb) break;
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             GridHit hit = sheet_grid_hit_test(sp, pt);
-            if (hit.kind == GRID_HIT_COL_RESIZE) {
+            if (hit.kind == GRID_HIT_COL_RESIZE || hit.kind == GRID_HIT_DEFAULT_COL_RESIZE) {
                 sheet_autofit_col(sp, hit.col);
                 return 0;
             }
-            if (hit.kind == GRID_HIT_ROW_RESIZE) {
+            if (hit.kind == GRID_HIT_ROW_RESIZE || hit.kind == GRID_HIT_DEFAULT_ROW_RESIZE) {
                 sheet_autofit_row(sp, hit.row);
                 return 0;
             }
             if (hit.kind == GRID_HIT_CELL) {
                 if (sp->editing) mp_sheet_pane_commit_editing(sp);
+                sheet_axis_clear(sp);
                 sp->anchor_row = hit.row;
                 sp->anchor_col = hit.col;
                 sp->point_row  = hit.row;
@@ -3664,14 +4131,48 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 double logical_diff = (double)diff * 96.0 / (double)(dpi ? dpi : 96);
                 MpSheet *sh = sheet_active(sp);
                 if (sh) {
-                    if (sp->resize_axis == MP_AXIS_COL) {
+                    if (sp->resize_all) {
+                        if (sp->resize_axis == MP_AXIS_COL) {
+                            double nw = clamp_f64(floor(sp->resize_start_size + logical_diff + 0.5),
+                                                  SHEET_MIN_COL_W, SHEET_MAX_COL_W);
+                            sh->has_default_col_width = true;
+                            sh->default_col_width = nw;
+                            sh->col_width_count = 0;
+                        } else {
+                            double nh = clamp_f64(floor(sp->resize_start_size + logical_diff + 0.5),
+                                                  SHEET_MIN_ROW_H, SHEET_MAX_ROW_H);
+                            sh->has_default_row_height = true;
+                            sh->default_row_height = nh;
+                            sh->row_height_count = 0;
+                        }
+                    } else if (sp->resize_axis == MP_AXIS_COL) {
                         double nw = clamp_f64(floor(sp->resize_start_size + logical_diff + 0.5),
                                               SHEET_MIN_COL_W, SHEET_MAX_COL_W);
-                        mp_sheet_set_col_width(sh, (uint32_t)sp->resize_index, nw);
+                        if (sheet_axis_contains(sp, MP_AXIS_COL, sp->resize_index)) {
+                            int applied = 0;
+                            for (size_t i = 0; i < sp->axis_span_count && applied < 10000; i++) {
+                                for (int32_t c = sp->axis_spans[i].start; c <= sp->axis_spans[i].end && applied < 10000; c++) {
+                                    mp_sheet_set_col_width(sh, (uint32_t)c, nw);
+                                    applied++;
+                                }
+                            }
+                        } else {
+                            mp_sheet_set_col_width(sh, (uint32_t)sp->resize_index, nw);
+                        }
                     } else {
                         double nh = clamp_f64(floor(sp->resize_start_size + logical_diff + 0.5),
                                               SHEET_MIN_ROW_H, SHEET_MAX_ROW_H);
-                        mp_sheet_set_row_height(sh, (uint32_t)sp->resize_index, nh);
+                        if (sheet_axis_contains(sp, MP_AXIS_ROW, sp->resize_index)) {
+                            int applied = 0;
+                            for (size_t i = 0; i < sp->axis_span_count && applied < 10000; i++) {
+                                for (int32_t r = sp->axis_spans[i].start; r <= sp->axis_spans[i].end && applied < 10000; r++) {
+                                    mp_sheet_set_row_height(sh, (uint32_t)r, nh);
+                                    applied++;
+                                }
+                            }
+                        } else {
+                            mp_sheet_set_row_height(sh, (uint32_t)sp->resize_index, nh);
+                        }
                     }
                     sheet_update_scrollbars(sp);
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -3706,6 +4207,7 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (GetCapture() == hwnd) ReleaseCapture();
             if (sp->resizing_axis) {
                 sp->resizing_axis = false;
+                sp->resize_all = false;
                 if (sp->resize_moved) {
                     sheet_push_undo_snapshot(sp, sp->resize_before_wb);
                     sp->resize_before_wb = NULL;
@@ -3731,21 +4233,24 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             SetFocus(hwnd);
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             GridHit hit = sheet_grid_hit_test(sp, pt);
-            int32_t r0, r1, c0, c1;
-            sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
             if (hit.kind == GRID_HIT_CELL) {
-                if (hit.row < r0 || hit.row > r1 || hit.col < c0 || hit.col > c1) {
+                if (!sheet_is_cell_selected(sp, hit.row, hit.col)) {
+                    sheet_axis_clear(sp);
                     sp->anchor_row = sp->point_row = hit.row;
                     sp->anchor_col = sp->point_col = hit.col;
                     sheet_sync_formula_bar(sp);
                     sheet_repaint_all(sp);
                 }
             } else if (hit.kind == GRID_HIT_COL_HEADER) {
-                sp->anchor_col = sp->point_col = hit.col;
+                if (!sheet_axis_contains(sp, MP_AXIS_COL, hit.col)) {
+                    sheet_axis_select(sp, MP_AXIS_COL, hit.col, false, false);
+                }
                 sheet_sync_formula_bar(sp);
                 sheet_repaint_all(sp);
             } else if (hit.kind == GRID_HIT_ROW_HEADER) {
-                sp->anchor_row = sp->point_row = hit.row;
+                if (!sheet_axis_contains(sp, MP_AXIS_ROW, hit.row)) {
+                    sheet_axis_select(sp, MP_AXIS_ROW, hit.row, false, false);
+                }
                 sheet_sync_formula_bar(sp);
                 sheet_repaint_all(sp);
             }
@@ -3922,6 +4427,9 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
                 WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP,
                 0, 0, 200, 200, hwnd, NULL, sp->hinst, sp);
+            if (sp->grid_hwnd) {
+                mp_os_apply_dark_scrollbars(sp->grid_hwnd, sp->pal.is_dark);
+            }
 
             sheet_layout(sp);
             sheet_sync_formula_bar(sp);
@@ -3958,7 +4466,7 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 if (sp->grid_hwnd) InvalidateRect(sp->grid_hwnd, NULL, FALSE);
                 return 0;
             }
-            if (id >= IDM_SHEET_INSERT_ROW && id <= IDM_SHEET_DELETE_TAB) {
+            if (id >= IDM_SHEET_INSERT_ROW && id <= IDM_SHEET_CMD_MAX) {
                 sheet_exec_cmd(sp, (int)id);
                 return 0;
             }
@@ -4194,6 +4702,9 @@ void mp_sheet_pane_set_theme(MpSheetPane *sp, const MpPalette *pal, const MpFont
     if (pal) sp->pal = *pal;
     if (fonts) sp->fonts = *fonts;
     sheet_rebuild_resources(sp);
+    if (sp->grid_hwnd) {
+        mp_os_apply_dark_scrollbars(sp->grid_hwnd, sp->pal.is_dark);
+    }
     if (sp->edit_formula) {
         HFONT ff = sp->formula_font ? sp->formula_font : sp->fonts.sheet_cell;
         SendMessageW(sp->edit_formula, WM_SETFONT, (WPARAM)ff, TRUE);
@@ -4221,6 +4732,7 @@ void mp_sheet_pane_set_workbook(MpSheetPane *sp, MpWorkbook *wb) {
     sp->dragging_ref = false;
     sp->dragging_sel = false;
     sp->resizing_axis = false;
+    sp->resize_all = false;
     sp->pending_surrogate = 0;
     if (sp->edit_cell) ShowWindow(sp->edit_cell, SW_HIDE);
     if (sp->edit_tab_rename) ShowWindow(sp->edit_tab_rename, SW_HIDE);
@@ -4233,6 +4745,7 @@ void mp_sheet_pane_set_workbook(MpSheetPane *sp, MpWorkbook *wb) {
     undo_stack_clear(sp->redo_stack, &sp->redo_count);
     sheet_clip_cache_clear(&sp->clip_cache);
 
+    sheet_axis_clear(sp);
     sp->anchor_row = 0;
     sp->anchor_col = 0;
     sp->point_row  = 0;
@@ -4251,6 +4764,83 @@ MpWorkbook *mp_sheet_pane_workbook(MpSheetPane *sp) {
     return sp ? sp->wb : NULL;
 }
 
+static MpVal sheet_placeholder_resolve_ref(void *user, const char *ref, const char *sheet_name) {
+    (void)user; (void)ref; (void)sheet_name;
+    return mp_val_number(1.0);
+}
+
+static MpVal sheet_placeholder_resolve_range(void *user, const char *sref, const char *eref,
+                                             const char *sheet_name) {
+    (void)user; (void)sref; (void)eref; (void)sheet_name;
+    MpVal r = mp_val_range_alloc(1, 1);
+    if (r.type == MP_VAL_RANGE && r.u.range.items) {
+        r.u.range.items[0] = mp_val_number(1.0);
+    }
+    return r;
+}
+
+static bool sheet_placeholder_resolve_var(void *user, const char *name_upper, MpVal *out) {
+    (void)user; (void)name_upper; (void)out;
+    return false;
+}
+
+static bool sheet_has_formula_syntax(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '+' || c == '*' || c == '/' || c == '^' || c == '%' || c == '=') {
+            return true;
+        }
+        /* UTF-8 multiplication '×' (C3 97) or division '÷' (C3 B7) */
+        if (c == 0xC3 && i + 1 < len && ((unsigned char)s[i + 1] == 0x97 || (unsigned char)s[i + 1] == 0xB7)) {
+            return true;
+        }
+        /* UTF-8 minus '−' (E2 88 92) */
+        if (c == 0xE2 && i + 2 < len && (unsigned char)s[i + 1] == 0x88 && (unsigned char)s[i + 2] == 0x92) {
+            return true;
+        }
+        /* Digit followed by optional spaces and '-' */
+        if (c >= '0' && c <= '9') {
+            size_t j = i + 1;
+            while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j < len && s[j] == '-') return true;
+        }
+        /* Function call syntax: [A-Za-z_]+ followed by optional spaces and '(' */
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            size_t j = i + 1;
+            while (j < len && (((unsigned char)s[j] >= 'A' && (unsigned char)s[j] <= 'Z') ||
+                               ((unsigned char)s[j] >= 'a' && (unsigned char)s[j] <= 'z') ||
+                               s[j] == '_')) {
+                j++;
+            }
+            while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j < len && s[j] == '(') return true;
+        }
+    }
+    return false;
+}
+
+static bool sheet_store_single_received(MpSheetPane *sp, const char *value) {
+    MpSheet *sh = sheet_active(sp);
+    if (!sh) return false;
+    char addr[16];
+    if (!mp_format_cell_address(sp->anchor_row, sp->anchor_col, addr)) return false;
+
+    sheet_push_undo(sp);
+    MpErrCode err = MP_ERR_NONE;
+    if (!mp_workbook_set_cell(sp->wb, sh->id, addr, value ? value : "", &err)) {
+        sheet_notify_toast(sp, "Cell edit exceeded workbook limits");
+        return false;
+    }
+    sheet_axis_clear(sp);
+    sp->point_row = sp->anchor_row;
+    sp->point_col = sp->anchor_col;
+    sheet_notify_changed(sp);
+    sheet_ensure_visible(sp, sp->anchor_row, sp->anchor_col);
+    sheet_sync_formula_bar(sp);
+    sheet_repaint_all(sp);
+    return true;
+}
+
 void mp_sheet_pane_receive_text(MpSheetPane *sp, const char *text_utf8) {
     if (!sp || !sp->wb || !text_utf8) return;
     mp_sheet_pane_commit_editing(sp);
@@ -4259,7 +4849,87 @@ void mp_sheet_pane_receive_text(MpSheetPane *sp, const char *text_utf8) {
         sheet_notify_toast(sp, "Received text is not valid UTF-8");
         return;
     }
-    sheet_paste_text_into_active(sp, text_utf8, len);
+
+    /* Multi-line or tab-delimited text pastes as a CSV/TSV table */
+    if (memchr(text_utf8, '\n', len) != NULL ||
+        memchr(text_utf8, '\r', len) != NULL ||
+        memchr(text_utf8, '\t', len) != NULL) {
+        sheet_paste_text_into_active(sp, text_utf8, len);
+        return;
+    }
+
+    /* Trim ASCII whitespace for single-cell equation / number detection (src/ui/spreadsheet.js:123-142) */
+    size_t start = 0;
+    while (start < len && isspace((unsigned char)text_utf8[start])) start++;
+    size_t end = len;
+    while (end > start && isspace((unsigned char)text_utf8[end - 1])) end--;
+    size_t tlen = end - start;
+    const char *trimmed = text_utf8 + start;
+
+    if (tlen == 0) {
+        sheet_store_single_received(sp, text_utf8);
+        return;
+    }
+
+    /* 1. Pure number literal -> store normalized number */
+    double num = 0.0;
+    if (mp_parse_number_literal(trimmed, tlen, &num)) {
+        char nbuf[64];
+        if (mp_format_number(num, nbuf, sizeof(nbuf))) {
+            sheet_store_single_received(sp, nbuf);
+            return;
+        }
+    }
+
+    /* 2. Already starts with '=' -> store trimmed formula */
+    if (trimmed[0] == '=') {
+        char *f = mp_strdup_n(trimmed, tlen);
+        if (f) {
+            sheet_store_single_received(sp, f);
+            free(f);
+        }
+        return;
+    }
+
+    /* 3. Equation or function syntax -> store "=" + trimmed if evaluable or legitimate formula error */
+    char *tcopy = mp_strdup_n(trimmed, tlen);
+    if (!tcopy) return;
+
+    bool as_formula = false;
+    MpCalcResult cres;
+    memset(&cres, 0, sizeof(cres));
+    if (mp_calc_eval_inline(NULL, tcopy, &cres) && cres.valid && cres.is_equation && cres.unit[0] == '\0') {
+        as_formula = true;
+    } else if (sheet_has_formula_syntax(tcopy, tlen)) {
+        MpEvalCtx pctx;
+        memset(&pctx, 0, sizeof(pctx));
+        pctx.resolve_ref          = sheet_placeholder_resolve_ref;
+        pctx.resolve_range        = sheet_placeholder_resolve_range;
+        pctx.resolve_range_matrix = sheet_placeholder_resolve_range;
+        pctx.resolve_var          = sheet_placeholder_resolve_var;
+        MpVal pv = mp_eval_expr(tcopy, tlen, &pctx);
+        if (pv.type == MP_VAL_NUMBER || pv.type == MP_VAL_BOOL || pv.type == MP_VAL_STRING) {
+            as_formula = true;
+        } else if (pv.type == MP_VAL_ERROR &&
+                   (pv.u.err == MP_ERR_DIV0 || pv.u.err == MP_ERR_REF ||
+                    pv.u.err == MP_ERR_CYCLE || pv.u.err == MP_ERR_NUM)) {
+            as_formula = true;
+        }
+        mp_val_free(&pv);
+    }
+
+    if (as_formula) {
+        char *formula = (char *)malloc(tlen + 2);
+        if (formula) {
+            formula[0] = '=';
+            memcpy(formula + 1, tcopy, tlen + 1);
+            sheet_store_single_received(sp, formula);
+            free(formula);
+        }
+    } else {
+        sheet_store_single_received(sp, text_utf8);
+    }
+    free(tcopy);
 }
 
 void mp_sheet_pane_refresh(MpSheetPane *sp) {
@@ -4296,6 +4966,7 @@ bool mp_sheet_pane_select_linked_cell(MpSheetPane *sp, const char *link_id) {
             free(sp->wb->active_sheet_id);
             sp->wb->active_sheet_id = dup;
         }
+        sheet_axis_clear(sp);
         sp->anchor_row = coord.row;
         sp->anchor_col = coord.col;
         sp->point_row  = coord.row;
@@ -4310,20 +4981,115 @@ bool mp_sheet_pane_select_linked_cell(MpSheetPane *sp, const char *link_id) {
     return false;
 }
 
-static bool sheet_push_md_table_cell(MpBuf *out, const char *text, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        char c = text[i];
-        if (c == '|') {
-            if (!mp_buf_push_bytes(out, "\\|", 2)) return false;
-        } else if (c == '\r') {
-            if (i + 1 < len && text[i + 1] == '\n') i++;
-            if (!mp_buf_push_cstr(out, "<br>")) return false;
-        } else if (c == '\n') {
-            if (!mp_buf_push_cstr(out, "<br>")) return false;
+static bool sheet_append_live_cell_link(MpSheetPane *sp, MpSheet *sh, MpWbEval *ev,
+                                        int32_t row, int32_t col, MpBuf *out, bool *out_changed) {
+    char addr[16];
+    if (!mp_format_cell_address(row, col, addr)) return false;
+
+    MpVal v = mp_workbook_eval_context(ev, sh->id, addr);
+    MpBuf disp;
+    mp_buf_init(&disp);
+    mp_val_format(&v, &disp);
+    mp_val_free(&v);
+    const char *disp_str = (disp.data && disp.len > 0) ? disp.data : "";
+
+    char id_buf[84];
+    const MpLinkedCell *existing = sheet_find_linked_for_cell(sp->wb, sh->id, addr);
+    if (existing && existing->id) {
+        snprintf(id_buf, sizeof(id_buf), "%s", existing->id);
+        if (!existing->last_text || strcmp(existing->last_text, disp_str) != 0) {
+            if (out_changed) *out_changed = true;
+        }
+    } else {
+        sheet_generate_link_id(sp, sh->id, addr, id_buf);
+        if (out_changed) *out_changed = true;
+    }
+
+    if (!mp_workbook_set_linked_cell(sp->wb, id_buf, sh->id, addr, disp_str)) {
+        mp_buf_free(&disp);
+        return false;
+    }
+
+    MpBuf escaped;
+    mp_buf_init(&escaped);
+    if (disp.len == 0) {
+        /* Zero-width space U+200B keeps empty live link valid & clickable in Markdown */
+        mp_buf_push_bytes(&escaped, "\xE2\x80\x8B", 3);
+    } else {
+        mp_escape_linked_text(disp_str, disp.len, &escaped);
+    }
+
+    bool ok = mp_buf_push_char(out, '[') &&
+              mp_buf_push_bytes(out, escaped.data ? escaped.data : "", escaped.len) &&
+              mp_buf_push_cstr(out, "](#markpad-cell-") &&
+              mp_buf_push_cstr(out, id_buf) &&
+              mp_buf_push_char(out, ')');
+
+    mp_buf_free(&escaped);
+    mp_buf_free(&disp);
+    return ok && !out->oom;
+}
+
+static bool sheet_collect_selected_axes(const MpSheetPane *sp, const MpSheet *sh,
+                                        int32_t **out_rows, size_t *out_nrows,
+                                        int32_t **out_cols, size_t *out_ncols) {
+    *out_rows = NULL; *out_nrows = 0;
+    *out_cols = NULL; *out_ncols = 0;
+
+    if (sp->axis_sel_active && sp->axis_span_count > 0) {
+        int32_t mr = 0, mc = 0;
+        if (sh) mp_sheet_bounds(sh, &mr, &mc);
+        int32_t used_r = mr > 0 ? mr : 1;
+        int32_t used_c = mc > 0 ? mc : 1;
+        int64_t ac = sheet_axis_count(sp);
+        if (ac <= 0) return false;
+
+        if (sp->axis_sel_axis == MP_AXIS_ROW) {
+            if (ac > 10000 || ac * (int64_t)used_c > 10000) return false;
+            int32_t *rows = (int32_t *)malloc((size_t)ac * sizeof(int32_t));
+            int32_t *cols = (int32_t *)malloc((size_t)used_c * sizeof(int32_t));
+            if (!rows || !cols) { free(rows); free(cols); return false; }
+            size_t ri = 0;
+            for (size_t i = 0; i < sp->axis_span_count; i++) {
+                for (int32_t r = sp->axis_spans[i].start; r <= sp->axis_spans[i].end; r++) {
+                    rows[ri++] = r;
+                }
+            }
+            for (int32_t c = 0; c < used_c; c++) cols[c] = c;
+            *out_rows = rows; *out_nrows = ri;
+            *out_cols = cols; *out_ncols = (size_t)used_c;
+            return true;
         } else {
-            if (!mp_buf_push_char(out, c)) return false;
+            if (ac > 10000 || (int64_t)used_r * ac > 10000) return false;
+            int32_t *rows = (int32_t *)malloc((size_t)used_r * sizeof(int32_t));
+            int32_t *cols = (int32_t *)malloc((size_t)ac * sizeof(int32_t));
+            if (!rows || !cols) { free(rows); free(cols); return false; }
+            for (int32_t r = 0; r < used_r; r++) rows[r] = r;
+            size_t ci = 0;
+            for (size_t i = 0; i < sp->axis_span_count; i++) {
+                for (int32_t c = sp->axis_spans[i].start; c <= sp->axis_spans[i].end; c++) {
+                    cols[ci++] = c;
+                }
+            }
+            *out_rows = rows; *out_nrows = (size_t)used_r;
+            *out_cols = cols; *out_ncols = ci;
+            return true;
         }
     }
+
+    int32_t r0, r1, c0, c1;
+    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+    int64_t nrows = (int64_t)r1 - (int64_t)r0 + 1;
+    int64_t ncols = (int64_t)c1 - (int64_t)c0 + 1;
+    if (nrows <= 0 || ncols <= 0 || nrows * ncols > 10000) return false;
+
+    int32_t *rows = (int32_t *)malloc((size_t)nrows * sizeof(int32_t));
+    int32_t *cols = (int32_t *)malloc((size_t)ncols * sizeof(int32_t));
+    if (!rows || !cols) { free(rows); free(cols); return false; }
+    for (int64_t i = 0; i < nrows; i++) rows[i] = r0 + (int32_t)i;
+    for (int64_t i = 0; i < ncols; i++) cols[i] = c0 + (int32_t)i;
+    *out_rows = rows; *out_nrows = (size_t)nrows;
+    *out_cols = cols; *out_ncols = (size_t)ncols;
     return true;
 }
 
@@ -4335,108 +5101,91 @@ bool mp_sheet_pane_get_selection_spec(MpSheetPane *sp, MpBuf *out_markdown, bool
     MpSheet *sh = sheet_active(sp);
     if (!sh) return false;
 
-    int32_t r0, r1, c0, c1;
-    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+    int32_t *rows = NULL, *cols = NULL;
+    size_t nrows = 0, ncols = 0;
+    if (!sheet_collect_selected_axes(sp, sh, &rows, &nrows, &cols, &ncols)) {
+        sheet_notify_toast(sp, "Insert up to 10,000 cells at once.");
+        return false;
+    }
+
+    size_t total = nrows * ncols;
+    if (total == 0 || total > 10000) {
+        free(rows);
+        free(cols);
+        sheet_notify_toast(sp, "Insert up to 10,000 cells at once.");
+        return false;
+    }
+
+    /* Enforce Electron createLinkedInsertion 10,000 live-link ceiling for multi-cell tables */
+    if (total > 1 && sp->wb->linked_count + total > MP_WB_MAX_LINKED_CELLS) {
+        free(rows);
+        free(cols);
+        sheet_notify_toast(sp, "This document has reached its 10,000 cell-link limit.");
+        return false;
+    }
+
     MpWbEval *ev = sheet_get_eval(sp);
-    if (!ev) return false;
+    if (!ev) {
+        free(rows);
+        free(cols);
+        return false;
+    }
 
-    /* Single cell -> live cell link [escaped](#markpad-cell-<id>) */
-    if (r0 == r1 && c0 == c1) {
-        char addr[16];
-        if (!mp_format_cell_address(r0, c0, addr)) return false;
+    bool any_changed = false;
+    mp_buf_clear(out_markdown);
 
-        MpVal v = mp_workbook_eval_context(ev, sh->id, addr);
-        MpBuf disp;
-        mp_buf_init(&disp);
-        mp_val_format(&v, &disp);
-        mp_val_free(&v);
-        const char *disp_str = (disp.data && disp.len > 0) ? disp.data : "";
-
-        char id_buf[84];
-        const MpLinkedCell *existing = sheet_find_linked_for_cell(sp->wb, sh->id, addr);
-        bool created = false;
-        if (existing && existing->id) {
-            snprintf(id_buf, sizeof(id_buf), "%s", existing->id);
-        } else {
-            sheet_generate_link_id(sp, sh->id, addr, id_buf);
-            created = true;
-        }
-
-        if (!mp_workbook_set_linked_cell(sp->wb, id_buf, sh->id, addr, disp_str)) {
-            mp_buf_free(&disp);
-            return false;
-        }
-
-        MpBuf escaped;
-        mp_buf_init(&escaped);
-        if (disp.len == 0) {
-            /* Zero-width space U+200B keeps empty live link valid & clickable in Markdown */
-            mp_buf_push_bytes(&escaped, "\xE2\x80\x8B", 3);
-        } else {
-            mp_escape_linked_text(disp_str, disp.len, &escaped);
-        }
-
-        mp_buf_clear(out_markdown);
-        mp_buf_push_char(out_markdown, '[');
-        mp_buf_push_bytes(out_markdown, escaped.data ? escaped.data : "", escaped.len);
-        mp_buf_push_cstr(out_markdown, "](#markpad-cell-");
-        mp_buf_push_cstr(out_markdown, id_buf);
-        mp_buf_push_char(out_markdown, ')');
-
-        mp_buf_free(&escaped);
-        mp_buf_free(&disp);
-
-        if (out_markdown->oom) return false;
+    if (total == 1) {
+        bool ok = sheet_append_live_cell_link(sp, sh, ev, rows[0], cols[0], out_markdown, &any_changed);
+        free(rows);
+        free(cols);
+        if (!ok) return false;
         if (out_is_table) *out_is_table = false;
-        if (created) {
+        if (any_changed) {
             sheet_notify_changed(sp);
             sheet_repaint_all(sp);
         }
         return true;
     }
 
-    /* Multi-cell range -> clean GFM Markdown table of evaluated cells */
-    int64_t nrows = (int64_t)r1 - (int64_t)r0 + 1;
-    int64_t ncols = (int64_t)c1 - (int64_t)c0 + 1;
-    if (nrows <= 0 || ncols <= 0 || nrows * ncols > MP_WB_MAX_EXPORTED_CELLS) {
-        sheet_notify_toast(sp, "Selection is too large to insert as a table");
-        return false;
+    /* Multi-cell range -> 1:1 Electron createLinkedInsertion:
+     * Column-letter header row (| A | B |), separator (| --- | --- |),
+     * then ALL selected rows with every cell registered as a live bidirectional link. */
+    mp_buf_push_char(out_markdown, '|');
+    for (size_t ci = 0; ci < ncols; ci++) {
+        char cname[8];
+        if (!mp_column_name(cols[ci], cname)) snprintf(cname, sizeof(cname), "A");
+        mp_buf_push_char(out_markdown, ' ');
+        mp_buf_push_cstr(out_markdown, cname);
+        mp_buf_push_cstr(out_markdown, " |");
     }
+    mp_buf_push_char(out_markdown, '\n');
 
-    mp_buf_clear(out_markdown);
-    MpBuf disp;
-    mp_buf_init(&disp);
+    mp_buf_push_char(out_markdown, '|');
+    for (size_t ci = 0; ci < ncols; ci++) {
+        mp_buf_push_cstr(out_markdown, " --- |");
+    }
+    mp_buf_push_char(out_markdown, '\n');
 
-    for (int32_t r = r0; r <= r1; r++) {
+    for (size_t ri = 0; ri < nrows; ri++) {
+        if (ri > 0) mp_buf_push_char(out_markdown, '\n');
         mp_buf_push_char(out_markdown, '|');
-        for (int32_t c = c0; c <= c1; c++) {
-            char addr[16];
-            mp_format_cell_address(r, c, addr);
-            MpVal v = mp_workbook_eval_context(ev, sh->id, addr);
-            mp_buf_clear(&disp);
-            mp_val_format(&v, &disp);
-            mp_val_free(&v);
-
+        for (size_t ci = 0; ci < ncols; ci++) {
             mp_buf_push_char(out_markdown, ' ');
-            if (disp.data && disp.len > 0) {
-                sheet_push_md_table_cell(out_markdown, disp.data, disp.len);
+            if (!sheet_append_live_cell_link(sp, sh, ev, rows[ri], cols[ci], out_markdown, &any_changed)) {
+                free(rows);
+                free(cols);
+                return false;
             }
             mp_buf_push_cstr(out_markdown, " |");
         }
-        mp_buf_push_char(out_markdown, '\n');
-
-        if (r == r0) {
-            mp_buf_push_char(out_markdown, '|');
-            for (int32_t c = c0; c <= c1; c++) {
-                mp_buf_push_cstr(out_markdown, " --- |");
-            }
-            mp_buf_push_char(out_markdown, '\n');
-        }
     }
 
-    mp_buf_free(&disp);
+    free(rows);
+    free(cols);
     if (out_markdown->oom) return false;
     if (out_is_table) *out_is_table = true;
+    sheet_notify_changed(sp);
+    sheet_repaint_all(sp);
     return true;
 }
 
@@ -4446,9 +5195,72 @@ bool mp_sheet_pane_has_focus(const MpSheetPane *sp) {
     return foc != NULL && (foc == sp->hwnd || IsChild(sp->hwnd, foc));
 }
 
-void mp_sheet_pane_undo(MpSheetPane *sp) { (void)sp; }
-void mp_sheet_pane_redo(MpSheetPane *sp) { (void)sp; }
-void mp_sheet_pane_copy(MpSheetPane *sp) { (void)sp; }
-void mp_sheet_pane_cut(MpSheetPane *sp) { (void)sp; }
-void mp_sheet_pane_paste(MpSheetPane *sp) { (void)sp; }
-void mp_sheet_pane_select_all(MpSheetPane *sp) { (void)sp; }
+static HWND sheet_focused_edit(const MpSheetPane *sp) {
+    if (!sp) return NULL;
+    HWND foc = GetFocus();
+    if (!foc) return NULL;
+    if (foc == sp->edit_formula || foc == sp->edit_cell || foc == sp->edit_tab_rename) {
+        return foc;
+    }
+    return NULL;
+}
+
+void mp_sheet_pane_undo(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, WM_UNDO, 0, 0);
+        return;
+    }
+    sheet_undo_or_redo(sp, false);
+}
+
+void mp_sheet_pane_redo(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, WM_UNDO, 0, 0);
+        return;
+    }
+    sheet_undo_or_redo(sp, true);
+}
+
+void mp_sheet_pane_copy(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, WM_COPY, 0, 0);
+        return;
+    }
+    sheet_copy_selection(sp, false);
+}
+
+void mp_sheet_pane_cut(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, WM_CUT, 0, 0);
+        return;
+    }
+    sheet_copy_selection(sp, true);
+}
+
+void mp_sheet_pane_paste(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, WM_PASTE, 0, 0);
+        return;
+    }
+    sheet_paste_clipboard(sp);
+}
+
+void mp_sheet_pane_select_all(MpSheetPane *sp) {
+    if (!sp) return;
+    HWND ed = sheet_focused_edit(sp);
+    if (ed) {
+        SendMessageW(ed, EM_SETSEL, 0, -1);
+        return;
+    }
+    sheet_select_used(sp);
+}
