@@ -2999,9 +2999,10 @@ static void mp_window_layout(MpWindow *w) {
     if (side_w > cw - sb_inset) side_w = cw - sb_inset;
     if (side_w < 80) side_w = (cw > 80) ? 80 : cw;
 
-    bool compact_h  = (ch <= mp_os_scale(560, dpi));
-    int calc_base   = compact_h ? mp_os_scale(170, dpi) : mp_os_scale(286, dpi);
-    int min_sheet_h = compact_h ? mp_os_scale(180, dpi) : mp_os_scale(110, dpi);
+    bool compact_h  = (ch <= mp_os_scale(520, dpi));
+    int calc_base   = (compact_h && !(w->calc_open && !w->sheet_open && ws_h >= mp_os_scale(300, dpi)))
+                        ? mp_os_scale(170, dpi) : mp_os_scale(286, dpi);
+    int min_sheet_h = (w->sheet_open) ? mp_os_scale(compact_h ? 180 : 165, dpi) : 0;
     int calc_h = calc_base;
     if (calc_h > ws_h - min_sheet_h) calc_h = ws_h - min_sheet_h;
     if (calc_h < mp_os_scale(120, dpi)) calc_h = ws_h / 2;
