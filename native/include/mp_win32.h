@@ -51,6 +51,10 @@ bool mp_os_system_prefers_dark(void);
  * Safe no-op on WinXP/Win7/Win8. */
 void mp_os_apply_dark_titlebar(HWND hwnd, bool dark);
 
+/* Dynamically applies uxtheme!SetWindowTheme(DarkMode_Explorer/Explorer) on Win10+.
+ * Zero static uxtheme imports; safe no-op on WinXP/Win7/Win8. */
+void mp_os_apply_dark_scrollbars(HWND hwnd, bool dark);
+
 /* Returns current executable directory as UTF-16 (no trailing slash). */
 bool mp_os_get_exe_dir(wchar_t *out, size_t cap);
 
@@ -96,7 +100,7 @@ typedef struct {
 
 typedef struct {
     UINT  dpi;
-    int   zoom_pct; /* 50..250, default 100 */
+    int   zoom_pct; /* 50..300, default 100 */
     HFONT ui;
     HFONT ui_bold;
     HFONT ui_italic;
@@ -174,6 +178,9 @@ typedef struct {
     void (*on_live_cell_clicked)(void *user_data, const char *link_id);
     void (*on_link_clicked)(void *user_data, const char *href);
     void (*on_toast)(void *user_data, const char *message);
+    void (*on_send_to_calc)(void *user_data);
+    void (*on_eval_inline)(void *user_data);
+    void (*on_send_to_sheet)(void *user_data);
 } MpEditorCallbacks;
 
 typedef struct {
@@ -245,6 +252,8 @@ void          mp_editor_paste(MpEditorView *ed);
 void          mp_editor_format(MpEditorView *ed, MpFormatCmd cmd);
 
 /* Find & Replace Highlighting (strictly 0 overhead when match_count == 0). */
+bool          mp_editor_find_matches(const MpEditorView *ed, const char *query, size_t query_len,
+                                     const MpFindOptions *opts, MpFindResult *out);
 void          mp_editor_set_find_highlights(MpEditorView *ed, const MpFindMatch *matches,
                                             size_t match_count, int current_index);
 bool          mp_editor_replace_range(MpEditorView *ed, size_t from, size_t to,
@@ -308,7 +317,7 @@ MpCalcPane  *mp_calc_pane_create(HWND parent, HINSTANCE hinst, const MpPalette *
 void         mp_calc_pane_destroy(MpCalcPane *cp);
 HWND         mp_calc_pane_hwnd(const MpCalcPane *cp);
 void         mp_calc_pane_set_theme(MpCalcPane *cp, const MpPalette *pal, const MpFonts *fonts);
-void         mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8);
+bool         mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8);
 bool         mp_calc_pane_insert_result(MpCalcPane *cp);
 bool         mp_calc_pane_eval_inline(MpCalcPane *cp, const char *expr_utf8, char *out_append, size_t cap);
 void         mp_calc_pane_focus(MpCalcPane *cp);
@@ -326,6 +335,13 @@ bool         mp_sheet_pane_commit_editing(MpSheetPane *sp);
 void         mp_sheet_pane_receive_text(MpSheetPane *sp, const char *text_utf8);
 void         mp_sheet_pane_refresh(MpSheetPane *sp);
 void         mp_sheet_pane_focus(MpSheetPane *sp);
+bool         mp_sheet_pane_has_focus(const MpSheetPane *sp);
+void         mp_sheet_pane_undo(MpSheetPane *sp);
+void         mp_sheet_pane_redo(MpSheetPane *sp);
+void         mp_sheet_pane_copy(MpSheetPane *sp);
+void         mp_sheet_pane_cut(MpSheetPane *sp);
+void         mp_sheet_pane_paste(MpSheetPane *sp);
+void         mp_sheet_pane_select_all(MpSheetPane *sp);
 bool         mp_sheet_pane_select_linked_cell(MpSheetPane *sp, const char *link_id);
 bool         mp_sheet_pane_get_selection_spec(MpSheetPane *sp, MpBuf *out_markdown, bool *out_is_table);
 

@@ -1515,8 +1515,8 @@ void mp_calc_pane_set_theme(MpCalcPane *cp, const MpPalette *pal, const MpFonts 
     }
 }
 
-void mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8) {
-    if (!cp) return;
+bool mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8) {
+    if (!cp) return false;
     const char *text = expr_utf8 ? expr_utf8 : "";
     mp_calc_history_reset_nav(&cp->calc);
     calc_set_edit_utf8(cp, text, true);
@@ -1529,11 +1529,13 @@ void mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8) {
         cp->calc_after_equals = false;
         calc_layout(cp);
         if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
-        return;
+        return false;
     }
     if (!calc_commit_expr(cp, text)) {
         cp->input_dirty = true;
+        return false;
     }
+    return true;
 }
 
 bool mp_calc_pane_insert_result(MpCalcPane *cp) {

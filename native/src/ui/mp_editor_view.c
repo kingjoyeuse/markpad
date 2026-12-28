@@ -5229,3 +5229,16 @@ size_t mp_editor_replace_all(MpEditorView *ed, const MpFindMatch *matches,
     free(lf_rep);
     return replaced;
 }
+
+bool mp_editor_find_matches(const MpEditorView *ed, const char *query, size_t query_len,
+                            const MpFindOptions *opts, MpFindResult *out) {
+    if (!ed || !out) return false;
+    bool ok = mp_find_matches(ed->text ? ed->text : "", ed->len, query, query_len, opts, out);
+    if (ok && (ed->use_crlf || ed->has_bom)) {
+        for (size_t i = 0; i < out->count; i++) {
+            out->items[i].start = editor_lf_to_body_offset(ed, out->items[i].start);
+            out->items[i].end   = editor_lf_to_body_offset(ed, out->items[i].end);
+        }
+    }
+    return ok;
+}

@@ -8,6 +8,7 @@ typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
 typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
 typedef UINT (WINAPI *PFN_GetDpiForSystem)(void);
 typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
 typedef LONG (WINAPI *PFN_RtlGetVersion)(OSVERSIONINFOW *);
 
 static MpOsCaps g_caps;
@@ -15,6 +16,7 @@ static bool g_initialized = false;
 static PFN_GetDpiForWindow g_get_dpi_for_window = NULL;
 static PFN_GetDpiForSystem g_get_dpi_for_system = NULL;
 static PFN_DwmSetWindowAttribute g_dwm_set_attr = NULL;
+static PFN_SetWindowTheme g_set_window_theme = NULL;
 
 void mp_os_init(void) {
     if (g_initialized) return;
@@ -62,6 +64,10 @@ void mp_os_init(void) {
         if (dwm) {
             g_dwm_set_attr = (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
             if (g_dwm_set_attr) g_caps.has_dark_titlebar = true;
+        }
+        HMODULE uxt = LoadLibraryW(L"uxtheme.dll");
+        if (uxt) {
+            g_set_window_theme = (PFN_SetWindowTheme)(void *)GetProcAddress(uxt, "SetWindowTheme");
         }
     }
 }
@@ -117,6 +123,12 @@ void mp_os_apply_dark_titlebar(HWND hwnd, bool dark) {
     if (FAILED(g_dwm_set_attr(hwnd, 20, &use_dark, sizeof(use_dark)))) {
         g_dwm_set_attr(hwnd, 19, &use_dark, sizeof(use_dark));
     }
+}
+
+void mp_os_apply_dark_scrollbars(HWND hwnd, bool dark) {
+    if (!g_initialized) mp_os_init();
+    if (!hwnd || !g_set_window_theme || !g_caps.is_win10_plus) return;
+    g_set_window_theme(hwnd, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
 }
 
 bool mp_os_get_exe_dir(wchar_t *out, size_t cap) {

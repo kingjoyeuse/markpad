@@ -110,7 +110,7 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     memset(f, 0, sizeof(*f));
     if (dpi < 48) dpi = 96;
     if (zoom_pct < 50) zoom_pct = 50;
-    if (zoom_pct > 250) zoom_pct = 250;
+    if (zoom_pct > 300) zoom_pct = 300;
     f->dpi = dpi;
     f->zoom_pct = zoom_pct;
 

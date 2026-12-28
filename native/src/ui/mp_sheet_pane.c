@@ -4439,3 +4439,16 @@ bool mp_sheet_pane_get_selection_spec(MpSheetPane *sp, MpBuf *out_markdown, bool
     if (out_is_table) *out_is_table = true;
     return true;
 }
+
+bool mp_sheet_pane_has_focus(const MpSheetPane *sp) {
+    if (!sp || !sp->hwnd) return false;
+    HWND foc = GetFocus();
+    return foc != NULL && (foc == sp->hwnd || IsChild(sp->hwnd, foc));
+}
+
+void mp_sheet_pane_undo(MpSheetPane *sp) { (void)sp; }
+void mp_sheet_pane_redo(MpSheetPane *sp) { (void)sp; }
+void mp_sheet_pane_copy(MpSheetPane *sp) { (void)sp; }
+void mp_sheet_pane_cut(MpSheetPane *sp) { (void)sp; }
+void mp_sheet_pane_paste(MpSheetPane *sp) { (void)sp; }
+void mp_sheet_pane_select_all(MpSheetPane *sp) { (void)sp; }
