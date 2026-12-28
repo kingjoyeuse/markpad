@@ -112,10 +112,10 @@ static void fb_layout(MpFindBar *fb) {
     int h = rc.bottom - rc.top;
     UINT dpi = mp_os_get_dpi(fb->hwnd);
 
-    int pad_x = mp_os_scale(10, dpi);
+    int pad_x = mp_os_scale(12, dpi);
     int pad_y = mp_os_scale(6, dpi);
     int row_h = mp_os_scale(26, dpi);
-    int gap   = mp_os_scale(6, dpi);
+    int gap   = mp_os_scale(5, dpi);
 
     for (int i = 0; i < FB_BTN_COUNT; i++) SetRectEmpty(&fb->rc_btn[i]);
     SetRectEmpty(&fb->rc_find_box);
@@ -125,47 +125,71 @@ static void fb_layout(MpFindBar *fb) {
     if (w <= 0 || h <= 0) return;
 
     int y1 = pad_y;
-    int close_w = mp_os_scale(26, dpi);
-    int step_w  = mp_os_scale(26, dpi);
-    int tog_w   = mp_os_scale(28, dpi);
-    int count_w = mp_os_scale(96, dpi);
+    int btn_sq = row_h; /* crisp 26x26 dp square buttons */
 
-    /* Right-to-left on row 1: [Close] [Next] [Prev] [Count] */
-    int rx = w - pad_x;
-    SetRect(&fb->rc_btn[FB_BTN_CLOSE], rx - close_w, y1, rx, y1 + row_h);
-    rx -= close_w + gap;
+    /* Flush-right borderless close button */
+    int close_left = w - pad_x - btn_sq;
+    if (close_left < pad_x) close_left = pad_x;
+    SetRect(&fb->rc_btn[FB_BTN_CLOSE], close_left, y1, close_left + btn_sq, y1 + row_h);
 
-    SetRect(&fb->rc_btn[FB_BTN_NEXT], rx - step_w, y1, rx, y1 + row_h);
-    rx -= step_w + mp_os_scale(3, dpi);
+    /* Left-to-right row 1: [Find input 176dp] [Aa] [W] [.*] [count] [↑] [↓] ... [×] */
+    int right_limit = close_left - gap;
+    int togs_w = 3 * btn_sq + 2 * gap;
+    int nav_w  = 2 * btn_sq + gap;
+    int min_count_w = mp_os_scale(56, dpi);
 
-    SetRect(&fb->rc_btn[FB_BTN_PREV], rx - step_w, y1, rx, y1 + row_h);
-    rx -= step_w + gap;
-
-    int avail_for_count = rx - (pad_x + mp_os_scale(140, dpi) + 3 * tog_w + 4 * gap);
-    if (avail_for_count > mp_os_scale(48, dpi)) {
-        int cw = count_w < avail_for_count ? count_w : avail_for_count;
-        SetRect(&fb->rc_count, rx - cw, y1, rx, y1 + row_h);
-        rx -= cw + gap;
-    }
-
-    /* Toggle pills immediately to the right of find input: [Aa] [W] [.*] */
-    int togs_total = 3 * tog_w + 2 * mp_os_scale(3, dpi);
-    int find_max_w = rx - pad_x - togs_total - gap;
-    if (find_max_w < mp_os_scale(80, dpi)) find_max_w = mp_os_scale(80, dpi);
-    int find_w = find_max_w;
-    if (find_w > mp_os_scale(340, dpi)) find_w = mp_os_scale(340, dpi);
+    int find_w = mp_os_scale(176, dpi);
+    int max_find_w = right_limit - pad_x - togs_w - nav_w - 3 * gap;
+    if (max_find_w < mp_os_scale(72, dpi)) max_find_w = mp_os_scale(72, dpi);
+    if (find_w > max_find_w) find_w = max_find_w;
 
     int x = pad_x;
     SetRect(&fb->rc_find_box, x, y1, x + find_w, y1 + row_h);
     x += find_w + gap;
 
-    SetRect(&fb->rc_btn[FB_BTN_CASE], x, y1, x + tog_w, y1 + row_h);
-    x += tog_w + mp_os_scale(3, dpi);
-    SetRect(&fb->rc_btn[FB_BTN_WORD], x, y1, x + tog_w, y1 + row_h);
-    x += tog_w + mp_os_scale(3, dpi);
-    SetRect(&fb->rc_btn[FB_BTN_REGEX], x, y1, x + tog_w, y1 + row_h);
+    SetRect(&fb->rc_btn[FB_BTN_CASE], x, y1, x + btn_sq, y1 + row_h);
+    x += btn_sq + gap;
+    SetRect(&fb->rc_btn[FB_BTN_WORD], x, y1, x + btn_sq, y1 + row_h);
+    x += btn_sq + gap;
+    SetRect(&fb->rc_btn[FB_BTN_REGEX], x, y1, x + btn_sq, y1 + row_h);
+    x += btn_sq + gap;
 
-    int inset_x = mp_os_scale(6, dpi);
+    /* Match count sits between toggles and ↑/↓ arrows */
+    int avail_count = right_limit - x - nav_w - gap;
+    if (avail_count >= mp_os_scale(32, dpi)) {
+        int count_w = min_count_w;
+        if (fb->count_text[0]) {
+            HDC hdc = GetDC(fb->hwnd);
+            if (hdc) {
+                HGDIOBJ of = SelectObject(hdc, fb->fonts.ui_small);
+                wchar_t *wc = fb_utf8_to_wide(fb->count_text);
+                if (wc) {
+                    SIZE sz = { 0, 0 };
+                    GetTextExtentPoint32W(hdc, wc, (int)wcslen(wc), &sz);
+                    int need = sz.cx + mp_os_scale(8, dpi);
+                    if (need > count_w) count_w = need;
+                    free(wc);
+                }
+                SelectObject(hdc, of);
+                ReleaseDC(fb->hwnd, hdc);
+            }
+        }
+        int max_cw = mp_os_scale(160, dpi);
+        if (count_w > max_cw) count_w = max_cw;
+        if (count_w > avail_count) count_w = avail_count;
+        SetRect(&fb->rc_count, x, y1, x + count_w, y1 + row_h);
+        x += count_w + gap;
+    }
+
+    if (x + btn_sq <= right_limit) {
+        SetRect(&fb->rc_btn[FB_BTN_PREV], x, y1, x + btn_sq, y1 + row_h);
+        x += btn_sq + gap;
+    }
+    if (x + btn_sq <= right_limit) {
+        SetRect(&fb->rc_btn[FB_BTN_NEXT], x, y1, x + btn_sq, y1 + row_h);
+    }
+
+    int inset_x = mp_os_scale(7, dpi);
     int inset_y = mp_os_scale(4, dpi);
     if (fb->edit_find) {
         int ew = (fb->rc_find_box.right - fb->rc_find_box.left) - inset_x * 2;
@@ -178,12 +202,12 @@ static void fb_layout(MpFindBar *fb) {
 
     if (fb->show_replace) {
         int y2 = y1 + row_h + mp_os_scale(6, dpi);
-        int rep_one_w = mp_os_scale(66, dpi);
-        int rep_all_w = mp_os_scale(44, dpi);
+        int rep_one_w = mp_os_scale(62, dpi);
+        int rep_all_w = mp_os_scale(38, dpi);
         SetRect(&fb->rc_replace_box, pad_x, y2, pad_x + find_w, y2 + row_h);
         int bx = pad_x + find_w + gap;
         SetRect(&fb->rc_btn[FB_BTN_REPLACE_ONE], bx, y2, bx + rep_one_w, y2 + row_h);
-        bx += rep_one_w + mp_os_scale(4, dpi);
+        bx += rep_one_w + gap;
         SetRect(&fb->rc_btn[FB_BTN_REPLACE_ALL], bx, y2, bx + rep_all_w, y2 + row_h);
 
         if (fb->edit_replace) {
@@ -208,34 +232,102 @@ static int fb_hit_test(const MpFindBar *fb, POINT pt) {
     return FB_BTN_NONE;
 }
 
-static void fb_draw_button(HDC hdc, const MpFindBar *fb, int id, const wchar_t *label, bool active) {
+static void fb_draw_vector_glyph(HDC hdc, const RECT *rc, int id, COLORREF color, UINT dpi) {
+    int cx = (rc->left + rc->right) / 2;
+    int cy = (rc->top + rc->bottom) / 2;
+    int stroke = (dpi >= 136) ? 2 : 1;
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+
+    if (id == FB_BTN_PREV) {
+        /* Crisp upward arrow ↑ */
+        int dy = mp_os_scale(5, dpi);
+        int dx = mp_os_scale(4, dpi);
+        MoveToEx(hdc, cx, cy + dy, NULL);
+        LineTo(hdc, cx, cy - dy);
+        MoveToEx(hdc, cx - dx, cy - dy + dx, NULL);
+        LineTo(hdc, cx, cy - dy);
+        LineTo(hdc, cx + dx + 1, cy - dy + dx + 1);
+    } else if (id == FB_BTN_NEXT) {
+        /* Crisp downward arrow ↓ */
+        int dy = mp_os_scale(5, dpi);
+        int dx = mp_os_scale(4, dpi);
+        MoveToEx(hdc, cx, cy - dy, NULL);
+        LineTo(hdc, cx, cy + dy);
+        MoveToEx(hdc, cx - dx, cy + dy - dx, NULL);
+        LineTo(hdc, cx, cy + dy);
+        LineTo(hdc, cx + dx + 1, cy + dy - dx - 1);
+    } else if (id == FB_BTN_CLOSE) {
+        /* Crisp × close glyph */
+        int d = mp_os_scale(4, dpi);
+        MoveToEx(hdc, cx - d, cy - d, NULL);
+        LineTo(hdc, cx + d + 1, cy + d + 1);
+        MoveToEx(hdc, cx + d, cy - d, NULL);
+        LineTo(hdc, cx - d - 1, cy + d + 1);
+    }
+
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
+static void fb_draw_toggle(HDC hdc, const MpFindBar *fb, int id, const wchar_t *label, bool active) {
     const RECT *rc = &fb->rc_btn[id];
     if (IsRectEmpty(rc)) return;
     UINT dpi = mp_os_get_dpi(fb->hwnd);
     int rad = mp_os_scale(4, dpi);
 
-    COLORREF fill = fb->pal.panel;
-    COLORREF border = fb->pal.line_strong;
-    COLORREF txt = fb->pal.text;
+    COLORREF fill   = fb->pal.bg;
+    COLORREF border = fb->pal.line;
+    COLORREF txt    = fb->pal.muted;
 
     if (active) {
-        fill = fb->pal.accent_soft;
+        fill   = fb->pal.accent_soft;
         border = fb->pal.accent;
-        txt = fb->pal.accent;
+        txt    = fb->pal.accent;
     } else if (fb->pressed_btn == id) {
-        fill = fb->pal.selected;
-        border = fb->pal.accent;
+        fill   = fb->pal.selected;
+        border = fb->pal.line_strong;
+        txt    = fb->pal.text;
     } else if (fb->hover_btn == id) {
-        fill = fb->pal.hover;
+        fill   = fb->pal.hover;
+        border = fb->pal.line_strong;
+        txt    = fb->pal.text;
     }
 
     mp_draw_round_rect(hdc, rc, rad, fill, border);
-    HGDIOBJ old_font = SelectObject(hdc, active ? fb->fonts.ui_bold : fb->fonts.ui_small);
+    HGDIOBJ old_font = SelectObject(hdc, fb->fonts.ui_small_bold);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, txt);
     RECT tr = *rc;
     DrawTextW(hdc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, old_font);
+}
+
+static void fb_draw_flat_button(HDC hdc, const MpFindBar *fb, int id, const wchar_t *label) {
+    const RECT *rc = &fb->rc_btn[id];
+    if (IsRectEmpty(rc)) return;
+    UINT dpi = mp_os_get_dpi(fb->hwnd);
+    int rad = mp_os_scale(4, dpi);
+
+    COLORREF txt = fb->pal.text;
+    if (fb->pressed_btn == id) {
+        mp_draw_round_rect(hdc, rc, rad, fb->pal.selected, fb->pal.selected);
+    } else if (fb->hover_btn == id) {
+        mp_draw_round_rect(hdc, rc, rad, fb->pal.hover, fb->pal.hover);
+    } else if (id == FB_BTN_CLOSE) {
+        txt = fb->pal.muted;
+    }
+
+    if (id == FB_BTN_PREV || id == FB_BTN_NEXT || id == FB_BTN_CLOSE) {
+        fb_draw_vector_glyph(hdc, rc, id, txt, dpi);
+    } else if (label) {
+        HGDIOBJ old_font = SelectObject(hdc, fb->fonts.sheet_cell);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, txt);
+        RECT tr = *rc;
+        DrawTextW(hdc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_font);
+    }
 }
 
 static void fb_paint(MpFindBar *fb) {
@@ -265,39 +357,36 @@ static void fb_paint(MpFindBar *fb) {
     HWND focused = GetFocus();
 
     if (!IsRectEmpty(&fb->rc_find_box)) {
-        COLORREF border = (focused == fb->edit_find) ? fb->pal.accent : fb->pal.line_strong;
+        COLORREF border = (focused == fb->edit_find) ? fb->pal.accent : fb->pal.line;
         mp_draw_round_rect(mem, &fb->rc_find_box, rad, fb->pal.bg, border);
     }
     if (fb->show_replace && !IsRectEmpty(&fb->rc_replace_box)) {
-        COLORREF border = (focused == fb->edit_replace) ? fb->pal.accent : fb->pal.line_strong;
+        COLORREF border = (focused == fb->edit_replace) ? fb->pal.accent : fb->pal.line;
         mp_draw_round_rect(mem, &fb->rc_replace_box, rad, fb->pal.bg, border);
     }
 
-    fb_draw_button(mem, fb, FB_BTN_CASE, L"Aa", fb->opts.case_sensitive);
-    fb_draw_button(mem, fb, FB_BTN_WORD, L"W", fb->opts.whole_word);
-    fb_draw_button(mem, fb, FB_BTN_REGEX, L".*", fb->opts.regex);
-    fb_draw_button(mem, fb, FB_BTN_PREV, L"\x2191", false);
-    fb_draw_button(mem, fb, FB_BTN_NEXT, L"\x2193", false);
+    fb_draw_toggle(mem, fb, FB_BTN_CASE, L"Aa", fb->opts.case_sensitive);
+    fb_draw_toggle(mem, fb, FB_BTN_WORD, L"W", fb->opts.whole_word);
+    fb_draw_toggle(mem, fb, FB_BTN_REGEX, L".*", fb->opts.regex);
+    fb_draw_flat_button(mem, fb, FB_BTN_PREV, NULL);
+    fb_draw_flat_button(mem, fb, FB_BTN_NEXT, NULL);
     if (fb->show_replace) {
-        fb_draw_button(mem, fb, FB_BTN_REPLACE_ONE, L"Replace", false);
-        fb_draw_button(mem, fb, FB_BTN_REPLACE_ALL, L"All", false);
+        fb_draw_flat_button(mem, fb, FB_BTN_REPLACE_ONE, L"Replace");
+        fb_draw_flat_button(mem, fb, FB_BTN_REPLACE_ALL, L"All");
     }
-    fb_draw_button(mem, fb, FB_BTN_CLOSE, L"\x00D7", false);
+    fb_draw_flat_button(mem, fb, FB_BTN_CLOSE, NULL);
 
-    /* Match count / error pill */
+    /* Match count / regex error label */
     if (!IsRectEmpty(&fb->rc_count) && fb->count_text[0]) {
         wchar_t *wc = fb_utf8_to_wide(fb->count_text);
         if (wc) {
-            if (fb->count_is_error) {
-                mp_draw_round_rect(mem, &fb->rc_count, rad, fb->pal.surface_subtle, fb->pal.danger);
-            }
             HGDIOBJ old_font = SelectObject(mem, fb->fonts.ui_small);
             SetBkMode(mem, TRANSPARENT);
             SetTextColor(mem, fb->count_is_error ? fb->pal.danger : fb->pal.muted);
             RECT tr = fb->rc_count;
-            tr.left += mp_os_scale(4, dpi);
-            tr.right -= mp_os_scale(4, dpi);
-            DrawTextW(mem, wc, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            tr.left += mp_os_scale(3, dpi);
+            tr.right -= mp_os_scale(3, dpi);
+            DrawTextW(mem, wc, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(mem, old_font);
             free(wc);
         }
@@ -653,7 +742,10 @@ void mp_find_bar_set_count(MpFindBar *fb, const char *text, bool is_error) {
     } else {
         fb->count_text[0] = '\0';
     }
-    if (fb->hwnd && fb->open) InvalidateRect(fb->hwnd, NULL, FALSE);
+    if (fb->hwnd && fb->open) {
+        fb_layout(fb);
+        InvalidateRect(fb->hwnd, NULL, FALSE);
+    }
 }
 
 void mp_find_bar_get_state(const MpFindBar *fb, char **out_query, char **out_replace, MpFindOptions *out_opts) {

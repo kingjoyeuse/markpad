@@ -11,12 +11,13 @@
 #define WM_DPICHANGED 0x02E0
 #endif
 
-#define MP_MAIN_CLASS    L"MarkpadMainWindow"
-#define MP_TOOLBAR_CLASS L"MarkpadToolbar"
-#define MP_STATUS_CLASS  L"MarkpadStatusBar"
-#define MP_TAB_CLASS     L"MarkpadRibbonTab"
-#define MP_BANNER_CLASS  L"MarkpadAlertBanner"
-#define MP_TOAST_CLASS   L"MarkpadToast"
+#define MP_MAIN_CLASS     L"MarkpadMainWindow"
+#define MP_TOOLBAR_CLASS  L"MarkpadToolbar"
+#define MP_STATUS_CLASS   L"MarkpadStatusBar"
+#define MP_TAB_CLASS      L"MarkpadRibbonTab"
+#define MP_SPLITTER_CLASS L"MarkpadSplitter"
+#define MP_BANNER_CLASS   L"MarkpadAlertBanner"
+#define MP_TOAST_CLASS    L"MarkpadToast"
 
 #define FAST_RAW_THRESHOLD_BYTES (3u * 1024u * 1024u)
 
@@ -149,6 +150,7 @@ struct MpWindow {
     HWND          hwnd_status;
     HWND          hwnd_calc_tab;
     HWND          hwnd_sheet_tab;
+    HWND          hwnd_splitter;
     HWND          hwnd_banner;
     HWND          hwnd_toast;
     HMENU         menu_bar;
@@ -189,13 +191,14 @@ struct MpWindow {
     MpFindResult      find_res;
     int               find_current;
 
-    /* Sidebar & splitter state */
+    /* Sidebar & floating splitter state */
     bool              calc_open;
     bool              sheet_open;
     int               sidebar_w96;
+    int               last_sb_inset;
     bool              dragging_splitter;
-    RECT              rc_splitter;
-    RECT              rc_calc_reserve;
+    bool              splitter_hover;
+    bool              splitter_tracking;
 
     /* Toolbar interactive state */
     RECT              tb_rects[TB_ITEM_COUNT];
@@ -299,6 +302,21 @@ static bool is_edit_hwnd(HWND hwnd) {
     wchar_t cls[32];
     if (GetClassNameW(hwnd, cls, 32) <= 0) return false;
     return _wcsicmp(cls, L"Edit") == 0;
+}
+
+static COLORREF blend_color(COLORREF fg, COLORREF bg, int alpha_pct) {
+    int r = (GetRValue(fg) * alpha_pct + GetRValue(bg) * (100 - alpha_pct)) / 100;
+    int g = (GetGValue(fg) * alpha_pct + GetGValue(bg) * (100 - alpha_pct)) / 100;
+    int b = (GetBValue(fg) * alpha_pct + GetBValue(bg) * (100 - alpha_pct)) / 100;
+    return RGB(r, g, b);
+}
+
+static void mp_apply_round_rgn(HWND hwnd, int w, int h, int diam) {
+    if (!hwnd || w <= 0 || h <= 0) return;
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+    if (rgn && !SetWindowRgn(hwnd, rgn, TRUE)) {
+        DeleteObject(rgn);
+    }
 }
 
 /* Forward declarations */
@@ -537,6 +555,7 @@ static void mp_window_apply_visuals(MpWindow *w) {
     if (w->hwnd_status)    InvalidateRect(w->hwnd_status, NULL, FALSE);
     if (w->hwnd_calc_tab)  InvalidateRect(w->hwnd_calc_tab, NULL, FALSE);
     if (w->hwnd_sheet_tab) InvalidateRect(w->hwnd_sheet_tab, NULL, FALSE);
+    if (w->hwnd_splitter)  InvalidateRect(w->hwnd_splitter, NULL, FALSE);
     if (w->hwnd_banner)    InvalidateRect(w->hwnd_banner, NULL, FALSE);
     if (w->hwnd_toast)     InvalidateRect(w->hwnd_toast, NULL, FALSE);
 }
@@ -603,6 +622,9 @@ static void mp_window_set_calc_open(MpWindow *w, bool open, bool focus_target) {
     }
     mp_window_layout(w);
     if (w->hwnd_calc_tab) InvalidateRect(w->hwnd_calc_tab, NULL, FALSE);
+    if (w->editor && mp_editor_hwnd(w->editor)) {
+        InvalidateRect(mp_editor_hwnd(w->editor), NULL, FALSE);
+    }
     if (focus_target) {
         if (open && w->calc_pane) mp_calc_pane_focus(w->calc_pane);
         else if (!open && w->editor) SetFocus(mp_editor_hwnd(w->editor));
@@ -620,6 +642,9 @@ static void mp_window_set_sheet_open(MpWindow *w, bool open, bool focus_target) 
     }
     mp_window_layout(w);
     if (w->hwnd_sheet_tab) InvalidateRect(w->hwnd_sheet_tab, NULL, FALSE);
+    if (w->editor && mp_editor_hwnd(w->editor)) {
+        InvalidateRect(mp_editor_hwnd(w->editor), NULL, FALSE);
+    }
     if (focus_target) {
         if (open && w->sheet_pane) mp_sheet_pane_focus(w->sheet_pane);
         else if (!open && w->editor) SetFocus(mp_editor_hwnd(w->editor));
@@ -697,11 +722,11 @@ static void mp_window_update_find_highlights(MpWindow *w, bool scroll_to_current
     } else if (w->find_res.count == 0) {
         char *q = NULL;
         mp_find_bar_get_state(w->find_bar, &q, NULL, NULL);
-        mp_find_bar_set_count(w->find_bar, (q && q[0]) ? "No matches" : "", false);
+        mp_find_bar_set_count(w->find_bar, (q && q[0]) ? "0 found" : "", false);
         free(q);
     } else {
         char buf[64];
-        snprintf(buf, sizeof(buf), "%d of %lu%s",
+        snprintf(buf, sizeof(buf), "%d / %lu%s",
                  w->find_current + 1,
                  (unsigned long)w->find_res.count,
                  w->find_res.truncated ? "+" : "");
@@ -1349,23 +1374,23 @@ static HMENU build_window_menu(MpWindow *w) {
     AppendMenuW(m_edit, MF_STRING, IDM_EDIT_BREAK_LINK, L"&Break Link");
 
     HMENU m_fmt = CreatePopupMenu();
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_PARAGRAPH,    L"&Paragraph");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H1,           L"Heading &1");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H2,           L"Heading &2");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H3,           L"Heading &3");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_PARAGRAPH,    L"&Paragraph\tCtrl+Alt+0");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H1,           L"Heading &1\tCtrl+Alt+1");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H2,           L"Heading &2\tCtrl+Alt+2");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H3,           L"Heading &3\tCtrl+Alt+3");
     AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BOLD,         L"&Bold\tCtrl+B");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_ITALIC,       L"&Italic\tCtrl+I");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_UNDERLINE,    L"&Underline\tCtrl+U");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_STRIKE,       L"&Strikethrough");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_INLINE_CODE,  L"Inline &Code");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_STRIKE,       L"&Strikethrough\tCtrl+Shift+X");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_INLINE_CODE,  L"Inline &Code\tCtrl+E");
     AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BULLET_LIST,  L"Bullet List");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_ORDERED_LIST, L"Numbered List");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BULLET_LIST,  L"Bullet List\tCtrl+Shift+8");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_ORDERED_LIST, L"Numbered List\tCtrl+Shift+7");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_TASK_LIST,    L"Checklist");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BLOCKQUOTE,   L"Blockquote");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BLOCKQUOTE,   L"Blockquote\tCtrl+Shift+9");
     AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_CODE_BLOCK,   L"Code Block");
+    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_CODE_BLOCK,   L"Code Block\tCtrl+Shift+C");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_TABLE,        L"Table");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_HR,           L"Horizontal Rule");
     AppendMenuW(m_fmt, MF_STRING, IDM_FMT_HTML_BLOCK,   L"HTML Block");
@@ -1411,56 +1436,115 @@ static HMENU build_window_menu(MpWindow *w) {
 }
 
 /* ============================================================================
- * Custom-Drawn Top Formatting Toolbar (sticky right-aligned Mode Pill!)
+ * Custom-Drawn Top Formatting Toolbar (1:1 Vector Icons + Sticky Mode Toggle)
  * ============================================================================ */
+
+typedef struct {
+    int ox, oy, sz;
+} MpIconBox;
+
+static int mp_ib_x(const MpIconBox *b, double vx) {
+    return b->ox + (int)((vx * b->sz) / 24.0 + 0.5);
+}
+
+static int mp_ib_y(const MpIconBox *b, double vy) {
+    return b->oy + (int)((vy * b->sz) / 24.0 + 0.5);
+}
+
+static int mp_icon_stroke(UINT dpi) {
+    int s = (dpi >= 136) ? (int)((16 * dpi + 480) / 960) : 1;
+    return s < 1 ? 1 : s;
+}
+
+static int tb_measure_mode_width(const MpWindow *w, bool show_hint, bool compact) {
+    UINT dpi = w->dpi;
+    int base = mp_os_scale(show_hint ? 164 : (compact ? 94 : 102), dpi);
+    if (!w->hwnd_toolbar) return base;
+    HDC hdc = GetDC(w->hwnd_toolbar);
+    if (!hdc) return base;
+
+    bool is_raw = (w->editor && mp_editor_mode(w->editor) == MP_MODE_RAW);
+    const wchar_t *icon = is_raw ? L"</>" : L"\x00B6";
+    const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
+
+    SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
+    HGDIOBJ of = SelectObject(hdc, w->fonts.ui_bold);
+    GetTextExtentPoint32W(hdc, icon, (int)wcslen(icon), &s_icon);
+    SelectObject(hdc, w->fonts.sheet_cell);
+    GetTextExtentPoint32W(hdc, lbl, (int)wcslen(lbl), &s_lbl);
+    if (show_hint) {
+        SelectObject(hdc, w->fonts.ui_small);
+        GetTextExtentPoint32W(hdc, L"Ctrl+Tab", 8, &s_key);
+    }
+    SelectObject(hdc, of);
+    ReleaseDC(w->hwnd_toolbar, hdc);
+
+    int pad_x = mp_os_scale(compact ? 7 : 9, dpi);
+    int gap = mp_os_scale(7, dpi);
+    int total = pad_x * 2 + s_icon.cx + gap + s_lbl.cx;
+    if (show_hint) {
+        total += mp_os_scale(10, dpi) + 1 + mp_os_scale(8, dpi) + s_key.cx;
+    }
+    return total > base ? total : base;
+}
 
 static void tb_compute_layout(MpWindow *w, int width, int height) {
     UINT dpi = w->dpi;
-    int pad_x = mp_os_scale(8, dpi);
-    int btn_h = mp_os_scale(26, dpi);
-    int y = (height - btn_h) / 2;
-    int gap = mp_os_scale(3, dpi);
-    int sep_gap = mp_os_scale(10, dpi);
+    bool compact   = (width <= mp_os_scale(680, dpi));
+    bool medium    = !compact && (width <= mp_os_scale(800, dpi));
+    bool show_hint = (width >= mp_os_scale(800, dpi));
+
+    int pad_x      = mp_os_scale(compact ? 6 : (medium ? 5 : 10), dpi);
+    int btn_h      = mp_os_scale(compact ? 28 : 30, dpi);
+    int y          = (height - btn_h) / 2;
+    int gap        = mp_os_scale(compact ? 0 : (medium ? 1 : 3), dpi);
+    int div_margin = mp_os_scale(compact ? 1 : (medium ? 2 : 4), dpi);
+    int sep_gap    = div_margin * 2 + 1 + gap;
 
     for (int i = 0; i < TB_ITEM_COUNT; i++) {
         SetRectEmpty(&w->tb_rects[i]);
         w->tb_visible[i] = false;
     }
 
-    /* Sticky right-aligned Mode Toggle Pill: ALWAYS visible, NEVER clipped! */
-    bool show_hint = width >= mp_os_scale(660, dpi);
-    int pill_w = mp_os_scale(show_hint ? 152 : 96, dpi);
+    /* Sticky right-aligned Mode Toggle (#mode-toggle): ALWAYS visible, NEVER clips! */
+    int pill_w = tb_measure_mode_width(w, show_hint, compact);
     if (pill_w > width - pad_x * 2) pill_w = width - pad_x * 2;
-    if (pill_w < mp_os_scale(64, dpi)) pill_w = mp_os_scale(64, dpi);
+    if (pill_w < mp_os_scale(60, dpi)) pill_w = mp_os_scale(60, dpi);
     int pill_left = width - pad_x - pill_w;
     SetRect(&w->tb_rects[TB_ITEM_MODE], pill_left, y, width - pad_x, y + btn_h);
     w->tb_visible[TB_ITEM_MODE] = true;
 
-    int limit_x = pill_left - mp_os_scale(10, dpi);
+    int limit_x = pill_left - mp_os_scale(compact ? 6 : 10, dpi);
     int x = pad_x;
 
-    static const struct { ToolbarItem id; int w96; bool sep_after; } ITEMS[] = {
-        { TB_ITEM_BLOCK,     88, true  },
-        { TB_ITEM_BOLD,      26, false },
-        { TB_ITEM_ITALIC,    26, false },
-        { TB_ITEM_UNDERLINE, 26, false },
-        { TB_ITEM_STRIKE,    26, true  },
-        { TB_ITEM_BULLET,    26, false },
-        { TB_ITEM_ORDERED,   28, false },
-        { TB_ITEM_TASK,      26, false },
-        { TB_ITEM_QUOTE,     26, true  },
-        { TB_ITEM_UNLINK,    28, false },
-        { TB_ITEM_LINK,      36, false },
-        { TB_ITEM_CODE,      30, false },
-        { TB_ITEM_CODEBLOCK, 30, false },
-        { TB_ITEM_HTML,      42, false },
-        { TB_ITEM_TABLE,     42, false },
-        { TB_ITEM_HR,        26, false },
+    int block_w = mp_os_scale(compact ? 82 : (medium ? 99 : 125), dpi);
+    int std_w   = mp_os_scale(compact ? 24 : (medium ? 27 : 30), dpi);
+    int html_w  = mp_os_scale(compact ? 34 : (medium ? 36 : 40), dpi);
+
+    static const struct { ToolbarItem id; bool sep_after; } ITEMS[] = {
+        { TB_ITEM_BLOCK,     true  },
+        { TB_ITEM_BOLD,      false },
+        { TB_ITEM_ITALIC,    false },
+        { TB_ITEM_UNDERLINE, false },
+        { TB_ITEM_STRIKE,    true  },
+        { TB_ITEM_BULLET,    false },
+        { TB_ITEM_ORDERED,   false },
+        { TB_ITEM_TASK,      false },
+        { TB_ITEM_QUOTE,     true  },
+        { TB_ITEM_UNLINK,    false },
+        { TB_ITEM_LINK,      false },
+        { TB_ITEM_CODE,      false },
+        { TB_ITEM_CODEBLOCK, false },
+        { TB_ITEM_HTML,      false },
+        { TB_ITEM_TABLE,     false },
+        { TB_ITEM_HR,        false },
     };
 
     for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
-        int bw = mp_os_scale(ITEMS[i].w96, dpi);
-        if (x + bw > limit_x) break; /* cleanly hide overflow before clipping mode pill */
+        int bw = std_w;
+        if (ITEMS[i].id == TB_ITEM_BLOCK) bw = block_w;
+        else if (ITEMS[i].id == TB_ITEM_HTML) bw = html_w;
+        if (x + bw > limit_x) break;
         SetRect(&w->tb_rects[ITEMS[i].id], x, y, x + bw, y + btn_h);
         w->tb_visible[ITEMS[i].id] = true;
         x += bw + (ITEMS[i].sep_after ? sep_gap : gap);
@@ -1486,30 +1570,188 @@ static bool tb_item_active(const MpWindow *w, int id) {
     }
 }
 
-static const wchar_t *tb_item_label(const MpWindow *w, int id) {
-    switch (id) {
-        case TB_ITEM_BLOCK:
-            if (w->status.active_heading == 1) return L"H1 \x25BE";
-            if (w->status.active_heading == 2) return L"H2 \x25BE";
-            if (w->status.active_heading == 3) return L"H3 \x25BE";
-            return L"Paragraph \x25BE";
-        case TB_ITEM_BOLD:      return L"B";
-        case TB_ITEM_ITALIC:    return L"I";
-        case TB_ITEM_UNDERLINE: return L"U";
-        case TB_ITEM_STRIKE:    return L"S";
-        case TB_ITEM_BULLET:    return L"\x2022";
-        case TB_ITEM_ORDERED:   return L"1.";
-        case TB_ITEM_TASK:      return L"\x2611";
-        case TB_ITEM_QUOTE:     return L"\x201D";
-        case TB_ITEM_UNLINK:    return L"\x2298";
-        case TB_ITEM_LINK:      return L"Link";
-        case TB_ITEM_CODE:      return L"<>";
-        case TB_ITEM_CODEBLOCK: return L"{ }";
-        case TB_ITEM_HTML:      return L"HTML";
-        case TB_ITEM_TABLE:     return L"Table";
-        case TB_ITEM_HR:        return L"\x2014";
-        default:                return L"";
+static const wchar_t *tb_block_label(const MpWindow *w) {
+    if (w->status.active_heading == 1) return L"Heading 1";
+    if (w->status.active_heading == 2) return L"Heading 2";
+    if (w->status.active_heading == 3) return L"Heading 3";
+    return L"Paragraph";
+}
+
+static void tb_draw_vector_icon(HDC hdc, const RECT *r, int id, COLORREF color,
+                                bool disabled, bool compact, UINT dpi) {
+    int sz = mp_os_scale(compact ? 15 : 18, dpi);
+    MpIconBox ib;
+    ib.sz = sz;
+    ib.ox = (r->left + r->right - sz) / 2;
+    ib.oy = (r->top + r->bottom - sz) / 2;
+
+    int stroke = mp_icon_stroke(dpi);
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    HGDIOBJ old_br  = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+    if (id == TB_ITEM_BULLET) {
+        HBRUSH dot_br = CreateSolidBrush(color);
+        HGDIOBJ prev_b = SelectObject(hdc, dot_br);
+        int dr = (int)((1.5 * sz) / 24.0 + 0.5);
+        if (dr < 1) dr = 1;
+        int cx = mp_ib_x(&ib, 5.0);
+        int y1 = mp_ib_y(&ib, 8.0);
+        int y2 = mp_ib_y(&ib, 16.0);
+        Ellipse(hdc, cx - dr, y1 - dr, cx + dr + 1, y1 + dr + 1);
+        Ellipse(hdc, cx - dr, y2 - dr, cx + dr + 1, y2 + dr + 1);
+        SelectObject(hdc, prev_b);
+        DeleteObject(dot_br);
+
+        MoveToEx(hdc, mp_ib_x(&ib, 10.0), y1, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 21.0) + 1, y1);
+        MoveToEx(hdc, mp_ib_x(&ib, 10.0), y2, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 21.0) + 1, y2);
+    } else if (id == TB_ITEM_ORDERED) {
+        /* Mini "1" + top horizontal line */
+        POINT p1[3] = {
+            { mp_ib_x(&ib, 4.2), mp_ib_y(&ib, 6.2) },
+            { mp_ib_x(&ib, 6.0), mp_ib_y(&ib, 4.8) },
+            { mp_ib_x(&ib, 6.0), mp_ib_y(&ib, 11.2) }
+        };
+        Polyline(hdc, p1, 3);
+        MoveToEx(hdc, mp_ib_x(&ib, 4.2), mp_ib_y(&ib, 11.0), NULL);
+        LineTo(hdc, mp_ib_x(&ib, 7.8) + 1, mp_ib_y(&ib, 11.0));
+        MoveToEx(hdc, mp_ib_x(&ib, 11.5), mp_ib_y(&ib, 8.0), NULL);
+        LineTo(hdc, mp_ib_x(&ib, 21.0) + 1, mp_ib_y(&ib, 8.0));
+
+        /* Mini "2" + bottom horizontal line */
+        POINT p2[7] = {
+            { mp_ib_x(&ib, 4.2), mp_ib_y(&ib, 15.5) },
+            { mp_ib_x(&ib, 5.2), mp_ib_y(&ib, 14.3) },
+            { mp_ib_x(&ib, 7.0), mp_ib_y(&ib, 14.3) },
+            { mp_ib_x(&ib, 8.0), mp_ib_y(&ib, 15.3) },
+            { mp_ib_x(&ib, 8.0), mp_ib_y(&ib, 16.5) },
+            { mp_ib_x(&ib, 4.2), mp_ib_y(&ib, 19.8) },
+            { mp_ib_x(&ib, 8.2), mp_ib_y(&ib, 19.8) }
+        };
+        Polyline(hdc, p2, 7);
+        MoveToEx(hdc, mp_ib_x(&ib, 11.5), mp_ib_y(&ib, 17.0), NULL);
+        LineTo(hdc, mp_ib_x(&ib, 21.0) + 1, mp_ib_y(&ib, 17.0));
+    } else if (id == TB_ITEM_TASK) {
+        int rr = mp_os_scale(3, dpi) * 2;
+        RoundRect(hdc, mp_ib_x(&ib, 3.5), mp_ib_y(&ib, 3.5),
+                  mp_ib_x(&ib, 20.5) + 1, mp_ib_y(&ib, 20.5) + 1, rr, rr);
+        POINT chk[3] = {
+            { mp_ib_x(&ib, 7.5),  mp_ib_y(&ib, 12.2) },
+            { mp_ib_x(&ib, 10.6), mp_ib_y(&ib, 15.6) },
+            { mp_ib_x(&ib, 16.8), mp_ib_y(&ib, 8.6)  }
+        };
+        Polyline(hdc, chk, 3);
+    } else if (id == TB_ITEM_QUOTE) {
+        HBRUSH qbr = CreateSolidBrush(color);
+        HGDIOBJ prev_b = SelectObject(hdc, qbr);
+        static const double QX[2] = { 5.2, 13.4 };
+        for (int k = 0; k < 2; k++) {
+            double qx = QX[k];
+            Ellipse(hdc, mp_ib_x(&ib, qx), mp_ib_y(&ib, 6.2),
+                    mp_ib_x(&ib, qx + 5.2), mp_ib_y(&ib, 11.6));
+            POINT tail[5] = {
+                { mp_ib_x(&ib, qx + 4.8), mp_ib_y(&ib, 9.2)  },
+                { mp_ib_x(&ib, qx + 4.8), mp_ib_y(&ib, 12.8) },
+                { mp_ib_x(&ib, qx + 1.8), mp_ib_y(&ib, 17.4) },
+                { mp_ib_x(&ib, qx + 0.4), mp_ib_y(&ib, 16.4) },
+                { mp_ib_x(&ib, qx + 2.6), mp_ib_y(&ib, 11.6) }
+            };
+            Polygon(hdc, tail, 5);
+        }
+        SelectObject(hdc, prev_b);
+        DeleteObject(qbr);
+    } else if (id == TB_ITEM_UNLINK) {
+        /* Lower-left broken chain half */
+        POINT lo[7] = {
+            { mp_ib_x(&ib, 8.2),  mp_ib_y(&ib, 11.8) },
+            { mp_ib_x(&ib, 5.5),  mp_ib_y(&ib, 14.5) },
+            { mp_ib_x(&ib, 5.2),  mp_ib_y(&ib, 16.5) },
+            { mp_ib_x(&ib, 6.4),  mp_ib_y(&ib, 18.2) },
+            { mp_ib_x(&ib, 8.4),  mp_ib_y(&ib, 18.8) },
+            { mp_ib_x(&ib, 10.2), mp_ib_y(&ib, 18.0) },
+            { mp_ib_x(&ib, 12.2), mp_ib_y(&ib, 15.8) }
+        };
+        Polyline(hdc, lo, 7);
+        /* Upper-right broken chain half */
+        POINT hi[7] = {
+            { mp_ib_x(&ib, 11.8), mp_ib_y(&ib, 8.2)  },
+            { mp_ib_x(&ib, 14.5), mp_ib_y(&ib, 5.5)  },
+            { mp_ib_x(&ib, 16.5), mp_ib_y(&ib, 5.2)  },
+            { mp_ib_x(&ib, 18.2), mp_ib_y(&ib, 6.4)  },
+            { mp_ib_x(&ib, 18.8), mp_ib_y(&ib, 8.4)  },
+            { mp_ib_x(&ib, 18.0), mp_ib_y(&ib, 10.2) },
+            { mp_ib_x(&ib, 15.8), mp_ib_y(&ib, 12.2) }
+        };
+        Polyline(hdc, hi, 7);
+        /* Diagonal slash */
+        MoveToEx(hdc, mp_ib_x(&ib, 4.0), mp_ib_y(&ib, 4.0), NULL);
+        LineTo(hdc, mp_ib_x(&ib, 20.0) + 1, mp_ib_y(&ib, 20.0) + 1);
+    } else if (id == TB_ITEM_LINK) {
+        /* Upper-right interlocking link loop */
+        POINT hi[7] = {
+            { mp_ib_x(&ib, 10.0), mp_ib_y(&ib, 8.0)  },
+            { mp_ib_x(&ib, 13.2), mp_ib_y(&ib, 4.8)  },
+            { mp_ib_x(&ib, 15.8), mp_ib_y(&ib, 4.4)  },
+            { mp_ib_x(&ib, 18.0), mp_ib_y(&ib, 5.6)  },
+            { mp_ib_x(&ib, 19.4), mp_ib_y(&ib, 7.8)  },
+            { mp_ib_x(&ib, 19.0), mp_ib_y(&ib, 10.4) },
+            { mp_ib_x(&ib, 15.8), mp_ib_y(&ib, 13.6) }
+        };
+        Polyline(hdc, hi, 7);
+        /* Lower-left interlocking link loop */
+        POINT lo[7] = {
+            { mp_ib_x(&ib, 14.0), mp_ib_y(&ib, 16.0) },
+            { mp_ib_x(&ib, 10.8), mp_ib_y(&ib, 19.2) },
+            { mp_ib_x(&ib, 8.2),  mp_ib_y(&ib, 19.6) },
+            { mp_ib_x(&ib, 6.0),  mp_ib_y(&ib, 18.4) },
+            { mp_ib_x(&ib, 4.6),  mp_ib_y(&ib, 16.2) },
+            { mp_ib_x(&ib, 5.0),  mp_ib_y(&ib, 13.6) },
+            { mp_ib_x(&ib, 8.2),  mp_ib_y(&ib, 10.4) }
+        };
+        Polyline(hdc, lo, 7);
+        /* Connecting center link bar */
+        MoveToEx(hdc, mp_ib_x(&ib, 9.0), mp_ib_y(&ib, 15.0), NULL);
+        LineTo(hdc, mp_ib_x(&ib, 15.0) + 1, mp_ib_y(&ib, 9.0) - 1);
+    } else if (id == TB_ITEM_TABLE) {
+        int x0 = mp_ib_x(&ib, 3.0), x1 = mp_ib_x(&ib, 9.0), x2 = mp_ib_x(&ib, 15.0), x3 = mp_ib_x(&ib, 21.0);
+        int y0 = mp_ib_y(&ib, 3.0), y1 = mp_ib_y(&ib, 9.0), y2 = mp_ib_y(&ib, 15.0), y3 = mp_ib_y(&ib, 21.0);
+
+        /* Distinct light/white header row */
+        COLORREF hdr_fill = g_app.pal.is_dark ? RGB(0xDC, 0xE2, 0xDC) : RGB(0xFF, 0xFF, 0xFF);
+        if (disabled) hdr_fill = blend_color(hdr_fill, g_app.pal.chrome, 40);
+        RECT hrc = { x0, y0, x3, y1 };
+        mp_fill_rect(hdc, &hrc, hdr_fill);
+
+        /* Header inner column dividers (#6b7575) */
+        COLORREF hdr_div = RGB(0x6B, 0x75, 0x75);
+        if (disabled) hdr_div = blend_color(hdr_div, g_app.pal.chrome, 40);
+        HPEN hpen = CreatePen(PS_SOLID, stroke, hdr_div);
+        SelectObject(hdc, hpen);
+        MoveToEx(hdc, x1, y0, NULL); LineTo(hdc, x1, y1);
+        MoveToEx(hdc, x2, y0, NULL); LineTo(hdc, x2, y1);
+        SelectObject(hdc, pen);
+        DeleteObject(hpen);
+
+        /* Body grid lines & outer 3x3 frame */
+        MoveToEx(hdc, x1, y1, NULL); LineTo(hdc, x1, y3);
+        MoveToEx(hdc, x2, y1, NULL); LineTo(hdc, x2, y3);
+        MoveToEx(hdc, x0, y1, NULL); LineTo(hdc, x3, y1);
+        MoveToEx(hdc, x0, y2, NULL); LineTo(hdc, x3, y2);
+        Rectangle(hdc, x0, y0, x3 + 1, y3 + 1);
+    } else if (id == TB_ITEM_HR) {
+        int bar_w = mp_os_scale(12, dpi);
+        int bar_h = (dpi >= 136) ? mp_os_scale(2, dpi) : 2;
+        int cx = (r->left + r->right) / 2;
+        int cy = (r->top + r->bottom) / 2;
+        RECT hbar = { cx - bar_w / 2, cy - bar_h / 2, cx - bar_w / 2 + bar_w, cy - bar_h / 2 + bar_h };
+        mp_fill_rect(hdc, &hbar, color);
     }
+
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
 }
 
 static int tb_hit_test(const MpWindow *w, POINT pt) {
@@ -1543,8 +1785,24 @@ static void tb_paint(MpWindow *w) {
 
     UINT dpi = w->dpi;
     int rad = mp_os_scale(4, dpi);
-    bool is_raw = (w->editor && mp_editor_mode(w->editor) == MP_MODE_RAW);
+    bool compact   = (width <= mp_os_scale(680, dpi));
+    bool show_hint = (width >= mp_os_scale(800, dpi));
+    bool is_raw    = (w->editor && mp_editor_mode(w->editor) == MP_MODE_RAW);
     SetBkMode(mem, TRANSPARENT);
+
+    /* Vertical 1px x 20dp dividers after Block, Strike, and Quote */
+    static const int DIV_AFTER[3] = { TB_ITEM_BLOCK, TB_ITEM_STRIKE, TB_ITEM_QUOTE };
+    int div_h = mp_os_scale(20, dpi);
+    int div_y = (height - div_h) / 2;
+    for (int d = 0; d < 3; d++) {
+        int before = DIV_AFTER[d];
+        int after  = before + 1;
+        if (w->tb_visible[before] && w->tb_visible[after]) {
+            int dx = (w->tb_rects[before].right + w->tb_rects[after].left) / 2;
+            RECT dr = { dx, div_y, dx + 1, div_y + div_h };
+            mp_fill_rect(mem, &dr, g_app.pal.line);
+        }
+    }
 
     /* Formatting items */
     for (int i = 0; i < TB_ITEM_MODE; i++) {
@@ -1555,61 +1813,136 @@ static void tb_paint(MpWindow *w) {
         bool hover  = !disabled && (w->tb_hover == i);
         bool press  = !disabled && (w->tb_pressed == i);
 
+        COLORREF txt = disabled ? blend_color(g_app.pal.text, g_app.pal.chrome, 40) : g_app.pal.text;
         COLORREF fill = g_app.pal.chrome;
-        COLORREF border = g_app.pal.chrome;
-        COLORREF txt = disabled ? g_app.pal.muted : g_app.pal.text;
+        bool draw_bg = false;
 
-        if (i == TB_ITEM_BLOCK) {
-            fill = g_app.pal.panel;
-            border = g_app.pal.line_strong;
-        }
         if (active) {
             fill = g_app.pal.accent_soft;
-            border = g_app.pal.accent;
-            txt = g_app.pal.accent;
+            txt  = g_app.pal.accent;
+            draw_bg = true;
         } else if (press) {
             fill = g_app.pal.selected;
-            border = g_app.pal.accent;
+            draw_bg = true;
         } else if (hover) {
             fill = g_app.pal.hover;
-            border = g_app.pal.line;
+            draw_bg = true;
         }
 
-        if (fill != g_app.pal.chrome || border != g_app.pal.chrome) {
-            mp_draw_round_rect(mem, r, rad, fill, border);
+        if (draw_bg) {
+            mp_draw_round_rect(mem, r, rad, fill, fill);
         }
 
-        HFONT hf = w->fonts.ui_small;
-        if (i == TB_ITEM_BOLD) hf = w->fonts.ui_bold;
-        HGDIOBJ of = SelectObject(mem, hf);
-        SetTextColor(mem, txt);
-        RECT tr = *r;
-        DrawTextW(mem, tb_item_label(w, i), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(mem, of);
+        if (i == TB_ITEM_BLOCK) {
+            /* Borderless selector: full text left-aligned + crisp vector chevron ⌄ on right */
+            int pad_l = mp_os_scale(compact ? 4 : 9, dpi);
+            int chev_space = mp_os_scale(compact ? 14 : 18, dpi);
+            HFONT hf = compact ? w->fonts.ui_small : w->fonts.sheet_cell;
+            HGDIOBJ of = SelectObject(mem, hf);
+            SetTextColor(mem, txt);
+            RECT tr = { r->left + pad_l, r->top, r->right - chev_space, r->bottom };
+            DrawTextW(mem, tb_block_label(w), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(mem, of);
+
+            /* Crisp downward chevron ⌄ (45-deg symmetric at every DPI) */
+            int cx = r->right - mp_os_scale(compact ? 7 : 10, dpi);
+            int cy = (r->top + r->bottom) / 2;
+            int cd = mp_os_scale(3, dpi);
+            int y_top = cy - cd / 2;
+            int y_bot = y_top + cd;
+            COLORREF ccol = disabled ? txt : g_app.pal.muted;
+            HPEN cpen = CreatePen(PS_SOLID, mp_icon_stroke(dpi), ccol);
+            HGDIOBJ op = SelectObject(mem, cpen);
+            POINT chv[3] = {
+                { cx - cd,     y_top },
+                { cx,          y_bot },
+                { cx + cd + 1, y_top - 1 }
+            };
+            Polyline(mem, chv, 3);
+            SelectObject(mem, op);
+            DeleteObject(cpen);
+        } else if (i == TB_ITEM_BOLD || i == TB_ITEM_ITALIC || i == TB_ITEM_UNDERLINE || i == TB_ITEM_STRIKE) {
+            HFONT hf = w->fonts.ui_bold;
+            const wchar_t *ch = L"B";
+            if (i == TB_ITEM_ITALIC)         { hf = w->fonts.ui_italic;    ch = L"I"; }
+            else if (i == TB_ITEM_UNDERLINE) { hf = w->fonts.ui_underline; ch = L"U"; }
+            else if (i == TB_ITEM_STRIKE)    { hf = w->fonts.ui_strike;    ch = L"S"; }
+            HGDIOBJ of = SelectObject(mem, hf);
+            SetTextColor(mem, txt);
+            RECT tr = *r;
+            DrawTextW(mem, ch, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, of);
+        } else if (i == TB_ITEM_CODE || i == TB_ITEM_CODEBLOCK || i == TB_ITEM_HTML) {
+            const wchar_t *lbl = (i == TB_ITEM_CODE) ? L"<>" : (i == TB_ITEM_CODEBLOCK ? L"{ }" : L"HTML");
+            HFONT hf = (i == TB_ITEM_HTML || compact) ? w->fonts.ui_small : w->fonts.ui;
+            HGDIOBJ of = SelectObject(mem, hf);
+            SetTextColor(mem, txt);
+            RECT tr = *r;
+            DrawTextW(mem, lbl, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, of);
+        } else {
+            tb_draw_vector_icon(mem, r, i, txt, disabled, compact, dpi);
+        }
     }
 
-    /* Sticky Mode Toggle Pill */
+    /* Sticky Mode Toggle (#mode-toggle): ¶ Formatted | Ctrl+Tab (4dp radius) */
     if (w->tb_visible[TB_ITEM_MODE]) {
         const RECT *r = &w->tb_rects[TB_ITEM_MODE];
-        COLORREF fill = is_raw ? g_app.pal.accent_soft : g_app.pal.panel;
-        COLORREF border = is_raw ? g_app.pal.accent : g_app.pal.line_strong;
-        if (w->tb_hover == TB_ITEM_MODE) fill = g_app.pal.hover;
-        mp_draw_round_rect(mem, r, mp_os_scale(12, dpi), fill, border);
+        COLORREF fill   = g_app.pal.bg;
+        COLORREF border = g_app.pal.line;
+        if (w->tb_pressed == TB_ITEM_MODE) {
+            fill   = g_app.pal.selected;
+            border = g_app.pal.line_strong;
+        } else if (w->tb_hover == TB_ITEM_MODE) {
+            fill   = g_app.pal.hover;
+            border = g_app.pal.line_strong;
+        }
+        mp_draw_round_rect(mem, r, rad, fill, border);
 
-        bool show_hint = (r->right - r->left) >= mp_os_scale(140, dpi);
-        const wchar_t *mlbl = is_raw ? L"</> Raw" : L"\x00B6 Formatted";
+        const wchar_t *icon = is_raw ? L"</>" : L"\x00B6";
+        const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
+
+        SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
         HGDIOBJ of = SelectObject(mem, w->fonts.ui_bold);
-        SetTextColor(mem, is_raw ? g_app.pal.accent : g_app.pal.text);
+        GetTextExtentPoint32W(mem, icon, (int)wcslen(icon), &s_icon);
+        SelectObject(mem, w->fonts.sheet_cell);
+        GetTextExtentPoint32W(mem, lbl, (int)wcslen(lbl), &s_lbl);
         if (show_hint) {
-            RECT lr = { r->left + mp_os_scale(10, dpi), r->top, r->right - mp_os_scale(58, dpi), r->bottom };
-            DrawTextW(mem, mlbl, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, w->fonts.ui_small);
+            GetTextExtentPoint32W(mem, L"Ctrl+Tab", 8, &s_key);
+        }
+
+        int gap = mp_os_scale(7, dpi);
+        int div_pad_l = mp_os_scale(8, dpi);
+        int div_pad_r = mp_os_scale(8, dpi);
+        int content_w = s_icon.cx + gap + s_lbl.cx + (show_hint ? (div_pad_l + 1 + div_pad_r + s_key.cx) : 0);
+        int cx = r->left + ((r->right - r->left) - content_w) / 2;
+        if (cx < r->left + mp_os_scale(6, dpi)) cx = r->left + mp_os_scale(6, dpi);
+
+        SelectObject(mem, w->fonts.ui_bold);
+        SetTextColor(mem, g_app.pal.accent);
+        RECT ir = { cx, r->top, cx + s_icon.cx + 2, r->bottom };
+        DrawTextW(mem, icon, -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        cx += s_icon.cx + gap;
+
+        SelectObject(mem, w->fonts.sheet_cell);
+        SetTextColor(mem, g_app.pal.text);
+        RECT lr = { cx, r->top, cx + s_lbl.cx + 2, r->bottom };
+        DrawTextW(mem, lbl, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        cx += s_lbl.cx;
+
+        if (show_hint && cx + div_pad_l + 1 + div_pad_r + s_key.cx <= r->right - mp_os_scale(4, dpi)) {
+            cx += div_pad_l;
+            int md_h = mp_os_scale(14, dpi);
+            int md_y = (r->top + r->bottom - md_h) / 2;
+            RECT mdiv = { cx, md_y, cx + 1, md_y + md_h };
+            mp_fill_rect(mem, &mdiv, g_app.pal.line);
+            cx += 1 + div_pad_r;
+
             SelectObject(mem, w->fonts.ui_small);
             SetTextColor(mem, g_app.pal.muted);
-            RECT kr = { r->right - mp_os_scale(56, dpi), r->top, r->right - mp_os_scale(8, dpi), r->bottom };
-            DrawTextW(mem, L"Ctrl+Tab", -1, &kr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        } else {
-            RECT lr = *r;
-            DrawTextW(mem, mlbl, -1, &lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT kr = { cx, r->top, r->right - mp_os_scale(4, dpi), r->bottom };
+            DrawTextW(mem, L"Ctrl+Tab", -1, &kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(mem, of);
     }
@@ -1751,6 +2084,38 @@ static StatusHit sb_hit_test(const MpWindow *w, POINT pt) {
     return SB_HIT_NONE;
 }
 
+static void sb_draw_theme_icon(HDC hdc, int cx, int cy, bool is_light, COLORREF color, UINT dpi) {
+    int r = mp_os_scale(4, dpi);
+    if (r < 3) r = 3;
+    int stroke = mp_icon_stroke(dpi);
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    HGDIOBJ old_br  = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+    if (is_light) {
+        /* Crisp sun ☀ icon */
+        int cr = (r > 3) ? (r - 1) : 2;
+        Ellipse(hdc, cx - cr, cy - cr, cx + cr + 1, cy + cr + 1);
+        int ray = r + mp_os_scale(1, dpi);
+        MoveToEx(hdc, cx, cy - ray, NULL); LineTo(hdc, cx, cy - cr);
+        MoveToEx(hdc, cx, cy + cr + 1, NULL); LineTo(hdc, cx, cy + ray + 1);
+        MoveToEx(hdc, cx - ray, cy, NULL); LineTo(hdc, cx - cr, cy);
+        MoveToEx(hdc, cx + cr + 1, cy, NULL); LineTo(hdc, cx + ray + 1, cy);
+    } else {
+        /* Crisp half-circle ◐ icon */
+        HBRUSH br = CreateSolidBrush(color);
+        Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        HGDIOBJ pb = SelectObject(hdc, br);
+        Pie(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx, cy - r, cx, cy + r + 1);
+        SelectObject(hdc, pb);
+        DeleteObject(br);
+    }
+
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
 static void sb_paint(MpWindow *w) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(w->hwnd_status, &ps);
@@ -1772,112 +2137,214 @@ static void sb_paint(MpWindow *w) {
     mp_fill_rect(mem, &top, g_app.pal.line);
 
     UINT dpi = w->dpi;
-    int pad = mp_os_scale(10, dpi);
-    int gap = mp_os_scale(8, dpi);
-    int pill_y = mp_os_scale(3, dpi);
-    int pill_h = height - mp_os_scale(5, dpi);
-    int rad = mp_os_scale(4, dpi);
+    bool narrow  = (width <= mp_os_scale(900, dpi));
+    int pad_x    = mp_os_scale(narrow ? 5 : 10, dpi);
+    int left_gap = mp_os_scale(narrow ? 6 : 10, dpi);
+    int btn_gap  = mp_os_scale(narrow ? 3 : 6, dpi);
+    int sec_pad  = mp_os_scale(narrow ? 4 : 7, dpi);
+    int pill_h   = mp_os_scale(22, dpi);
+    int pill_y   = 1 + (height - 1 - pill_h) / 2;
+    int rad      = mp_os_scale(4, dpi);
 
-    HGDIOBJ of = SelectObject(mem, w->fonts.ui_small);
     SetBkMode(mem, TRANSPARENT);
+    HGDIOBJ of = SelectObject(mem, w->fonts.ui_small);
 
-    /* Right-to-left interactive pills: [Theme] [Zoom%] [Wrap] */
-    int rx = width - pad;
+    /* Right-to-left interactive buttons: [Theme (borderless)] [Zoom (1px line)] [Wrap (pill)] */
+    int rx = width - pad_x;
 
     const wchar_t *theme_lbl = L"System";
     if (g_app.theme_pref == MP_THEME_LIGHT) theme_lbl = L"Light";
     else if (g_app.theme_pref == MP_THEME_DARK) theme_lbl = L"Dark";
-    int theme_w = mp_os_scale(58, dpi);
+    SIZE sz_theme = { 0, 0 };
+    GetTextExtentPoint32W(mem, theme_lbl, (int)wcslen(theme_lbl), &sz_theme);
+    int icon_slot = mp_os_scale(13, dpi);
+    int theme_w = sz_theme.cx + icon_slot + mp_os_scale(12, dpi);
     SetRect(&w->sb_rc_theme, rx - theme_w, pill_y, rx, pill_y + pill_h);
-    rx -= theme_w + mp_os_scale(4, dpi);
+    rx -= theme_w + btn_gap;
 
     wchar_t zoom_lbl[24];
     swprintf(zoom_lbl, 24, L"%d%%", w->zoom_pct);
-    int zoom_w = mp_os_scale(44, dpi);
+    SIZE sz_zoom = { 0, 0 };
+    GetTextExtentPoint32W(mem, zoom_lbl, (int)wcslen(zoom_lbl), &sz_zoom);
+    int zoom_w = sz_zoom.cx + mp_os_scale(12, dpi);
+    if (zoom_w < mp_os_scale(40, dpi)) zoom_w = mp_os_scale(40, dpi);
     SetRect(&w->sb_rc_zoom, rx - zoom_w, pill_y, rx, pill_y + pill_h);
-    rx -= zoom_w + mp_os_scale(4, dpi);
+    rx -= zoom_w + btn_gap;
 
     bool wrap = w->editor ? mp_editor_word_wrap(w->editor) : true;
     const wchar_t *wrap_lbl = wrap ? L"Wrap on" : L"Wrap off";
-    int wrap_w = mp_os_scale(58, dpi);
+    SIZE sz_wrap = { 0, 0 };
+    GetTextExtentPoint32W(mem, wrap_lbl, (int)wcslen(wrap_lbl), &sz_wrap);
+    int wrap_w = sz_wrap.cx + mp_os_scale(12, dpi);
+    if (wrap_w < mp_os_scale(54, dpi)) wrap_w = mp_os_scale(54, dpi);
     SetRect(&w->sb_rc_wrap, rx - wrap_w, pill_y, rx, pill_y + pill_h);
-    rx -= wrap_w + gap;
+    rx -= wrap_w + btn_gap;
 
-    /* Draw interactive pills */
-    struct { const RECT *r; const wchar_t *t; StatusHit h; } pills[3] = {
-        { &w->sb_rc_wrap,  wrap_lbl,  SB_HIT_WRAP },
-        { &w->sb_rc_zoom,  zoom_lbl,  SB_HIT_ZOOM },
-        { &w->sb_rc_theme, theme_lbl, SB_HIT_THEME },
-    };
-    for (int i = 0; i < 3; i++) {
-        if (w->sb_hover == pills[i].h) {
-            mp_draw_round_rect(mem, pills[i].r, rad, g_app.pal.hover, g_app.pal.line);
+    /* Draw Wrap pill button */
+    {
+        bool hov = (w->sb_hover == SB_HIT_WRAP);
+        COLORREF fill   = wrap ? g_app.pal.accent_soft : (hov ? g_app.pal.hover : g_app.pal.chrome);
+        COLORREF border = hov ? (wrap ? g_app.pal.accent : g_app.pal.line_strong) : g_app.pal.line;
+        COLORREF txt    = wrap ? g_app.pal.accent : (hov ? g_app.pal.text : g_app.pal.muted);
+        mp_draw_round_rect(mem, &w->sb_rc_wrap, rad, fill, border);
+        SetTextColor(mem, txt);
+        RECT tr = w->sb_rc_wrap;
+        DrawTextW(mem, wrap_lbl, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    /* Draw Zoom button (1px pal.line border) */
+    {
+        bool hov = (w->sb_hover == SB_HIT_ZOOM);
+        COLORREF fill   = hov ? g_app.pal.hover : g_app.pal.chrome;
+        COLORREF border = hov ? g_app.pal.line_strong : g_app.pal.line;
+        COLORREF txt    = hov ? g_app.pal.text : g_app.pal.muted;
+        mp_draw_round_rect(mem, &w->sb_rc_zoom, rad, fill, border);
+        SetTextColor(mem, txt);
+        RECT tr = w->sb_rc_zoom;
+        DrawTextW(mem, zoom_lbl, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    /* Draw Theme button (borderless hover button with vector ◐ / ☀ icon) */
+    {
+        bool hov = (w->sb_hover == SB_HIT_THEME);
+        COLORREF txt = hov ? g_app.pal.text : g_app.pal.muted;
+        if (hov) {
+            mp_draw_round_rect(mem, &w->sb_rc_theme, rad, g_app.pal.hover, g_app.pal.hover);
         }
-        SetTextColor(mem, g_app.pal.text);
-        RECT tr = *pills[i].r;
-        DrawTextW(mem, pills[i].t, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        int icx = w->sb_rc_theme.left + mp_os_scale(6, dpi) + mp_os_scale(4, dpi);
+        int icy = (w->sb_rc_theme.top + w->sb_rc_theme.bottom) / 2;
+        sb_draw_theme_icon(mem, icx, icy, g_app.theme_pref == MP_THEME_LIGHT, txt, dpi);
+        SetTextColor(mem, txt);
+        RECT tr = { w->sb_rc_theme.left + icon_slot + mp_os_scale(5, dpi), w->sb_rc_theme.top,
+                    w->sb_rc_theme.right - mp_os_scale(5, dpi), w->sb_rc_theme.bottom };
+        DrawTextW(mem, theme_lbl, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    /* Right metrics: Ln/Col, doc totals, selection totals */
-    char metrics[256];
-    if (w->status.has_selection) {
-        snprintf(metrics, sizeof(metrics),
-                 "Sel %lu chars, %lu words  |  Ln %lu, Col %lu  |  %lu words, %lu chars",
-                 (unsigned long)w->status.sel_chars,
-                 (unsigned long)w->status.sel_words,
-                 (unsigned long)(w->status.caret_line ? w->status.caret_line : 1),
-                 (unsigned long)(w->status.caret_col ? w->status.caret_col : 1),
-                 (unsigned long)w->status.words,
-                 (unsigned long)w->status.chars);
-    } else {
-        snprintf(metrics, sizeof(metrics),
-                 "Ln %lu, Col %lu  |  %lu words, %lu chars",
-                 (unsigned long)(w->status.caret_line ? w->status.caret_line : 1),
-                 (unsigned long)(w->status.caret_col ? w->status.caret_col : 1),
-                 (unsigned long)w->status.words,
-                 (unsigned long)w->status.chars);
+    /* Left side (NO | separators): bold filename, gap 10dp, muted state, gap 10dp, muted Size */
+    int lx = pad_x;
+    int left_cap = rx - mp_os_scale(10, dpi);
+
+    /* 1. Filename in ui_small_bold + pal.text */
+    wchar_t *wname = utf8_to_wide((w->doc_name && w->doc_name[0]) ? w->doc_name : "Untitled");
+    if (wname && lx < left_cap) {
+        SelectObject(mem, w->fonts.ui_small_bold);
+        SIZE szn = { 0, 0 };
+        GetTextExtentPoint32W(mem, wname, (int)wcslen(wname), &szn);
+        int max_nw = (width * (narrow ? 12 : 18)) / 100;
+        if (max_nw < mp_os_scale(56, dpi)) max_nw = mp_os_scale(56, dpi);
+        int nw = szn.cx + 2;
+        if (nw > max_nw) nw = max_nw;
+        if (lx + nw > left_cap) nw = left_cap - lx;
+        if (nw > 4) {
+            SetTextColor(mem, g_app.pal.text);
+            RECT nr = { lx, 1, lx + nw, height };
+            DrawTextW(mem, wname, -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            lx += nw + left_gap;
+        }
+        free(wname);
     }
 
-    /* Left side: filename, save state, prospective UTF-8 file size */
+    SelectObject(mem, w->fonts.ui_small);
+
+    /* 2. Muted state: New note / Saved / Draft preserved / Changed on disk */
     const char *state_str = "New note";
     if (w->externally_modified) state_str = "Changed on disk";
-    else if (w->dirty)          state_str = "Unsaved";
+    else if (w->dirty)          state_str = "Draft preserved";
     else if (w->file_path)      state_str = "Saved";
 
+    wchar_t *wstate = utf8_to_wide(state_str);
+    if (wstate && lx < left_cap) {
+        SIZE szs = { 0, 0 };
+        GetTextExtentPoint32W(mem, wstate, (int)wcslen(wstate), &szs);
+        int sw = szs.cx + 2;
+        if (lx + sw <= left_cap) {
+            SetTextColor(mem, w->externally_modified ? g_app.pal.danger : g_app.pal.muted);
+            RECT sr = { lx, 1, lx + sw, height };
+            DrawTextW(mem, wstate, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            lx += sw + left_gap;
+        }
+        free(wstate);
+    }
+
+    /* 3. Muted UTF-8 file size: Size: 230 B [ (unsaved) ] */
     char size_now[32];
     mp_format_bytes(w->prospective_bytes, size_now, sizeof(size_now));
-    char left_text[320];
-    if (w->file_path && w->dirty && w->saved_bytes != w->prospective_bytes) {
-        char size_saved[32];
-        mp_format_bytes(w->saved_bytes, size_saved, sizeof(size_saved));
-        snprintf(left_text, sizeof(left_text), "%s  |  %s  |  Size: %s (saved %s)",
-                 w->doc_name ? w->doc_name : "Untitled", state_str, size_now, size_saved);
+    char size_lbl[96];
+    if (w->dirty) {
+        snprintf(size_lbl, sizeof(size_lbl), "Size: %s (unsaved)", size_now);
     } else {
-        snprintf(left_text, sizeof(left_text), "%s  |  %s  |  Size: %s",
-                 w->doc_name ? w->doc_name : "Untitled", state_str, size_now);
+        snprintf(size_lbl, sizeof(size_lbl), "Size: %s", size_now);
     }
-
-    int left_avail = (rx - pad) / 2;
-    if (left_avail < mp_os_scale(160, dpi)) left_avail = mp_os_scale(160, dpi);
-    if (pad + left_avail > rx) left_avail = rx - pad;
-
-    wchar_t *wl = utf8_to_wide(left_text);
-    if (wl && left_avail > 10) {
-        SetTextColor(mem, w->externally_modified ? g_app.pal.danger : g_app.pal.muted);
-        RECT lr = { pad, 1, pad + left_avail, height };
-        DrawTextW(mem, wl, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        free(wl);
-    }
-
-    int right_left = pad + left_avail + gap;
-    if (right_left < rx - mp_os_scale(40, dpi)) {
-        wchar_t *wm = utf8_to_wide(metrics);
-        if (wm) {
+    wchar_t *wsize = utf8_to_wide(size_lbl);
+    if (wsize && lx < left_cap) {
+        SIZE szf = { 0, 0 };
+        GetTextExtentPoint32W(mem, wsize, (int)wcslen(wsize), &szf);
+        int fw = szf.cx + 2;
+        if (lx + fw <= left_cap) {
             SetTextColor(mem, g_app.pal.muted);
-            RECT mr = { right_left, 1, rx, height };
-            DrawTextW(mem, wm, -1, &mr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            free(wm);
+            RECT fr = { lx, 1, lx + fw, height };
+            DrawTextW(mem, wsize, -1, &fr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            lx += fw + left_gap;
         }
+        free(wsize);
+    }
+
+    /* Right metrics separated by crisp 1px pal.line vertical dividers:
+     * | Ln X, Col Y | N chars · M words · K lines | [Sel A chars · B words · C lines] */
+    char seg_caret[64];
+    char seg_totals[128];
+    char seg_sel[128];
+    seg_sel[0] = '\0';
+
+    unsigned long cl = (unsigned long)(w->status.caret_line ? w->status.caret_line : 1);
+    unsigned long cc = (unsigned long)(w->status.caret_col ? w->status.caret_col : 1);
+    unsigned long dc = (unsigned long)w->status.chars;
+    unsigned long dw = (unsigned long)w->status.words;
+    unsigned long dl = (unsigned long)(w->status.lines ? w->status.lines : 1);
+    snprintf(seg_caret, sizeof(seg_caret), "Ln %lu, Col %lu", cl, cc);
+    snprintf(seg_totals, sizeof(seg_totals), "%lu char%s \xC2\xB7 %lu word%s \xC2\xB7 %lu line%s",
+             dc, dc == 1 ? "" : "s",
+             dw, dw == 1 ? "" : "s",
+             dl, dl == 1 ? "" : "s");
+    if (w->status.has_selection) {
+        unsigned long sc = (unsigned long)w->status.sel_chars;
+        unsigned long sw = (unsigned long)w->status.sel_words;
+        unsigned long sl = (unsigned long)(w->status.sel_lines ? w->status.sel_lines : 1);
+        snprintf(seg_sel, sizeof(seg_sel), "Sel %lu char%s \xC2\xB7 %lu word%s \xC2\xB7 %lu line%s",
+                 sc, sc == 1 ? "" : "s",
+                 sw, sw == 1 ? "" : "s",
+                 sl, sl == 1 ? "" : "s");
+    }
+
+    /* Lay out metric segments right-to-left (Sel -> Totals -> Ln/Col) so they sit in
+     * exact Electron order left-to-right: [Ln/Col] | [Totals] | [Sel] [Wrap] [Zoom] [Theme] */
+    const char *segs[3];
+    int seg_count = 0;
+    if (seg_sel[0]) segs[seg_count++] = seg_sel;
+    segs[seg_count++] = seg_totals;
+    segs[seg_count++] = seg_caret;
+
+    int div_top = mp_os_scale(7, dpi);
+    int div_bot = height - mp_os_scale(6, dpi);
+    if (div_bot <= div_top) { div_top = 4; div_bot = height - 4; }
+
+    SetTextColor(mem, g_app.pal.muted);
+    int mx = rx;
+    for (int i = 0; i < seg_count; i++) {
+        wchar_t *ws = utf8_to_wide(segs[i]);
+        if (!ws) continue;
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32W(mem, ws, (int)wcslen(ws), &sz);
+        int seg_w = sz.cx + sec_pad * 2 + 1;
+        if (mx - seg_w >= lx) {
+            int seg_l = mx - seg_w;
+            RECT dline = { seg_l, div_top, seg_l + 1, div_bot };
+            mp_fill_rect(mem, &dline, g_app.pal.line);
+            RECT tr = { seg_l + 1 + sec_pad, 1, mx - sec_pad + 2, height };
+            DrawTextW(mem, ws, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            mx = seg_l;
+        }
+        free(ws);
     }
 
     SelectObject(mem, of);
@@ -1959,43 +2426,55 @@ static LRESULT CALLBACK status_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 }
 
 /* ============================================================================
- * Independent Sidebar Ribbon Tabs (#calc-tab and #sheet-tab)
+ * Independent 31x34 Sidebar Icon Tabs (#calc-tab and #sheet-tab)
  * ============================================================================ */
 
 static void draw_tab_icon(HDC hdc, const RECT *rc, bool is_calc, COLORREF color, UINT dpi) {
-    int cx = (rc->left + rc->right) / 2;
-    int cy = (rc->top + rc->bottom) / 2;
-    HPEN pen = CreatePen(PS_SOLID, mp_os_scale(1, dpi) > 1 ? 2 : 1, color);
+    int sz = mp_os_scale(20, dpi);
+    MpIconBox ib;
+    ib.sz = sz;
+    ib.ox = (rc->left + rc->right - sz) / 2;
+    ib.oy = (rc->top + rc->bottom - sz) / 2;
+
+    int stroke = mp_icon_stroke(dpi);
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
     HGDIOBJ old_pen = SelectObject(hdc, pen);
-    HGDIOBJ old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    HGDIOBJ old_br  = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 
     if (is_calc) {
-        int bw = mp_os_scale(12, dpi);
-        int bh = mp_os_scale(16, dpi);
-        int l = cx - bw / 2, t = cy - bh / 2;
-        Rectangle(hdc, l, t, l + bw, t + bh);
-        /* Screen line + mini keypad marks */
-        MoveToEx(hdc, l + 2, t + mp_os_scale(5, dpi), NULL);
-        LineTo(hdc, l + bw - 2, t + mp_os_scale(5, dpi));
-        MoveToEx(hdc, l + mp_os_scale(4, dpi), t + mp_os_scale(9, dpi), NULL);
-        LineTo(hdc, l + mp_os_scale(4, dpi), t + mp_os_scale(13, dpi));
-        MoveToEx(hdc, l + mp_os_scale(2, dpi), t + mp_os_scale(11, dpi), NULL);
-        LineTo(hdc, l + mp_os_scale(7, dpi), t + mp_os_scale(11, dpi));
-        MoveToEx(hdc, l + mp_os_scale(8, dpi), t + mp_os_scale(10, dpi), NULL);
-        LineTo(hdc, l + bw - 2, t + mp_os_scale(10, dpi));
-        MoveToEx(hdc, l + mp_os_scale(8, dpi), t + mp_os_scale(13, dpi), NULL);
-        LineTo(hdc, l + bw - 2, t + mp_os_scale(13, dpi));
+        /* 1:1 vector calculator icon: rounded rect + display line + '+' left + '=' right */
+        int rr = mp_os_scale(2, dpi) * 2;
+        RoundRect(hdc, mp_ib_x(&ib, 5.0), mp_ib_y(&ib, 2.5),
+                  mp_ib_x(&ib, 19.0) + 1, mp_ib_y(&ib, 21.5) + 1, rr, rr);
+        /* Top display line */
+        int dy = mp_ib_y(&ib, 7.0);
+        MoveToEx(hdc, mp_ib_x(&ib, 8.0), dy, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 16.0) + 1, dy);
+        /* '+' on left */
+        int px = mp_ib_x(&ib, 9.5);
+        int py = mp_ib_y(&ib, 14.5);
+        MoveToEx(hdc, px, mp_ib_y(&ib, 12.0), NULL);
+        LineTo(hdc, px, mp_ib_y(&ib, 17.0) + 1);
+        MoveToEx(hdc, mp_ib_x(&ib, 7.0), py, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 12.0) + 1, py);
+        /* Two '=' lines on right */
+        int eq1 = mp_ib_y(&ib, 13.0);
+        int eq2 = mp_ib_y(&ib, 16.0);
+        MoveToEx(hdc, mp_ib_x(&ib, 14.0), eq1, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 16.8) + 1, eq1);
+        MoveToEx(hdc, mp_ib_x(&ib, 14.0), eq2, NULL);
+        LineTo(hdc, mp_ib_x(&ib, 16.8) + 1, eq2);
     } else {
-        int bw = mp_os_scale(14, dpi);
-        int bh = mp_os_scale(14, dpi);
-        int l = cx - bw / 2, t = cy - bh / 2;
-        Rectangle(hdc, l, t, l + bw, t + bh);
-        MoveToEx(hdc, l + bw / 2, t, NULL);
-        LineTo(hdc, l + bw / 2, t + bh);
-        MoveToEx(hdc, l, t + bh / 3, NULL);
-        LineTo(hdc, l + bw, t + bh / 3);
-        MoveToEx(hdc, l, t + (bh * 2) / 3, NULL);
-        LineTo(hdc, l + bw, t + (bh * 2) / 3);
+        /* Crisp 3x3 filled/bordered spreadsheet grid icon (▦) */
+        int x0 = mp_ib_x(&ib, 4.0), x1 = mp_ib_x(&ib, 9.5), x2 = mp_ib_x(&ib, 14.5), x3 = mp_ib_x(&ib, 20.0);
+        int y0 = mp_ib_y(&ib, 4.0), y1 = mp_ib_y(&ib, 9.5), y2 = mp_ib_y(&ib, 14.5), y3 = mp_ib_y(&ib, 20.0);
+        RECT hdr = { x0 + 1, y0 + 1, x3, y1 };
+        mp_fill_rect(hdc, &hdr, blend_color(color, g_app.pal.chrome, 22));
+        Rectangle(hdc, x0, y0, x3 + 1, y3 + 1);
+        MoveToEx(hdc, x1, y0, NULL); LineTo(hdc, x1, y3);
+        MoveToEx(hdc, x2, y0, NULL); LineTo(hdc, x2, y3);
+        MoveToEx(hdc, x0, y1, NULL); LineTo(hdc, x3, y1);
+        MoveToEx(hdc, x0, y2, NULL); LineTo(hdc, x3, y2);
     }
 
     SelectObject(hdc, old_br);
@@ -2030,12 +2509,13 @@ static LRESULT CALLBACK ribbon_tab_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
                 HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
                 HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
-                COLORREF fill = active ? g_app.pal.accent_soft : (hover ? g_app.pal.hover : g_app.pal.panel);
-                COLORREF border = active ? g_app.pal.accent : g_app.pal.line_strong;
-                COLORREF fg = active ? g_app.pal.accent : g_app.pal.text;
+                COLORREF fill   = active ? g_app.pal.accent_soft : (hover ? g_app.pal.hover : g_app.pal.chrome);
+                COLORREF border = active ? g_app.pal.accent : (hover ? g_app.pal.line_strong : g_app.pal.line);
+                COLORREF fg     = active ? g_app.pal.accent : (hover ? g_app.pal.text : g_app.pal.muted);
 
-                mp_fill_rect(mem, &rc, g_app.pal.bg);
-                mp_draw_round_rect(mem, &rc, mp_os_scale(6, w->dpi), fill, border);
+                /* Fill with border/fill matching SetWindowRgn so zero square corner artifacts ever appear */
+                mp_fill_rect(mem, &rc, border);
+                mp_draw_round_rect(mem, &rc, mp_os_scale(5, w->dpi), fill, border);
                 draw_tab_icon(mem, &rc, is_calc, fg, w->dpi);
 
                 BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
@@ -2079,6 +2559,105 @@ static LRESULT CALLBACK ribbon_tab_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+                return TRUE;
+            }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+/* ============================================================================
+ * Floating Left-Edge Resize Strip (hwnd_splitter)
+ * ============================================================================ */
+
+static LRESULT CALLBACK splitter_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MpWindow *w = (MpWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            if (!w) break;
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            COLORREF fill = (w->dragging_splitter || w->splitter_hover) ? g_app.pal.accent_soft : g_app.pal.bg;
+            mp_fill_rect(hdc, &rc, fill);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!w) break;
+            if (!w->splitter_tracking) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                w->splitter_tracking = true;
+            }
+            if (!w->splitter_hover) {
+                w->splitter_hover = true;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            if (w->dragging_splitter) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(w->hwnd, &pt);
+                RECT cr;
+                GetClientRect(w->hwnd, &cr);
+                int cw = cr.right - cr.left;
+                int sb_inset = w->editor ? mp_editor_scrollbar_width(w->editor) : 0;
+                int px_w = cw - sb_inset - pt.x;
+                int min_px = mp_os_scale(240, w->dpi);
+                int max_px = cw - mp_os_scale(86, w->dpi);
+                if (max_px < min_px) max_px = min_px;
+                if (px_w < min_px) px_w = min_px;
+                if (px_w > max_px) px_w = max_px;
+                int w96 = MulDiv(px_w, 96, (int)(w->dpi ? w->dpi : 96));
+                if (w96 < 240) w96 = 240;
+                if (w96 != w->sidebar_w96) {
+                    w->sidebar_w96 = w96;
+                    mp_window_layout(w);
+                    if (w->sheet_pane) mp_sheet_pane_refresh(w->sheet_pane);
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (w) {
+                w->splitter_tracking = false;
+                if (w->splitter_hover) {
+                    w->splitter_hover = false;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (w) {
+                w->dragging_splitter = true;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (w && w->dragging_splitter) {
+                w->dragging_splitter = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (w && w->dragging_splitter) {
+                w->dragging_splitter = false;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
                 return TRUE;
             }
             break;
@@ -2275,14 +2854,15 @@ static LRESULT CALLBACK toast_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 HDC mem = CreateCompatibleDC(hdc);
                 HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
                 HGDIOBJ old_bmp = SelectObject(mem, bmp);
-                mp_fill_rect(mem, &rc, g_app.pal.bg);
-                mp_draw_round_rect(mem, &rc, mp_os_scale(12, w->dpi), g_app.pal.chrome, g_app.pal.accent);
-                HGDIOBJ of = SelectObject(mem, w->fonts.ui_small);
+                /* Electron inverted high-contrast toast: pal.text fill, pal.bg text */
+                mp_fill_rect(mem, &rc, g_app.pal.text);
+                HGDIOBJ of = SelectObject(mem, w->fonts.sheet_cell);
                 SetBkMode(mem, TRANSPARENT);
-                SetTextColor(mem, g_app.pal.text);
+                SetTextColor(mem, g_app.pal.bg);
                 wchar_t *wm = utf8_to_wide(w->toast_msg);
                 if (wm) {
-                    RECT tr = rc;
+                    int pad_x = mp_os_scale(14, w->dpi);
+                    RECT tr = { rc.left + pad_x, rc.top, rc.right - pad_x, rc.bottom };
                     DrawTextW(mem, wm, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     free(wm);
                 }
@@ -2300,7 +2880,7 @@ static LRESULT CALLBACK toast_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 }
 
 /* ============================================================================
- * Main Window Layout (Independent #calc-tab & #sheet-tab + Calc Reserve Space)
+ * Main Window Layout (100% Full-Width Editor + Floating Cards & 31x34 Tabs)
  * ============================================================================ */
 
 static void mp_window_layout(MpWindow *w) {
@@ -2312,9 +2892,9 @@ static void mp_window_layout(MpWindow *w) {
     if (cw <= 0 || ch <= 0) return;
 
     UINT dpi = w->dpi;
-    int tb_h = mp_os_scale(38, dpi);
+    int tb_h = (cw <= mp_os_scale(680, dpi)) ? mp_os_scale(36, dpi) : mp_os_scale(43, dpi);
     int fb_h = w->find_bar ? mp_find_bar_height(w->find_bar, dpi) : 0;
-    int sb_h = mp_os_scale(26, dpi);
+    int sb_h = mp_os_scale(28, dpi);
     int ws_top = tb_h + fb_h;
     int ws_bot = ch - sb_h;
     if (ws_bot < ws_top) ws_bot = ws_top;
@@ -2326,104 +2906,137 @@ static void mp_window_layout(MpWindow *w) {
     }
     if (w->hwnd_status) MoveWindow(w->hwnd_status, 0, ws_bot, cw, sb_h, TRUE);
 
-    bool any_side = w->calc_open || w->sheet_open;
-    int split_w = any_side ? mp_os_scale(5, dpi) : 0;
-    int side_w = 0;
-    if (any_side) {
-        side_w = mp_os_scale(w->sidebar_w96, dpi);
-        int min_side = mp_os_scale(240, dpi);
-        int max_side = cw / 2;
-        if (max_side < min_side) max_side = cw > min_side ? min_side : cw / 2;
-        if (side_w < min_side) side_w = min_side;
-        if (side_w > max_side) side_w = max_side;
-    }
-
-    int doc_w = cw - side_w - split_w;
-    if (doc_w < 80) doc_w = 80;
-
-    if (any_side) {
-        SetRect(&w->rc_splitter, doc_w, ws_top, doc_w + split_w, ws_bot);
-    } else {
-        SetRectEmpty(&w->rc_splitter);
-    }
-
-    /* Calculator vertical reserve: Spreadsheet ALWAYS docks lower-right reserving calc's space! */
-    int calc_h = (ws_h * 45) / 100;
-    int min_ch = mp_os_scale(180, dpi);
-    int max_ch = mp_os_scale(360, dpi);
-    if (calc_h < min_ch) calc_h = min_ch;
-    if (calc_h > max_ch) calc_h = max_ch;
-    if (calc_h > ws_h)   calc_h = ws_h;
-
-    int side_x = doc_w + split_w;
-    if (w->calc_open && w->calc_pane) {
-        MoveWindow(mp_calc_pane_hwnd(w->calc_pane), side_x, ws_top, side_w, calc_h, TRUE);
-        SetRectEmpty(&w->rc_calc_reserve);
-    } else if (w->sheet_open) {
-        /* Reserve calculator vertical space cleanly above spreadsheet */
-        SetRect(&w->rc_calc_reserve, side_x, ws_top, side_x + side_w, ws_top + calc_h);
-    } else {
-        SetRectEmpty(&w->rc_calc_reserve);
-    }
-
-    if (w->sheet_open && w->sheet_pane) {
-        int sh = ws_h - calc_h;
-        if (sh < 0) sh = 0;
-        MoveWindow(mp_sheet_pane_hwnd(w->sheet_pane), side_x, ws_top + calc_h, side_w, sh, TRUE);
-    }
-
-    /* Independent vertical #calc-tab (upper-right) and #sheet-tab (lower-right) */
-    int tab_w = mp_os_scale(28, dpi);
-    int tab_h = mp_os_scale(54, dpi);
-    int sb_inset = w->editor ? mp_editor_scrollbar_width(w->editor) : mp_os_scale(16, dpi);
-    int tab_x = doc_w - tab_w - sb_inset - mp_os_scale(6, dpi);
-    if (tab_x < 4) tab_x = 4;
-
-    /* Bottom #document-alert banner: right-padded to NEVER collide with #sheet-tab */
+    /* Document editor ALWAYS takes 100% full window width (0 .. cw), lowest Z-order! */
     int banner_h = (w->banner_kind != BANNER_NONE) ? mp_os_scale(36, dpi) : 0;
     int editor_h = ws_h - banner_h;
     if (editor_h < 0) editor_h = 0;
 
     if (w->editor && mp_editor_hwnd(w->editor)) {
-        MoveWindow(mp_editor_hwnd(w->editor), 0, ws_top, doc_w, editor_h, TRUE);
-    }
-    if (w->hwnd_banner && banner_h > 0) {
-        int banner_right_pad = tab_w + sb_inset + mp_os_scale(16, dpi);
-        int bw = doc_w - banner_right_pad;
-        if (bw < mp_os_scale(160, dpi)) bw = doc_w;
-        MoveWindow(w->hwnd_banner, 0, ws_bot - banner_h, bw, banner_h, TRUE);
+        SetWindowPos(mp_editor_hwnd(w->editor), HWND_BOTTOM, 0, ws_top, cw, editor_h, SWP_NOACTIVATE);
     }
 
-    int calc_tab_y  = ws_top + mp_os_scale(14, dpi);
-    int sheet_tab_y = ws_bot - tab_h - mp_os_scale(14, dpi);
-    if (sheet_tab_y < calc_tab_y + tab_h + mp_os_scale(8, dpi)) {
-        sheet_tab_y = calc_tab_y + tab_h + mp_os_scale(8, dpi);
+    int sb_inset = w->editor ? mp_editor_scrollbar_width(w->editor) : 0;
+    w->last_sb_inset = sb_inset;
+
+    /* Floating card geometry (exact Electron 1:1 breakpoints & clamps) */
+    int min_side = mp_os_scale(240, dpi);
+    int max_side = cw - mp_os_scale(86, dpi);
+    int side_w = mp_os_scale(w->sidebar_w96, dpi);
+    if (side_w < min_side) side_w = min_side;
+    if (max_side > 0 && side_w > max_side) side_w = max_side;
+    if (side_w > cw - sb_inset) side_w = cw - sb_inset;
+    if (side_w < 80) side_w = (cw > 80) ? 80 : cw;
+
+    int calc_base   = (ws_h <= mp_os_scale(560, dpi)) ? mp_os_scale(170, dpi) : mp_os_scale(286, dpi);
+    int min_sheet_h = (ws_h <= mp_os_scale(560, dpi)) ? mp_os_scale(180, dpi) : mp_os_scale(110, dpi);
+    int calc_h = calc_base;
+    if (calc_h > ws_h - min_sheet_h) calc_h = ws_h - min_sheet_h;
+    if (calc_h < mp_os_scale(120, dpi)) calc_h = ws_h / 2;
+    if (calc_h < 0) calc_h = 0;
+    if (calc_h > ws_h) calc_h = ws_h;
+
+    int card_x = cw - sb_inset - side_w;
+    if (card_x < 0) card_x = 0;
+    int card_r = mp_os_scale(6, dpi) * 2;
+
+    /* Independent 31x34 dp tabs */
+    int tab_w = mp_os_scale(31, dpi);
+    int tab_h = mp_os_scale(34, dpi);
+    int tab_r = mp_os_scale(5, dpi) * 2;
+
+    /* Bottom #document-alert banner sits above editor, clear of #sheet-tab on right */
+    if (w->hwnd_banner && banner_h > 0) {
+        int banner_right_pad = tab_w + sb_inset + mp_os_scale(16, dpi);
+        int bw = cw - banner_right_pad;
+        if (bw < mp_os_scale(160, dpi)) bw = cw;
+        SetWindowPos(w->hwnd_banner, HWND_TOP, 0, ws_bot - banner_h, bw, banner_h, SWP_NOACTIVATE);
+    }
+
+    /* Floating Calculator overlay card (upper-right) */
+    if (w->calc_open && w->calc_pane) {
+        HWND calc_hwnd = mp_calc_pane_hwnd(w->calc_pane);
+        SetWindowPos(calc_hwnd, HWND_TOP, card_x, ws_top, side_w, calc_h, SWP_NOACTIVATE);
+        mp_apply_round_rgn(calc_hwnd, side_w, calc_h, card_r);
+    }
+
+    /* Floating Spreadsheet overlay card (lower-right, space above stays OPEN DOCUMENT!) */
+    int sh = ws_h - calc_h;
+    if (sh < 0) sh = 0;
+    if (w->sheet_open && w->sheet_pane) {
+        HWND sheet_hwnd = mp_sheet_pane_hwnd(w->sheet_pane);
+        SetWindowPos(sheet_hwnd, HWND_TOP, card_x, ws_top + calc_h, side_w, sh, SWP_NOACTIVATE);
+        mp_apply_round_rgn(sheet_hwnd, side_w, sh, card_r);
+    }
+
+    /* Floating 5px left-edge resize strip covering ONLY open card(s) */
+    if (w->hwnd_splitter) {
+        if (w->calc_open || w->sheet_open) {
+            int split_w = mp_os_scale(5, dpi);
+            int split_x = card_x - split_w;
+            if (split_x < 0) split_x = 0;
+            int sy = w->calc_open ? ws_top : (ws_top + calc_h);
+            int sh_split = (w->calc_open && w->sheet_open) ? ws_h : (w->calc_open ? calc_h : sh);
+            SetWindowPos(w->hwnd_splitter, HWND_TOP, split_x, sy, split_w, sh_split,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else {
+            ShowWindow(w->hwnd_splitter, SW_HIDE);
+        }
+    }
+
+    /* Independent #calc-tab (top: 0) and #sheet-tab (bottom: 0):
+     * Closed tab sits flush beside editor scrollbar; open tab slides 4px left of its card! */
+    int closed_tab_x = cw - sb_inset - tab_w;
+    int open_tab_x   = card_x - tab_w - mp_os_scale(4, dpi);
+    if (closed_tab_x < 0) closed_tab_x = 0;
+    if (open_tab_x < 0)   open_tab_x = 0;
+
+    int calc_tab_x  = w->calc_open  ? open_tab_x : closed_tab_x;
+    int sheet_tab_x = w->sheet_open ? open_tab_x : closed_tab_x;
+    int calc_tab_y  = ws_top;
+    int sheet_tab_y = ws_bot - tab_h;
+    if (sheet_tab_y < calc_tab_y + tab_h + mp_os_scale(2, dpi)) {
+        sheet_tab_y = calc_tab_y + tab_h + mp_os_scale(2, dpi);
     }
 
     if (w->hwnd_calc_tab) {
-        SetWindowPos(w->hwnd_calc_tab, HWND_TOP, tab_x, calc_tab_y, tab_w, tab_h, SWP_NOACTIVATE);
+        SetWindowPos(w->hwnd_calc_tab, HWND_TOP, calc_tab_x, calc_tab_y, tab_w, tab_h, SWP_NOACTIVATE);
+        mp_apply_round_rgn(w->hwnd_calc_tab, tab_w, tab_h, tab_r);
     }
     if (w->hwnd_sheet_tab) {
-        SetWindowPos(w->hwnd_sheet_tab, HWND_TOP, tab_x, sheet_tab_y, tab_w, tab_h, SWP_NOACTIVATE);
+        SetWindowPos(w->hwnd_sheet_tab, HWND_TOP, sheet_tab_x, sheet_tab_y, tab_w, tab_h, SWP_NOACTIVATE);
+        mp_apply_round_rgn(w->hwnd_sheet_tab, tab_w, tab_h, tab_r);
     }
 
-    /* Toast pill centered cleanly above statusbar / banner, never overlapping #sheet-tab */
+    /* Inverted high-contrast toast pill (6dp rounded region, bottom: 42dp) */
     if (w->hwnd_toast && w->toast_visible) {
-        int safe_w = doc_w - tab_w - sb_inset - mp_os_scale(16, dpi);
-        if (safe_w < mp_os_scale(100, dpi)) safe_w = doc_w - mp_os_scale(16, dpi);
+        int safe_w = cw - mp_os_scale(32, dpi);
+        if (safe_w < mp_os_scale(100, dpi)) safe_w = cw - 16;
         int tw = mp_os_scale(200, dpi);
-        if (tw > safe_w) tw = safe_w;
-        int th = mp_os_scale(28, dpi);
-        int tx = (safe_w - tw) / 2 + mp_os_scale(6, dpi);
-        int ty = ws_bot - banner_h - th - mp_os_scale(12, dpi);
+        HDC thdc = GetDC(w->hwnd_toast);
+        if (thdc) {
+            HGDIOBJ of = SelectObject(thdc, w->fonts.sheet_cell);
+            wchar_t *wm = utf8_to_wide(w->toast_msg);
+            if (wm) {
+                SIZE sz = { 0, 0 };
+                GetTextExtentPoint32W(thdc, wm, (int)wcslen(wm), &sz);
+                tw = sz.cx + mp_os_scale(32, dpi);
+                free(wm);
+            }
+            SelectObject(thdc, of);
+            ReleaseDC(w->hwnd_toast, thdc);
+        }
+        int min_tw = mp_os_scale(100, dpi);
+        int max_tw = mp_os_scale(650, dpi);
+        if (max_tw > safe_w) max_tw = safe_w;
+        if (tw < min_tw) tw = min_tw;
+        if (tw > max_tw) tw = max_tw;
+        int th = mp_os_scale(34, dpi);
+        int tx = (cw - tw) / 2;
+        int ty = ws_bot - banner_h - th - mp_os_scale(14, dpi);
         if (tx < 8) tx = 8;
         if (ty < ws_top + 8) ty = ws_top + 8;
         SetWindowPos(w->hwnd_toast, HWND_TOP, tx, ty, tw, th, SWP_NOACTIVATE);
-        int tr = mp_os_scale(12, dpi) * 2;
-        HRGN rgn = CreateRoundRectRgn(0, 0, tw + 1, th + 1, tr, tr);
-        if (rgn && !SetWindowRgn(w->hwnd_toast, rgn, TRUE)) {
-            DeleteObject(rgn);
-        }
+        mp_apply_round_rgn(w->hwnd_toast, tw, th, mp_os_scale(6, dpi) * 2);
     }
 }
 
@@ -2439,6 +3052,13 @@ static void cb_editor_change(void *ud) {
     w->dirty = true;
     if (!was_dirty) mp_window_update_title(w);
     mp_window_schedule_checkpoint(w);
+
+    if (w->editor) {
+        int now_sb = mp_editor_scrollbar_width(w->editor);
+        if (now_sb != w->last_sb_inset) {
+            mp_window_layout(w);
+        }
+    }
 
     size_t body_bytes = w->editor ? mp_editor_get_body_byte_len(w->editor) : 0;
     if (body_bytes > LARGE_DOC_DEBOUNCE_BYTES) {
@@ -2466,7 +3086,12 @@ static void cb_editor_selection(void *ud) {
 }
 
 static void cb_editor_scroll(void *ud) {
-    (void)ud;
+    MpWindow *w = (MpWindow *)ud;
+    if (!w || !w->editor) return;
+    int now_sb = mp_editor_scrollbar_width(w->editor);
+    if (now_sb != w->last_sb_inset) {
+        mp_window_layout(w);
+    }
 }
 
 static void cb_editor_zoom(void *ud, int delta_pct) {
@@ -2742,7 +3367,7 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
         }
     }
 
-    /* 3. Spreadsheet shortcuts: Alt+Ctrl */
+    /* 3. Spreadsheet shortcuts (Alt+Ctrl) + Heading shortcuts (Ctrl+Alt+0/1/2/3) */
     if (alt && ctrl && !shift) {
         if (vk == VK_UP)    { mp_window_set_sheet_open(w, true, true);  return true; }
         if (vk == VK_DOWN)  { mp_window_set_sheet_open(w, false, true); return true; }
@@ -2750,6 +3375,12 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
         if (vk == VK_LEFT || is_numpad_enter) {
             mp_window_insert_from_sheet(w);
             return true;
+        }
+        if (!in_edit && w->editor) {
+            if (vk == '0') { mp_editor_format(w->editor, MP_FMT_PARAGRAPH); return true; }
+            if (vk == '1') { mp_editor_format(w->editor, MP_FMT_H1);        return true; }
+            if (vk == '2') { mp_editor_format(w->editor, MP_FMT_H2);        return true; }
+            if (vk == '3') { mp_editor_format(w->editor, MP_FMT_H3);        return true; }
         }
     }
 
@@ -2763,7 +3394,14 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
     if (ctrl && shift && !alt) {
         if (vk == 'N') { mp_app_create_window(); return true; }
         if (vk == 'S') { mp_window_save(w, true); return true; }
-        if (vk == 'Z' && !in_edit && w->editor) { mp_editor_redo(w->editor); return true; }
+        if (!in_edit && w->editor) {
+            if (vk == 'Z') { mp_editor_redo(w->editor);                       return true; }
+            if (vk == 'C') { mp_editor_format(w->editor, MP_FMT_CODE_BLOCK);  return true; }
+            if (vk == 'X') { mp_editor_format(w->editor, MP_FMT_STRIKE);      return true; }
+            if (vk == '7') { mp_editor_format(w->editor, MP_FMT_ORDERED_LIST);return true; }
+            if (vk == '8') { mp_editor_format(w->editor, MP_FMT_BULLET_LIST); return true; }
+            if (vk == '9') { mp_editor_format(w->editor, MP_FMT_BLOCKQUOTE);  return true; }
+        }
     }
 
     /* 6. Ctrl shortcuts */
@@ -2788,22 +3426,28 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
             case VK_NUMPAD0:
                 mp_window_set_zoom(w, 100);
                 return true;
-            case 'B': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_BOLD); return true; } break;
-            case 'I': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_ITALIC); return true; } break;
-            case 'U': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_UNDERLINE); return true; } break;
+            case 'B': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_BOLD);        return true; } break;
+            case 'I': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_ITALIC);      return true; } break;
+            case 'U': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_UNDERLINE);   return true; } break;
+            case 'E': if (!in_edit && w->editor) { mp_editor_format(w->editor, MP_FMT_INLINE_CODE); return true; } break;
             case 'Z': if (!in_edit && w->editor) { mp_editor_undo(w->editor); return true; } break;
             case 'Y': if (!in_edit && w->editor) { mp_editor_redo(w->editor); return true; } break;
             default: break;
         }
     }
 
-    /* 7. Function keys */
+    /* 7. Function keys & Escape */
     if (!ctrl && !alt && !shift && vk == VK_F1) {
         mp_dialog_show_help(w->hwnd, &g_app.pal, &w->fonts);
         return true;
     }
     if (!ctrl && !alt && vk == VK_F3 && mp_find_bar_is_open(w->find_bar)) {
         cb_find_step(w, shift ? -1 : 1);
+        return true;
+    }
+    if (!ctrl && !alt && !shift && vk == VK_ESCAPE &&
+        mp_find_bar_is_open(w->find_bar) && w->editor && GetFocus() == mp_editor_hwnd(w->editor)) {
+        mp_find_bar_close(w->find_bar);
         return true;
     }
 
@@ -2826,7 +3470,7 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             w->dpi = mp_os_get_dpi(hwnd);
             w->zoom_pct = 100;
-            w->sidebar_w96 = 340;
+            w->sidebar_w96 = 330;
             w->tb_hover = TB_ITEM_NONE;
             w->tb_pressed = TB_ITEM_NONE;
             w->banner_hover = -1;
@@ -2841,10 +3485,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             w->hwnd_toolbar = CreateWindowExW(
                 0, MP_TOOLBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0, 0, 100, 38, hwnd, NULL, g_app.hinst, w);
+                0, 0, 100, 43, hwnd, NULL, g_app.hinst, w);
             w->hwnd_status = CreateWindowExW(
                 0, MP_STATUS_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0, 0, 100, 26, hwnd, NULL, g_app.hinst, w);
+                0, 0, 100, 28, hwnd, NULL, g_app.hinst, w);
 
             MpEditorCallbacks ecbs;
             memset(&ecbs, 0, sizeof(ecbs));
@@ -2886,13 +3530,18 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             scbs.on_focus_editor = cb_focus_editor;
             w->sheet_pane = mp_sheet_pane_create(hwnd, g_app.hinst, w->workbook, &g_app.pal, &w->fonts, &scbs);
 
-            /* Independent upper-right #calc-tab and lower-right #sheet-tab direct children */
+            /* Floating left-edge resize strip (hidden until Calc or Sheet opens) */
+            w->hwnd_splitter = CreateWindowExW(
+                0, MP_SPLITTER_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS,
+                0, 0, 5, 100, hwnd, NULL, g_app.hinst, w);
+
+            /* Independent upper-right #calc-tab and lower-right #sheet-tab (31x34 dp) */
             w->hwnd_calc_tab = CreateWindowExW(
                 0, MP_TAB_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0, 0, 28, 54, hwnd, NULL, g_app.hinst, w);
+                0, 0, 31, 34, hwnd, NULL, g_app.hinst, w);
             w->hwnd_sheet_tab = CreateWindowExW(
                 0, MP_TAB_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0, 0, 28, 54, hwnd, NULL, g_app.hinst, w);
+                0, 0, 31, 34, hwnd, NULL, g_app.hinst, w);
 
             w->hwnd_banner = CreateWindowExW(
                 0, MP_BANNER_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS,
@@ -2945,17 +3594,6 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             RECT rc;
             GetClientRect(hwnd, &rc);
             mp_fill_rect(hdc, &rc, g_app.pal.bg);
-            if (!IsRectEmpty(&w->rc_splitter)) {
-                mp_fill_rect(hdc, &w->rc_splitter, g_app.pal.chrome);
-                RECT sline = { w->rc_splitter.left, w->rc_splitter.top, w->rc_splitter.left + 1, w->rc_splitter.bottom };
-                mp_fill_rect(hdc, &sline, g_app.pal.line);
-            }
-            if (!IsRectEmpty(&w->rc_calc_reserve)) {
-                mp_fill_rect(hdc, &w->rc_calc_reserve, g_app.pal.surface_subtle);
-                RECT lline = { w->rc_calc_reserve.left, w->rc_calc_reserve.top,
-                               w->rc_calc_reserve.left + 1, w->rc_calc_reserve.bottom };
-                mp_fill_rect(hdc, &lline, g_app.pal.line);
-            }
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -3044,50 +3682,6 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
             }
             return 0;
-        case WM_LBUTTONDOWN: {
-            if (w && !IsRectEmpty(&w->rc_splitter)) {
-                POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
-                if (PtInRect(&w->rc_splitter, pt)) {
-                    w->dragging_splitter = true;
-                    SetCapture(hwnd);
-                    return 0;
-                }
-            }
-            break;
-        }
-        case WM_MOUSEMOVE: {
-            if (w && w->dragging_splitter) {
-                RECT cr;
-                GetClientRect(hwnd, &cr);
-                int mx = (short)LOWORD(lParam);
-                int px_w = cr.right - mx;
-                int w96 = MulDiv(px_w, 96, (int)(w->dpi ? w->dpi : 96));
-                if (w96 < 240) w96 = 240;
-                if (w96 > 640) w96 = 640;
-                w->sidebar_w96 = w96;
-                mp_window_layout(w);
-                return 0;
-            }
-            break;
-        }
-        case WM_LBUTTONUP:
-            if (w && w->dragging_splitter) {
-                w->dragging_splitter = false;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                return 0;
-            }
-            break;
-        case WM_SETCURSOR:
-            if (w && LOWORD(lParam) == HTCLIENT && !IsRectEmpty(&w->rc_splitter)) {
-                POINT pt;
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd, &pt);
-                if (PtInRect(&w->rc_splitter, pt)) {
-                    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
-                    return TRUE;
-                }
-            }
-            break;
         case WM_CLOSE: {
             if (!w) break;
             /* Never destroy a window while a modal dialog owns it (unless full app exit) */
@@ -3184,12 +3778,13 @@ static bool register_all_classes(HINSTANCE hinst) {
     wc.lpszClassName = MP_MAIN_CLASS;
     if (!RegisterClassExW(&wc)) return false;
 
-    static const struct { const wchar_t *name; WNDPROC proc; } SUBS[] = {
-        { MP_TOOLBAR_CLASS, toolbar_wndproc },
-        { MP_STATUS_CLASS,  status_wndproc },
-        { MP_TAB_CLASS,     ribbon_tab_wndproc },
-        { MP_BANNER_CLASS,  banner_wndproc },
-        { MP_TOAST_CLASS,   toast_wndproc },
+    static const struct { const wchar_t *name; WNDPROC proc; LPCWSTR cursor; } SUBS[] = {
+        { MP_TOOLBAR_CLASS,  toolbar_wndproc,    (LPCWSTR)IDC_ARROW  },
+        { MP_STATUS_CLASS,   status_wndproc,     (LPCWSTR)IDC_ARROW  },
+        { MP_TAB_CLASS,      ribbon_tab_wndproc, (LPCWSTR)IDC_HAND   },
+        { MP_SPLITTER_CLASS, splitter_wndproc,   (LPCWSTR)IDC_SIZEWE },
+        { MP_BANNER_CLASS,   banner_wndproc,     (LPCWSTR)IDC_ARROW  },
+        { MP_TOAST_CLASS,    toast_wndproc,      (LPCWSTR)IDC_ARROW  },
     };
     for (size_t i = 0; i < sizeof(SUBS) / sizeof(SUBS[0]); i++) {
         WNDCLASSEXW sc;
@@ -3198,7 +3793,7 @@ static bool register_all_classes(HINSTANCE hinst) {
         sc.style         = CS_HREDRAW | CS_VREDRAW;
         sc.lpfnWndProc   = SUBS[i].proc;
         sc.hInstance     = hinst;
-        sc.hCursor       = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        sc.hCursor       = LoadCursorW(NULL, SUBS[i].cursor);
         sc.lpszClassName = SUBS[i].name;
         if (!RegisterClassExW(&sc)) return false;
     }
