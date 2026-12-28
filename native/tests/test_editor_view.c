@@ -17,6 +17,8 @@ typedef struct {
     char last_live_click_id[64];
     int  link_click_count;
     char last_link_href[128];
+    int  toast_count;
+    char last_toast[128];
 } TestCbState;
 
 static void cb_on_change(void *ud) { ((TestCbState *)ud)->change_count++; }
@@ -38,6 +40,11 @@ static void cb_on_link_clicked(void *ud, const char *href) {
     TestCbState *st = (TestCbState *)ud;
     st->link_click_count++;
     strncpy(st->last_link_href, href ? href : "", sizeof(st->last_link_href) - 1);
+}
+static void cb_on_toast(void *ud, const char *msg) {
+    TestCbState *st = (TestCbState *)ud;
+    st->toast_count++;
+    strncpy(st->last_toast, msg ? msg : "", sizeof(st->last_toast) - 1);
 }
 
 static HWND create_test_host(HINSTANCE hinst) {
@@ -365,13 +372,225 @@ static void test_find_highlights_and_replace(MpEditorView *ed) {
     force_paint(mp_editor_hwnd(ed));
 }
 
+static void type_ascii(HWND hwnd, const char *s) {
+    for (size_t i = 0; s[i]; i++) {
+        SendMessageW(hwnd, WM_CHAR, (WPARAM)(unsigned char)s[i], 0);
+    }
+}
+
+static void test_markdown_input_rules_and_wysiwyg(MpEditorView *ed, TestCbState *cbs) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    MpEditorStatus st;
+    char *body = NULL;
+    size_t rfrom = 0, rto = 0;
+
+    /* 1. Typing '#' stays Paragraph; '# ' switches to H1; 'Hello' -> "# Hello" & STAYS H1! */
+    assert(mp_editor_set_body(ed, "", 0, MP_MODE_FORMATTED));
+    force_paint(hwnd); /* exercises empty-document "Start writing..." placeholder */
+
+    type_ascii(hwnd, "#");
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "#") == 0);
+    free(body);
+
+    type_ascii(hwnd, " ");
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+    mp_editor_get_selection_range(ed, &rfrom, &rto);
+    assert(rfrom == 2 && rto == 2);
+
+    type_ascii(hwnd, "Hello");
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# Hello") == 0);
+    free(body);
+
+    /* 2. Smart VK_BACK at start of "# Hello" removes "# " cleanly -> "Hello" (Paragraph)! */
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "Hello") == 0);
+    free(body);
+
+    /* Smart VK_BACK on bullet, ordered, task, blockquote prefixes */
+    assert(mp_editor_set_body(ed, "- item", 6, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "item") == 0);
+    free(body);
+
+    assert(mp_editor_set_body(ed, "- [ ] task", 10, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "task") == 0);
+    free(body);
+
+    assert(mp_editor_set_body(ed, "> quote", 7, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "quote") == 0);
+    free(body);
+
+    /* 3. Smart VK_RETURN on "- item" auto-continues "- "; VK_RETURN on empty "- " exits list! */
+    assert(mp_editor_set_body(ed, "- item", 6, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "- item\n- ") == 0);
+    free(body);
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "- item\n") == 0);
+    free(body);
+
+    /* Ordered list & task list auto-continue + empty blockquote exit */
+    assert(mp_editor_set_body(ed, "1. first", 8, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 8, 8, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "1. first\n2. ") == 0);
+    free(body);
+
+    assert(mp_editor_set_body(ed, "> ", 2, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "") == 0);
+    free(body);
+
+    /* Opening code fence ```c + Enter auto-inserts closing fence & places caret inside */
+    assert(mp_editor_set_body(ed, "", 0, MP_MODE_FORMATTED));
+    type_ascii(hwnd, "```c");
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "```c\n\n```") == 0);
+    free(body);
+    mp_editor_get_selection_range(ed, &rfrom, &rto);
+    assert(rfrom == 5 && rto == 5);
+    mp_editor_get_status(ed, &st);
+    assert(st.in_code_block == true);
+
+    /* List Tab indents by 2 spaces */
+    assert(mp_editor_set_body(ed, "- item", 6, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "  - item") == 0);
+    free(body);
+
+    /* 4. Clicking MP_FMT_H1 on an empty doc sets "# " with caret at 2 -> typing "Title" stays H1! */
+    assert(mp_editor_set_body(ed, "", 0, MP_MODE_FORMATTED));
+    mp_editor_format(ed, MP_FMT_H1);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# ") == 0);
+    free(body);
+    mp_editor_get_selection_range(ed, &rfrom, &rto);
+    assert(rfrom == 2 && rto == 2);
+    type_ascii(hwnd, "Title");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# Title") == 0);
+    free(body);
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+
+    /* Toggling MP_FMT_PARAGRAPH on empty "# " cleanly clears back to "" */
+    assert(mp_editor_set_body(ed, "# ", 2, MP_MODE_FORMATTED));
+    mp_editor_format(ed, MP_FMT_PARAGRAPH);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "") == 0);
+    free(body);
+
+    /* 5. Code block hover/caret copy button fires on_toast("Copied code") */
+    memset(cbs, 0, sizeof(*cbs));
+    const char *code_doc = "```c\nint x = 42;\n```";
+    assert(mp_editor_set_body(ed, code_doc, strlen(code_doc), MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false); /* caret inside code block -> shows overlay copy button */
+    force_paint(hwnd);
+    RECT crc;
+    GetClientRect(hwnd, &crc);
+    UINT dpi = mp_os_get_dpi(hwnd);
+    int pad_x = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(40, dpi);
+    int pad_y = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(24, dpi);
+    int box_right = crc.right - pad_x;
+    int box_top = pad_y + mp_os_scale(4, dpi);
+    int copy_x = box_right - mp_os_scale(8, dpi) - mp_os_scale(12, dpi);
+    int copy_y = box_top + mp_os_scale(8, dpi) + mp_os_scale(12, dpi);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(copy_x, copy_y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(copy_x, copy_y));
+    assert(cbs->toast_count == 1);
+    assert(strcmp(cbs->last_toast, "Copied code") == 0);
+}
+
+static void test_flush_left_margins_wide_window(MpEditorView *ed, const MpFonts *fonts) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    UINT dpi = mp_os_get_dpi(hwnd);
+    int body_lh = measure_test_body_lh(hwnd, fonts->body, dpi);
+
+    /* Resize to >= 1920px wide (and > 800dp at any DPI) to prove NO huge centered left margin! */
+    int wide_w = mp_os_scale(1920, dpi);
+    if (wide_w < 1920) wide_w = 1920;
+    MoveWindow(hwnd, 0, 0, wide_w, 700, FALSE);
+
+    assert(mp_editor_set_body(ed, "- [ ] Wide flush-left check", 27, MP_MODE_FORMATTED));
+    force_paint(hwnd);
+
+    /* pad_x MUST be 40dp (<= 48dp), NEVER centered at ~550dp! */
+    int pad_x_wide = mp_os_scale(40, dpi);
+    int pad_y_wide = mp_os_scale(24, dpi);
+    assert(pad_x_wide <= mp_os_scale(48, dpi));
+
+    /* Clicking old centered X (~550dp) MUST NOT toggle the checkbox */
+    int old_centered_x = mp_os_scale(550, dpi) + mp_os_scale(7, dpi);
+    int cb_y = pad_y_wide + body_lh / 2;
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(old_centered_x, cb_y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(old_centered_x, cb_y));
+    char *body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "- [ ] Wide flush-left check") == 0);
+    free(body);
+
+    /* Clicking flush-left at 40dp + checkbox offset MUST toggle the checkbox! */
+    int flush_cb_x = pad_x_wide + 2 + mp_os_scale(7, dpi);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(flush_cb_x, cb_y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(flush_cb_x, cb_y));
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "- [x] Wide flush-left check") == 0);
+    free(body);
+
+    /* Also verify narrow (<= 800dp) uses compact 22dp / 20dp margins */
+    int narrow_w = mp_os_scale(720, dpi);
+    MoveWindow(hwnd, 0, 0, narrow_w, 600, FALSE);
+    assert(mp_editor_set_body(ed, "- [ ] Narrow check", 18, MP_MODE_FORMATTED));
+    force_paint(hwnd);
+    int narrow_cb_x = mp_os_scale(22, dpi) + 2 + mp_os_scale(7, dpi);
+    int narrow_cb_y = mp_os_scale(20, dpi) + body_lh / 2;
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(narrow_cb_x, narrow_cb_y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(narrow_cb_x, narrow_cb_y));
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "- [x] Narrow check") == 0);
+    free(body);
+
+    /* Restore default test window size */
+    MoveWindow(hwnd, 0, 0, 820, 620, FALSE);
+}
+
 static void test_interactive_checkbox_zoom_wrap_and_unicode(MpEditorView *ed, const MpFonts *fonts,
                                                           TestCbState *cbs) {
     HWND hwnd = mp_editor_hwnd(ed);
     UINT dpi = mp_os_get_dpi(hwnd);
     int body_lh = measure_test_body_lh(hwnd, fonts->body, dpi);
-    int pad_x = mp_os_scale(28, dpi);
-    int pad_y = mp_os_scale(20, dpi);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int pad_x = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(40, dpi);
+    int pad_y = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(24, dpi);
     memset(cbs, 0, sizeof(*cbs));
 
     /* Word wrap toggle & Ctrl+Wheel zoom callback */
@@ -543,6 +762,7 @@ int main(void) {
     cbs.on_live_cell_edited = cb_on_live_edited;
     cbs.on_live_cell_clicked = cb_on_live_clicked;
     cbs.on_link_clicked     = cb_on_link_clicked;
+    cbs.on_toast            = cb_on_toast;
 
     MpEditorView *ed = mp_editor_create(host, hinst, &pal, &fonts, &cbs);
     assert(ed != NULL);
@@ -551,6 +771,8 @@ int main(void) {
     test_load_undo_guard_and_crlf_bom(ed);
     test_tabs_and_code_auto_indent(ed);
     test_format_commands(ed);
+    test_markdown_input_rules_and_wysiwyg(ed, &cbs_state);
+    test_flush_left_margins_wide_window(ed, &fonts);
     test_live_links_and_callbacks(ed, &cbs_state);
     test_find_highlights_and_replace(ed);
     test_interactive_checkbox_zoom_wrap_and_unicode(ed, &fonts, &cbs_state);
