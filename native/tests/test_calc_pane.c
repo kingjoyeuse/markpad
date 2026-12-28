@@ -85,7 +85,60 @@ static void send_click(HWND hwnd, int x, int y) {
     SendMessageW(hwnd, WM_LBUTTONUP, 0, lp);
 }
 
+/* Helper matching Electron 5x4 keypad & bottom insert geometry for any DPI */
+static void calc_layout_probe(HWND pane, bool has_vars, int row, int col,
+                              int *out_kx, int *out_ky, int *out_ins_y) {
+    RECT prc;
+    GetClientRect(pane, &prc);
+    int w = prc.right - prc.left;
+    int h = prc.bottom - prc.top;
+    UINT dpi = mp_os_get_dpi(pane);
+    bool compact = (h < mp_os_scale(220, dpi));
+
+    int margin_x = mp_os_scale(12, dpi);
+    int left = margin_x;
+    int right = w - margin_x;
+    int pad_top  = mp_os_scale(compact ? 3 : 9, dpi);
+    int expr_h   = mp_os_scale(compact ? 22 : 29, dpi);
+    int top_gap  = mp_os_scale(compact ? 1 : 4, dpi);
+    int res_h    = compact ? mp_os_scale(24, dpi) : mp_os_scale(has_vars ? 36 : 42, dpi);
+    int err_h    = compact ? 0 : mp_os_scale(2, dpi);
+    int chip_h   = has_vars ? mp_os_scale(compact ? 18 : 20, dpi) : 0;
+    int chip_gap = has_vars ? mp_os_scale(compact ? 2 : 4, dpi) : 0;
+    int kp_gap   = mp_os_scale(compact ? 2 : 3, dpi);
+    int kp_top_g = mp_os_scale(compact ? 1 : 3, dpi);
+    int ins_h    = mp_os_scale(compact ? 21 : 30, dpi);
+    int ins_gap  = mp_os_scale(compact ? 2 : 6, dpi);
+    int pad_bot  = mp_os_scale(compact ? 3 : 8, dpi);
+
+    int y = pad_top + expr_h + top_gap + res_h + err_h + (has_vars ? (chip_h + chip_gap) : 0);
+    int kp_top = y + (has_vars ? 0 : kp_top_g);
+    int ins_top = h - pad_bot - ins_h;
+    int kp_avail_h = (ins_top - ins_gap) - kp_top;
+    int cell_w = ((right - left) - kp_gap * 3) / 4;
+    int cell_h = (kp_avail_h - kp_gap * 4) / 5;
+    int target_row_h = compact ? mp_os_scale(20, dpi) : mp_os_scale(has_vars ? 24 : 26, dpi);
+    if (cell_h > target_row_h) cell_h = target_row_h;
+
+    if (out_kx) *out_kx = left + col * (cell_w + kp_gap) + cell_w / 2;
+    if (out_ky) *out_ky = kp_top + row * (cell_h + kp_gap) + cell_h / 2;
+    if (out_ins_y) {
+        int kp_used_bot = kp_top + 5 * cell_h + 4 * kp_gap;
+        int nat_ins = kp_used_bot + ins_gap;
+        if (nat_ins + ins_h <= h - pad_bot) ins_top = nat_ins;
+        *out_ins_y = ins_top + ins_h / 2;
+    }
+}
+
+static void calc_keypad_cell_center(HWND pane, bool has_vars, int row, int col, int *out_x, int *out_y) {
+    calc_layout_probe(pane, has_vars, row, col, out_x, out_y, NULL);
+}
+
 static void test_receive_and_eval_inline(MpCalcPane *cp, CalcTestCbState *st) {
+    HWND edit = find_calc_edit(cp);
+    /* Expression input must be right-aligned (ES_RIGHT) like Electron */
+    assert((GetWindowLongPtrW(edit, GWL_STYLE) & ES_RIGHT) != 0);
+
     memset(st, 0, sizeof(*st));
     mp_calc_pane_receive(cp, "2 + 3 * 4");
     assert(mp_calc_pane_insert_result(cp));
@@ -115,7 +168,8 @@ static void test_receive_and_eval_inline(MpCalcPane *cp, CalcTestCbState *st) {
 static void test_variables_chips_and_units(MpCalcPane *cp, CalcTestCbState *st) {
     HWND pane = mp_calc_pane_hwnd(cp);
     HWND edit = find_calc_edit(cp);
-    MoveWindow(pane, 0, 0, 300, 340, TRUE);
+    UINT dpi = mp_os_get_dpi(pane);
+    MoveWindow(pane, 0, 0, mp_os_scale(300, dpi), mp_os_scale(300, dpi), TRUE);
     ShowWindow(pane, SW_SHOWNOACTIVATE);
 
     memset(st, 0, sizeof(*st));
@@ -136,13 +190,11 @@ static void test_variables_chips_and_units(MpCalcPane *cp, CalcTestCbState *st) 
     assert(mp_calc_pane_eval_inline(cp, "price * tax", out, sizeof(out)));
     assert(strcmp(out, " = 3.996") == 0);
 
-    /* Paint chips and verify clicking chip strip inserts a variable name */
+    /* Paint chips and verify clicking chip strip inserts "ans" (no header above expr!) */
     force_paint(pane);
     set_edit_utf8(edit, "");
-    UINT dpi = mp_os_get_dpi(pane);
-    /* Chips strip sits below header + expr + result: click near left of chip strip */
-    int chip_y = mp_os_scale(7 + 22 + 6 + 28 + 6 + 36 + 6 + 11, dpi);
-    int chip_x = mp_os_scale(10 + 18, dpi);
+    int chip_y = mp_os_scale(9 + 29 + 4 + 36 + 2 + 10, dpi);
+    int chip_x = mp_os_scale(12 + 20, dpi);
     send_click(pane, chip_x, chip_y);
     char buf[128];
     get_edit_utf8(edit, buf, sizeof(buf));
@@ -160,13 +212,84 @@ static void test_variables_chips_and_units(MpCalcPane *cp, CalcTestCbState *st) 
     assert(strcmp(st->last_inserted, "22.2222222222222 c") == 0);
 }
 
+static void test_electron_keypad_and_bottom_insert(MpCalcPane *cp, CalcTestCbState *st) {
+    HWND pane = mp_calc_pane_hwnd(cp);
+    HWND edit = find_calc_edit(cp);
+    UINT dpi = mp_os_get_dpi(pane);
+    MoveWindow(pane, 0, 0, mp_os_scale(300, dpi), mp_os_scale(300, dpi), TRUE);
+    ShowWindow(pane, SW_SHOWNOACTIVATE);
+    force_paint(pane);
+
+    /* Note: cp already has variables from previous tests, so has_vars = true */
+    int kx = 0, ky = 0;
+    char buf[128];
+
+    /* 1. Click C (Row 0, Col 0) -> clears entry and committed state */
+    calc_keypad_cell_center(pane, true, 0, 0, &kx, &ky);
+    send_click(pane, kx, ky);
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(buf[0] == '\0');
+    assert(!mp_calc_pane_insert_result(cp));
+
+    /* 2. Click digits 5, 0, %, ×, 2, 0, 0, = -> evaluates 50% * 200 = 100 */
+    calc_keypad_cell_center(pane, true, 2, 1, &kx, &ky); send_click(pane, kx, ky); /* 5 */
+    calc_keypad_cell_center(pane, true, 4, 1, &kx, &ky); send_click(pane, kx, ky); /* 0 */
+    calc_keypad_cell_center(pane, true, 0, 1, &kx, &ky); send_click(pane, kx, ky); /* % */
+    calc_keypad_cell_center(pane, true, 1, 3, &kx, &ky); send_click(pane, kx, ky); /* × */
+    calc_keypad_cell_center(pane, true, 3, 1, &kx, &ky); send_click(pane, kx, ky); /* 2 */
+    calc_keypad_cell_center(pane, true, 4, 1, &kx, &ky); send_click(pane, kx, ky); /* 0 */
+    calc_keypad_cell_center(pane, true, 4, 1, &kx, &ky); send_click(pane, kx, ky); /* 0 */
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(strcmp(buf, "50%*200") == 0);
+
+    calc_keypad_cell_center(pane, true, 4, 3, &kx, &ky); send_click(pane, kx, ky); /* = */
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_insert_result(cp));
+    assert(strcmp(st->last_inserted, "100") == 0);
+
+    /* 3. Backspace ⌫ (Row 0, Col 2): type 1234 -> click ⌫ -> 123 */
+    set_edit_utf8(edit, "1234");
+    SendMessageW(edit, EM_SETSEL, 4, 4);
+    calc_keypad_cell_center(pane, true, 0, 2, &kx, &ky);
+    send_click(pane, kx, ky);
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(strcmp(buf, "123") == 0);
+
+    /* 4. ± Negation (Row 4, Col 0): 123 -> -(123) -> -123, toggle back -> 123 */
+    calc_keypad_cell_center(pane, true, 4, 0, &kx, &ky);
+    send_click(pane, kx, ky);
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(strcmp(buf, "-(123)") == 0);
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_insert_result(cp));
+    assert(strcmp(st->last_inserted, "-123") == 0);
+
+    /* Toggle ± again -> unwraps back to "123" */
+    calc_keypad_cell_center(pane, true, 4, 0, &kx, &ky);
+    send_click(pane, kx, ky);
+    get_edit_utf8(edit, buf, sizeof(buf));
+    assert(strcmp(buf, "123") == 0);
+    memset(st, 0, sizeof(*st));
+    assert(mp_calc_pane_insert_result(cp));
+    assert(strcmp(st->last_inserted, "123") == 0);
+
+    /* 5. Full-width bottom Insert button (#calc-insert) hit-test */
+    int ins_y = 0;
+    calc_layout_probe(pane, true, 0, 0, NULL, NULL, &ins_y);
+    int ins_x = mp_os_scale(150, dpi);
+    memset(st, 0, sizeof(*st));
+    send_click(pane, ins_x, ins_y);
+    assert(st->insert_count == 1);
+    assert(strcmp(st->last_inserted, "123") == 0);
+}
+
 static void test_history_and_enter_vs_numpad_enter(MpCalcPane *cp, CalcTestCbState *st) {
+    HWND pane = mp_calc_pane_hwnd(cp);
     HWND edit = find_calc_edit(cp);
 
     /* Commit two distinct expressions using main Enter (lParam == 0) */
     memset(st, 0, sizeof(*st));
     set_edit_utf8(edit, "11 + 1");
-    /* Live preview should NOT have polluted ans or fired insert */
     assert(st->insert_count == 0);
     SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
     assert(st->insert_count == 0); /* Main Enter commits only, does NOT insert! */
@@ -212,29 +335,26 @@ static void test_history_and_enter_vs_numpad_enter(MpCalcPane *cp, CalcTestCbSta
     SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(st->focus_editor_count == prev_focus + 1);
 
-    /* Clicking result readout bar copies result and fires "Copied result" toast */
-    HWND pane = mp_calc_pane_hwnd(cp);
-    MoveWindow(pane, 0, 0, 300, 340, TRUE);
-    force_paint(pane);
+    /* Clicking copy icon button (left of result row) AND clicking result text both copy & toast */
     UINT dpi = mp_os_get_dpi(pane);
-    int res_x = mp_os_scale(10 + 40, dpi);
-    int res_y = mp_os_scale(7 + 22 + 6 + 28 + 6 + 18, dpi);
+    MoveWindow(pane, 0, 0, mp_os_scale(300, dpi), mp_os_scale(300, dpi), TRUE);
+    force_paint(pane);
+    int row_y = mp_os_scale(9 + 29 + 4 + 18, dpi);
+
     st->toast_count = 0;
     st->last_toast[0] = '\0';
-    send_click(pane, res_x, res_y);
+    send_click(pane, mp_os_scale(10 + 12, dpi), row_y); /* left copy icon button */
     assert(st->toast_count == 1);
     assert(strcmp(st->last_toast, "Copied result") == 0);
 
-    /* Clicking header Clear resets committed state and clears variables */
-    int clr_x = 300 - mp_os_scale(10 + 18, dpi);
-    int clr_y = mp_os_scale(7 + 11, dpi);
-    send_click(pane, clr_x, clr_y);
-    get_edit_utf8(edit, buf, sizeof(buf));
-    assert(buf[0] == '\0');
-    assert(!mp_calc_pane_insert_result(cp));
+    st->toast_count = 0;
+    st->last_toast[0] = '\0';
+    send_click(pane, mp_os_scale(240, dpi), row_y); /* right big result readout */
+    assert(st->toast_count == 1);
+    assert(strcmp(st->last_toast, "Copied result") == 0);
 }
 
-static void test_theme_and_compact_layout(MpCalcPane *cp) {
+static void test_theme_and_compact_layout(MpCalcPane *cp, CalcTestCbState *st) {
     HWND pane = mp_calc_pane_hwnd(cp);
     HWND edit = find_calc_edit(cp);
 
@@ -250,6 +370,28 @@ static void test_theme_and_compact_layout(MpCalcPane *cp) {
     force_paint(pane);
     mp_calc_pane_set_theme(cp, &dark, &fonts);
     force_paint(pane);
+
+    /* Compact 280x170 dp card (matching 600x420 @ 150% DPI screenshot 05): keypad & bottom insert stay visible! */
+    UINT dpi = mp_os_get_dpi(pane);
+    mp_calc_pane_receive(cp, "7 + 8");
+    int cw = mp_os_scale(280, dpi);
+    int ch = mp_os_scale(170, dpi);
+    MoveWindow(pane, 0, 0, cw, ch, TRUE);
+    force_paint(pane);
+
+    /* Verify keypad key '9' (Row 1, Col 2) is visible & clickable at 170dp compact height */
+    int kx = 0, ky = 0, ins_y = 0;
+    calc_layout_probe(pane, true, 1, 2, &kx, &ky, &ins_y);
+    send_click(pane, kx, ky);
+    char cbuf[64];
+    get_edit_utf8(edit, cbuf, sizeof(cbuf));
+    assert(strcmp(cbuf, "9") == 0);
+
+    /* Verify bottom insert button works at 170dp compact height */
+    memset(st, 0, sizeof(*st));
+    send_click(pane, cw / 2, ins_y);
+    assert(st->insert_count == 1);
+    assert(strcmp(st->last_inserted, "9") == 0);
 
     /* Compact 240x140 layout: zero crash, EDIT strictly inside client rect (zero clipping) */
     mp_calc_pane_receive(cp, "tax = 0.08");
@@ -267,7 +409,7 @@ static void test_theme_and_compact_layout(MpCalcPane *cp) {
     assert((erc.right - erc.left) >= 40);
     assert((erc.bottom - erc.top) >= 10);
 
-    /* Also verify very narrow/short resize doesn't crash */
+    /* Extreme narrow/short & zero resize doesn't crash */
     MoveWindow(pane, 0, 0, 120, 80, TRUE);
     force_paint(pane);
     MoveWindow(pane, 0, 0, 0, 0, TRUE);
@@ -302,7 +444,7 @@ static void test_200_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
 
     for (int i = 0; i < 200; i++) {
         int w = (i % 4 == 0) ? 240 : (240 + (i % 5) * 35);
-        int h = (i % 4 == 0) ? 140 : (160 + (i % 6) * 38);
+        int h = (i % 4 == 0) ? 170 : (140 + (i % 6) * 38);
         MoveWindow(pane, 0, 0, w, h, TRUE);
         if (i % 5 == 0) {
             mp_calc_pane_set_theme(cp, (i % 10 == 0) ? pal_light : pal_dark, fonts);
@@ -350,13 +492,14 @@ int main(void) {
     assert(mp_calc_pane_register_class(hinst));
     MpCalcPane *cp = mp_calc_pane_create(host, hinst, &pal_dark, &fonts, &cbs);
     assert(cp != NULL);
-    MoveWindow(mp_calc_pane_hwnd(cp), 0, 0, 280, 320, TRUE);
+    MoveWindow(mp_calc_pane_hwnd(cp), 0, 0, 300, 320, TRUE);
     ShowWindow(mp_calc_pane_hwnd(cp), SW_SHOWNOACTIVATE);
 
     test_receive_and_eval_inline(cp, &cbs_state);
     test_variables_chips_and_units(cp, &cbs_state);
+    test_electron_keypad_and_bottom_insert(cp, &cbs_state);
     test_history_and_enter_vs_numpad_enter(cp, &cbs_state);
-    test_theme_and_compact_layout(cp);
+    test_theme_and_compact_layout(cp, &cbs_state);
 
     mp_calc_pane_destroy(cp);
 
