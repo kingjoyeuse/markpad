@@ -19,6 +19,9 @@ typedef struct {
     char last_link_href[128];
     int  toast_count;
     char last_toast[128];
+    int  send_calc_count;
+    int  eval_inline_count;
+    int  send_sheet_count;
 } TestCbState;
 
 static void cb_on_change(void *ud) { ((TestCbState *)ud)->change_count++; }
@@ -46,6 +49,9 @@ static void cb_on_toast(void *ud, const char *msg) {
     st->toast_count++;
     strncpy(st->last_toast, msg ? msg : "", sizeof(st->last_toast) - 1);
 }
+static void cb_on_send_calc(void *ud) { ((TestCbState *)ud)->send_calc_count++; }
+static void cb_on_eval_inline(void *ud) { ((TestCbState *)ud)->eval_inline_count++; }
+static void cb_on_send_sheet(void *ud) { ((TestCbState *)ud)->send_sheet_count++; }
 
 static HWND create_test_host(HINSTANCE hinst) {
     static bool reg = false;
@@ -674,6 +680,360 @@ static void test_large_file_virtualization(MpEditorView *ed) {
     mp_buf_free(&big);
 }
 
+/* Captures hwnd via PrintWindow into a 32-bit DIB and returns the leftmost X
+ * pixel matching `target_color` within [y0..y1), or -1 if not found. */
+static int find_color_x_in_window(HWND hwnd, COLORREF target_color, int y0, int y1) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return -1;
+    if (y0 < 0) y0 = 0;
+    if (y1 > h) y1 = h;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h; /* top-down */
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HDC scr = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(scr);
+    HBITMAP dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HGDIOBJ old = SelectObject(mem, dib);
+
+    PrintWindow(hwnd, mem, PW_CLIENTONLY);
+
+    int found_x = -1;
+    if (bits) {
+        const uint32_t *px = (const uint32_t *)bits;
+        BYTE tr = GetRValue(target_color);
+        BYTE tg = GetGValue(target_color);
+        BYTE tb = GetBValue(target_color);
+        for (int x = 0; x < w && found_x < 0; x++) {
+            int col_hits = 0;
+            for (int y = y0; y < y1; y++) {
+                uint32_t p = px[(size_t)y * (size_t)w + (size_t)x];
+                BYTE pb = (BYTE)(p & 0xFFu);
+                BYTE pg = (BYTE)((p >> 8) & 0xFFu);
+                BYTE pr = (BYTE)((p >> 16) & 0xFFu);
+                if (pr == tr && pg == tg && pb == tb) col_hits++;
+            }
+            if (col_hits >= 4) found_x = x;
+        }
+    }
+
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(NULL, scr);
+    return found_x;
+}
+
+static void test_p0_1_heading_navigation_and_caret(MpEditorView *ed, const MpPalette *pal) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    MpEditorStatus st;
+    char *body = NULL;
+    size_t rf = 0, rt = 0;
+
+    /* 1. Type "# Hello", Enter, Up, 'X' -> MUST produce "# XHello" (stays H1!) */
+    assert(mp_editor_set_body(ed, "", 0, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    type_ascii(hwnd, "# Hello");
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_UP, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2); /* At 'H' (c_off), NEVER 0! */
+
+    int cx_after_up = find_color_x_in_window(hwnd, pal->accent, 0, 120);
+    assert(cx_after_up >= 0); /* Caret MUST be visible! */
+
+    type_ascii(hwnd, "X");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# XHello\n") == 0);
+    free(body);
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+
+    /* 2. VK_HOME on "# Hello": NEVER toggles back to 0 when already at c_off! */
+    assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 7, 7, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2);
+    /* Press Home AGAIN at c_off: MUST stay at 2! */
+    SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2);
+    assert(find_color_x_in_window(hwnd, pal->accent, 0, 120) >= 0);
+
+    /* 3. VK_LEFT / VK_DOWN / Ctrl+Left never step into hidden "# " prefix */
+    SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2);
+
+    assert(mp_editor_set_body(ed, "# First\n# Second", 16, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 10, 10, false); /* 'S' on line 1 (c_off = 10) */
+    SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 7 && rt == 7); /* End of "# First", NEVER inside "# " */
+
+    /* VK_DOWN from start of line 0 ("# First") to line 1 ("# Second") lands at c_off (10) */
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 10 && rt == 10);
+
+    /* Ctrl+Left on "# Hello World" and "- [ ]   Task" never lands inside hidden prefix */
+    {
+        BYTE orig_kb[256], ctrl_kb[256];
+        GetKeyboardState(orig_kb);
+        memcpy(ctrl_kb, orig_kb, sizeof(ctrl_kb));
+        ctrl_kb[VK_CONTROL] = 0x80;
+        SetKeyboardState(ctrl_kb);
+
+        assert(mp_editor_set_body(ed, "# Hello World", 13, MP_MODE_FORMATTED));
+        mp_editor_select_range(ed, 2, 2, false);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 2 && rt == 2); /* stays at c_off, NEVER 0 */
+
+        assert(mp_editor_set_body(ed, "- [ ]   Task", 12, MP_MODE_FORMATTED));
+        mp_editor_select_range(ed, 8, 8, false);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 6 && rt == 6); /* clamped to c_off = 6, NEVER inside "- [ ] " */
+
+        SetKeyboardState(orig_kb);
+    }
+
+    /* 4. Triple-click on "# Hello" selects [2..7] ("Hello"), NOT [0..7] */
+    assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    force_paint(hwnd);
+    UINT dpi = mp_os_get_dpi(hwnd);
+    int tx = mp_os_scale(40, dpi) + mp_os_scale(10, dpi);
+    int ty = mp_os_scale(24, dpi) + mp_os_scale(14, dpi);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(tx, ty));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty));
+    SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(tx, ty));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty));
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(tx, ty));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty));
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 7);
+    type_ascii(hwnd, "World");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# World") == 0);
+    free(body);
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+
+    /* 5. Delete-join from blank line above "# Hello" clamps caret >= c_off */
+    assert(mp_editor_set_body(ed, "\n# Hello", 8, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 0, 0, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2);
+    type_ascii(hwnd, "Y");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# YHello") == 0);
+    free(body);
+
+    /* 6. Defensive paint clamp: even if caret is forced to 0 on "# Hello", caret STILL renders! */
+    assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 0, 0, false);
+    assert(find_color_x_in_window(hwnd, pal->accent, 0, 120) >= 0);
+
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+}
+
+static void test_p1_2_inline_delimiters_and_combined_marks(MpEditorView *ed, const MpPalette *pal) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    char *body = NULL;
+    size_t rf = 0, rt = 0;
+
+    /* 1. Caret inside opening/closing "**" on "Hello **world**!" NEVER teleports to EOL */
+    const char *doc = "Hello **world**!";
+    assert(mp_editor_set_body(ed, doc, strlen(doc), MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+
+    mp_editor_select_range(ed, 6, 6, false);
+    int cx6 = find_color_x_in_window(hwnd, pal->accent, 0, 100);
+    mp_editor_select_range(ed, 7, 7, false);
+    int cx7 = find_color_x_in_window(hwnd, pal->accent, 0, 100);
+    mp_editor_select_range(ed, 8, 8, false);
+    int cx8 = find_color_x_in_window(hwnd, pal->accent, 0, 100);
+    mp_editor_select_range(ed, 16, 16, false);
+    int cx_eol = find_color_x_in_window(hwnd, pal->accent, 0, 100);
+    assert(cx6 >= 0 && cx7 >= 0 && cx8 >= 0 && cx_eol > cx6 + 20);
+    assert(abs(cx7 - cx6) <= 2);
+    assert(abs(cx8 - cx6) <= 2);
+
+    /* 2. VK_RIGHT / VK_LEFT skip hidden "**" cleanly (1 visual char per keypress) */
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RIGHT, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 9 && rt == 9); /* skipped "**" + stepped over 'w' */
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 8 && rt == 8); /* before 'w' */
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 5 && rt == 5); /* skipped "**" + stepped before ' ' */
+
+    /* 3. Single-char VK_BACK after closing "**" deletes 'd' -> "Hello **worl**!", NEVER "**world*!" */
+    mp_editor_select_range(ed, 15, 15, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "Hello **worl**!") == 0);
+    free(body);
+
+    /* 4. Empty wrapper cleanup when last visible char is deleted */
+    assert(mp_editor_set_body(ed, "Hello **a**!", 12, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 11, 11, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "Hello !") == 0);
+    free(body);
+
+    assert(mp_editor_set_body(ed, "Hello <u>a</u>!", 15, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 14, 14, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "Hello !") == 0);
+    free(body);
+
+    assert(mp_editor_set_body(ed, "Hello ~~a~~!", 12, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "Hello !") == 0);
+    free(body);
+
+    /* Guard: deleting space between adjacent "**a** **b**" MUST NOT corrupt adjacent "**" */
+    assert(mp_editor_set_body(ed, "**a** **b**", 11, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 6, 6, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "**a****b**") == 0);
+    free(body);
+
+    /* 5. Bold link & heading underline/strike paint cleanly without dropping marks */
+    const char *combo = "# <u>Head</u> ~~Del~~\n[**bold**](https://example.com)";
+    assert(mp_editor_set_body(ed, combo, strlen(combo), MP_MODE_FORMATTED));
+    force_paint(hwnd);
+    /* Bold link renders in accent color (verify accent pixels exist on line 2) */
+    assert(find_color_x_in_window(hwnd, pal->accent, 20, 200) >= 0);
+
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+}
+
+static void test_p1_3_heading_enter_at_start(MpEditorView *ed) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    MpEditorStatus st;
+    char *body = NULL;
+    size_t rf = 0, rt = 0;
+
+    assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_FORMATTED));
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 2 && rt == 2); /* visual start 'H' */
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "\n# Hello") == 0);
+    free(body);
+    mp_editor_get_selection_range(ed, &rf, &rt);
+    assert(rf == 3 && rt == 3); /* caret stays before 'H' on "# Hello" */
+    mp_editor_get_status(ed, &st);
+    assert(st.active_heading == 1);
+
+    /* Undo restores cleanly */
+    mp_editor_undo(ed);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "# Hello") == 0);
+    free(body);
+}
+
+static void test_p1_4_and_p1_5_formatted_find_and_status(MpEditorView *ed) {
+    MpFindOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    MpFindResult res;
+    MpEditorStatus st;
+
+    /* P1-4: Formatted Find searches visible text only */
+    const char *doc = "# **Launch** Notes\nTotal: [$100](#markpad-cell-rev1)";
+    assert(mp_editor_set_body(ed, doc, strlen(doc), MP_MODE_FORMATTED));
+
+    mp_find_result_init(&res);
+    assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+    assert(res.count == 1);
+    assert(res.items[0].start == 4 && res.items[0].end == 18); /* "Launch** Notes" */
+    mp_find_result_free(&res);
+
+    /* Hidden live-cell link URL MUST NOT match in Formatted mode! */
+    mp_find_result_init(&res);
+    assert(mp_editor_find_matches(ed, "markpad-cell", 12, &opts, &res));
+    assert(res.count == 0);
+    mp_find_result_free(&res);
+
+    /* Live-cell visible label DOES match and maps ONLY to the label bytes! */
+    mp_find_result_init(&res);
+    assert(mp_editor_find_matches(ed, "$100", 4, &opts, &res));
+    assert(res.count == 1);
+    assert(memcmp(doc + res.items[0].start, "$100", 4) == 0);
+    mp_find_result_free(&res);
+
+    /* In Raw mode, "markpad-cell" DOES match raw text */
+    assert(mp_editor_switch_mode(ed, MP_MODE_RAW));
+    mp_find_result_init(&res);
+    assert(mp_editor_find_matches(ed, "markpad-cell", 12, &opts, &res));
+    assert(res.count == 1);
+    mp_find_result_free(&res);
+
+    /* P1-5: "# Hello World" -> 11 chars / 2 words / Col 1 in Formatted; 13 / 3 / Col 3 in Raw */
+    assert(mp_editor_set_body(ed, "# Hello World", 13, MP_MODE_FORMATTED));
+    mp_editor_get_status(ed, &st);
+    assert(st.chars == 11);
+    assert(st.words == 2);
+    assert(st.lines == 1);
+    assert(st.caret_line == 1);
+    assert(st.caret_col == 1);
+
+    assert(mp_editor_switch_mode(ed, MP_MODE_RAW));
+    mp_editor_get_status(ed, &st);
+    assert(st.chars == 13);
+    assert(st.words == 3);
+    assert(st.caret_col == 3);
+
+    assert(mp_editor_switch_mode(ed, MP_MODE_FORMATTED));
+    mp_editor_get_status(ed, &st);
+    assert(st.chars == 11);
+    assert(st.words == 2);
+    assert(st.caret_col == 1);
+
+    /* Inline delimiters excluded from visible status & column */
+    assert(mp_editor_set_body(ed, "Hello **world**!", 16, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 9, 9, false); /* after 'w' */
+    mp_editor_get_status(ed, &st);
+    assert(st.chars == 12);
+    assert(st.words == 2);
+    assert(st.caret_col == 8);
+}
+
 static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
                                         const MpPalette *pal, const MpFonts *fonts) {
     const char *rich =
@@ -710,7 +1070,8 @@ static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
     MoveWindow(hwnd, 0, 0, 640, 480, FALSE);
     mp_editor_switch_mode(ed, MP_MODE_FORMATTED);
     force_paint(hwnd);
-    DWORD gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD gdi_before  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD user_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
 
     for (int i = 0; i < 500; i++) {
         int w = 520 + (i % 7) * 40;
@@ -726,11 +1087,15 @@ static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
     MoveWindow(hwnd, 0, 0, 640, 480, FALSE);
     mp_editor_switch_mode(ed, MP_MODE_FORMATTED);
     force_paint(hwnd);
-    DWORD gdi_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-    printf("  [GDI] 500-iter paint/resize/mode-switch: before=%lu after=%lu delta=%ld\n",
+    DWORD gdi_after  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD user_after = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    printf("  [GDI/USER] 500-iter paint/resize/mode-switch: GDI %lu->%lu (delta=%ld), USER %lu->%lu (delta=%ld)\n",
            (unsigned long)gdi_before, (unsigned long)gdi_after,
-           (long)((int)gdi_after - (int)gdi_before));
+           (long)((int)gdi_after - (int)gdi_before),
+           (unsigned long)user_before, (unsigned long)user_after,
+           (long)((int)user_after - (int)user_before));
     assert(gdi_after == gdi_before);
+    assert(user_after == user_before);
 
     mp_editor_destroy(ed);
     DWORD gdi_post_destroy = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
@@ -763,6 +1128,9 @@ int main(void) {
     cbs.on_live_cell_clicked = cb_on_live_clicked;
     cbs.on_link_clicked     = cb_on_link_clicked;
     cbs.on_toast            = cb_on_toast;
+    cbs.on_send_to_calc     = cb_on_send_calc;
+    cbs.on_eval_inline      = cb_on_eval_inline;
+    cbs.on_send_to_sheet    = cb_on_send_sheet;
 
     MpEditorView *ed = mp_editor_create(host, hinst, &pal, &fonts, &cbs);
     assert(ed != NULL);
@@ -772,6 +1140,10 @@ int main(void) {
     test_tabs_and_code_auto_indent(ed);
     test_format_commands(ed);
     test_markdown_input_rules_and_wysiwyg(ed, &cbs_state);
+    test_p0_1_heading_navigation_and_caret(ed, &pal);
+    test_p1_2_inline_delimiters_and_combined_marks(ed, &pal);
+    test_p1_3_heading_enter_at_start(ed);
+    test_p1_4_and_p1_5_formatted_find_and_status(ed);
     test_flush_left_margins_wide_window(ed, &fonts);
     test_live_links_and_callbacks(ed, &cbs_state);
     test_find_highlights_and_replace(ed);
