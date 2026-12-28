@@ -105,6 +105,7 @@ typedef enum {
     MP_HIT_GHOST_COL,
     MP_HIT_TABLE_CELL,
     MP_HIT_CODE_COPY,
+    MP_HIT_CODE_LANG,
     MP_HIT_CODE_BOX
 } MpHitKind;
 
@@ -156,8 +157,9 @@ struct MpEditorView {
     size_t            line_count;
     size_t            line_cap;
 
-    /* Cached text stats keyed by edit_gen */
+    /* Cached text stats keyed by (edit_gen, mode) */
     uint64_t          stats_gen;
+    MpEditorMode      stats_mode;
     MpTextStats       cached_stats;
 
     /* Mode & view options */
@@ -173,6 +175,7 @@ struct MpEditorView {
     int               raw_line_h;
     int               raw_char_w;
     int               body_line_h;
+    int               body_space_w;
 
     /* Selection & remembered caret (LF byte offsets, preserved while unfocused!) */
     size_t            anchor;
@@ -188,6 +191,7 @@ struct MpEditorView {
     bool              has_hover_code_block;
     size_t            hover_code_block_idx;
     bool              hover_code_copy;
+    bool              hover_code_lang;
     DWORD             last_click_tick;
     int               click_count;
     POINT             last_click_pt;
@@ -257,6 +261,7 @@ static void editor_ensure_caret_visible(MpEditorView *ed, bool center);
 static void editor_invalidate(MpEditorView *ed);
 static void editor_free_backbuffer(MpEditorView *ed);
 static void editor_copy_utf8_to_clipboard(MpEditorView *ed, const char *utf8, size_t len);
+static size_t editor_line_content_offset(const MpEditorView *ed, size_t line);
 static bool find_enclosing_code_body(const MpEditorView *ed, size_t pos,
                                      size_t *out_body_start, size_t *out_body_end,
                                      size_t *out_after_close);
@@ -1296,32 +1301,78 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
                 }
                 if (ok_rp) {
                     FLUSH_PLAIN(i);
-                    if (count < cap) {
-                        MpVisRun *r = &out[count++];
-                        memset(r, 0, sizeof(*r));
-                        r->src_start = base + lb;
-                        r->src_end   = base + rb;
-                        r->raw_start = base + i;
-                        r->raw_end   = base + rp + 1;
-                        r->kind      = is_img ? MP_SPAN_IMAGE : MP_SPAN_LINK;
-                        r->marks     = marks;
-                        r->href_start = base + rb + 2;
-                        r->href_end   = base + rp;
-                        while (r->href_start < r->href_end && full_text[r->href_start] == ' ') r->href_start++;
-                        while (r->href_end > r->href_start && full_text[r->href_end - 1] == ' ') r->href_end--;
-                        if (is_img) {
-                            r->uri_safe = mp_is_safe_image_uri(full_text + r->href_start,
-                                                               r->href_end - r->href_start);
+                    size_t href_s = base + rb + 2;
+                    size_t href_e = base + rp;
+                    while (href_s < href_e && full_text[href_s] == ' ') href_s++;
+                    while (href_e > href_s && full_text[href_e - 1] == ' ') href_e--;
+                    if (is_img) {
+                        if (count < cap) {
+                            MpVisRun *r = &out[count++];
+                            memset(r, 0, sizeof(*r));
+                            r->src_start  = base + lb;
+                            r->src_end    = base + rb;
+                            r->raw_start  = base + i;
+                            r->raw_end    = base + rp + 1;
+                            r->kind       = MP_SPAN_IMAGE;
+                            r->marks      = marks;
+                            r->href_start = href_s;
+                            r->href_end   = href_e;
+                            r->uri_safe   = mp_is_safe_image_uri(full_text + href_s, href_e - href_s);
+                        }
+                    } else {
+                        bool uri_ok = mp_is_allowed_link_uri(full_text + href_s, href_e - href_s);
+                        const char *idp = NULL;
+                        size_t idn = 0;
+                        bool is_live = mp_is_live_cell_link(full_text + href_s, href_e - href_s,
+                                                            &idp, &idn);
+                        if (is_live || rb == lb) {
+                            if (count < cap) {
+                                MpVisRun *r = &out[count++];
+                                memset(r, 0, sizeof(*r));
+                                r->src_start  = base + lb;
+                                r->src_end    = base + rb;
+                                r->raw_start  = base + i;
+                                r->raw_end    = base + rp + 1;
+                                r->kind       = MP_SPAN_LINK;
+                                r->marks      = marks;
+                                r->href_start = href_s;
+                                r->href_end   = href_e;
+                                r->uri_safe   = uri_ok;
+                                if (is_live) {
+                                    r->is_live_cell  = true;
+                                    r->live_id_start = (size_t)(idp - full_text);
+                                    r->live_id_end   = r->live_id_start + idn;
+                                }
+                            }
                         } else {
-                            r->uri_safe = mp_is_allowed_link_uri(full_text + r->href_start,
-                                                                 r->href_end - r->href_start);
-                            const char *idp = NULL;
-                            size_t idn = 0;
-                            if (mp_is_live_cell_link(full_text + r->href_start,
-                                                     r->href_end - r->href_start, &idp, &idn)) {
-                                r->is_live_cell  = true;
-                                r->live_id_start = (size_t)(idp - full_text);
-                                r->live_id_end   = r->live_id_start + idn;
+                            size_t before = count;
+                            size_t added = parse_vis_inlines(full_text, base + lb, rb - lb,
+                                                             marks, out + count, cap - count, depth + 1);
+                            if (added == 0) {
+                                if (count < cap) {
+                                    MpVisRun *r = &out[count++];
+                                    memset(r, 0, sizeof(*r));
+                                    r->src_start  = base + lb;
+                                    r->src_end    = base + rb;
+                                    r->raw_start  = base + i;
+                                    r->raw_end    = base + rp + 1;
+                                    r->kind       = MP_SPAN_LINK;
+                                    r->marks      = marks;
+                                    r->href_start = href_s;
+                                    r->href_end   = href_e;
+                                    r->uri_safe   = uri_ok;
+                                }
+                            } else {
+                                for (size_t k = 0; k < added; k++) {
+                                    MpVisRun *r = &out[before + k];
+                                    if (r->kind == MP_SPAN_TEXT) r->kind = MP_SPAN_LINK;
+                                    r->href_start = href_s;
+                                    r->href_end   = href_e;
+                                    r->uri_safe   = uri_ok;
+                                }
+                                out[before].raw_start = base + i;
+                                out[before + added - 1].raw_end = base + rp + 1;
+                                count += added;
                             }
                         }
                     }
@@ -1340,8 +1391,23 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
             }
             if (close != (size_t)-1) {
                 FLUSH_PLAIN(i);
-                count += parse_vis_inlines(full_text, base + i + 3, close - (i + 3),
-                                           marks | MP_MARK_UNDERLINE, out + count, cap - count, depth + 1);
+                size_t before = count;
+                size_t added = parse_vis_inlines(full_text, base + i + 3, close - (i + 3),
+                                                 marks | MP_MARK_UNDERLINE, out + count, cap - count, depth + 1);
+                if (added > 0) {
+                    out[before].raw_start = base + i;
+                    out[before + added - 1].raw_end = base + close + 4;
+                    count += added;
+                } else if (count < cap) {
+                    MpVisRun *r = &out[count++];
+                    memset(r, 0, sizeof(*r));
+                    r->src_start = base + i + 3;
+                    r->src_end   = base + i + 3;
+                    r->raw_start = base + i;
+                    r->raw_end   = base + close + 4;
+                    r->kind      = MP_SPAN_TEXT;
+                    r->marks     = marks | MP_MARK_UNDERLINE;
+                }
                 i = close + 4;
                 plain_start = i;
                 continue;
@@ -1356,8 +1422,14 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
             }
             if (close != (size_t)-1 && close > i + 2) {
                 FLUSH_PLAIN(i);
-                count += parse_vis_inlines(full_text, base + i + 2, close - (i + 2),
-                                           marks | MP_MARK_STRIKE, out + count, cap - count, depth + 1);
+                size_t before = count;
+                size_t added = parse_vis_inlines(full_text, base + i + 2, close - (i + 2),
+                                                 marks | MP_MARK_STRIKE, out + count, cap - count, depth + 1);
+                if (added > 0) {
+                    out[before].raw_start = base + i;
+                    out[before + added - 1].raw_end = base + close + 2;
+                    count += added;
+                }
                 i = close + 2;
                 plain_start = i;
                 continue;
@@ -1372,9 +1444,15 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
             }
             if (close != (size_t)-1 && close > i + 3) {
                 FLUSH_PLAIN(i);
-                count += parse_vis_inlines(full_text, base + i + 3, close - (i + 3),
-                                           marks | MP_MARK_BOLD | MP_MARK_ITALIC,
-                                           out + count, cap - count, depth + 1);
+                size_t before = count;
+                size_t added = parse_vis_inlines(full_text, base + i + 3, close - (i + 3),
+                                                 marks | MP_MARK_BOLD | MP_MARK_ITALIC,
+                                                 out + count, cap - count, depth + 1);
+                if (added > 0) {
+                    out[before].raw_start = base + i;
+                    out[before + added - 1].raw_end = base + close + 3;
+                    count += added;
+                }
                 i = close + 3;
                 plain_start = i;
                 continue;
@@ -1397,9 +1475,15 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
                 }
                 if (close != (size_t)-1) {
                     FLUSH_PLAIN(i);
-                    count += parse_vis_inlines(full_text, base + i + 2, close - (i + 2),
-                                               marks | MP_MARK_BOLD,
-                                               out + count, cap - count, depth + 1);
+                    size_t before = count;
+                    size_t added = parse_vis_inlines(full_text, base + i + 2, close - (i + 2),
+                                                     marks | MP_MARK_BOLD,
+                                                     out + count, cap - count, depth + 1);
+                    if (added > 0) {
+                        out[before].raw_start = base + i;
+                        out[before + added - 1].raw_end = base + close + 2;
+                        count += added;
+                    }
                     i = close + 2;
                     plain_start = i;
                     continue;
@@ -1424,9 +1508,15 @@ static size_t parse_vis_inlines(const char *full_text, size_t base, size_t len,
                 }
                 if (close != (size_t)-1) {
                     FLUSH_PLAIN(i);
-                    count += parse_vis_inlines(full_text, base + i + 1, close - (i + 1),
-                                               marks | MP_MARK_ITALIC,
-                                               out + count, cap - count, depth + 1);
+                    size_t before = count;
+                    size_t added = parse_vis_inlines(full_text, base + i + 1, close - (i + 1),
+                                                     marks | MP_MARK_ITALIC,
+                                                     out + count, cap - count, depth + 1);
+                    if (added > 0) {
+                        out[before].raw_start = base + i;
+                        out[before + added - 1].raw_end = base + close + 1;
+                        count += added;
+                    }
                     i = close + 1;
                     plain_start = i;
                     continue;
@@ -1666,6 +1756,12 @@ static void editor_refresh_metrics(MpEditorView *ed) {
     if (ed->raw_line_h < 14) ed->raw_line_h = 14;
     if (ed->body_line_h < 16) ed->body_line_h = 16;
     if (ed->raw_char_w < 5) ed->raw_char_w = 8;
+
+    HGDIOBJ old_f = SelectObject(hdc, ed->fonts->body);
+    SIZE sp_sz = { 0, 0 };
+    GetTextExtentPoint32W(hdc, L" ", 1, &sp_sz);
+    SelectObject(hdc, old_f);
+    ed->body_space_w = (sp_sz.cx > 0) ? sp_sz.cx : 4;
     ReleaseDC(ed->hwnd, hdc);
 }
 
@@ -2107,10 +2203,57 @@ static HFONT font_for_run(const MpFonts *f, int heading_level, const MpVisRun *r
     return f->body;
 }
 
-static void draw_dotted_underline(HDC hdc, int x1, int x2, int y, COLORREF color) {
-    for (int x = x1; x < x2; x += 2) {
-        RECT dot = { x, y, x + 1, y + 1 };
-        mp_fill_rect(hdc, &dot, color);
+static int measure_font_ascent(HDC hdc, HFONT font) {
+    HGDIOBJ old = SelectObject(hdc, font);
+    TEXTMETRICW tm;
+    memset(&tm, 0, sizeof(tm));
+    GetTextMetricsW(hdc, &tm);
+    SelectObject(hdc, old);
+    return (tm.tmAscent > 0) ? tm.tmAscent : 12;
+}
+
+static void draw_dotted_underline(HDC hdc, int x1, int x2, int y, UINT dpi, COLORREF color) {
+    int dot = mp_os_scale(1, dpi);
+    if (dot < 1) dot = 1;
+    int step = mp_os_scale(3, dpi);
+    if (step < 3) step = 3;
+    if (step <= dot) step = dot + 1;
+    for (int x = x1; x < x2; x += step) {
+        int xr = x + dot;
+        if (xr > x2) xr = x2;
+        RECT r = { x, y, xr, y + dot };
+        mp_fill_rect(hdc, &r, color);
+    }
+}
+
+static void draw_text_decorations(MpEditorView *ed, HDC hdc, HFONT rf, int x, int y,
+                                  int adv, int line_h, int heading_level,
+                                  const MpVisRun *r, COLORREF col) {
+    if (adv <= 0) return;
+    bool font_has_underline = (rf == ed->fonts->body_underline);
+    bool font_has_strike    = (rf == ed->fonts->body_strike);
+    bool want_underline = ((r->marks & MP_MARK_UNDERLINE) != 0) ||
+                          (r->kind == MP_SPAN_LINK && !r->is_live_cell);
+    bool want_strike    = ((r->marks & MP_MARK_STRIKE) != 0);
+    if ((!want_underline || font_has_underline) && (!want_strike || font_has_strike)) return;
+
+    int ascent = measure_font_ascent(hdc, rf);
+    int thick = (heading_level == 1 || heading_level == 2)
+                ? mp_os_scale(2, ed->dpi)
+                : mp_os_scale(1, ed->dpi);
+    if (thick < 1) thick = 1;
+
+    if (want_strike && !font_has_strike) {
+        int sy = y + 2 + (ascent * 62) / 100;
+        if (sy > y + line_h - thick) sy = y + line_h - thick;
+        RECT sr = { x, sy, x + adv, sy + thick };
+        mp_fill_rect(hdc, &sr, col);
+    }
+    if (want_underline && !font_has_underline) {
+        int uy = y + 2 + ascent + mp_os_scale(1, ed->dpi);
+        if (uy > y + line_h - thick) uy = y + line_h - thick;
+        RECT ur = { x, uy, x + adv, uy + thick };
+        mp_fill_rect(hdc, &ur, col);
     }
 }
 
@@ -2180,8 +2323,20 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
     size_t line_idx = (block_idx < ed->block_count) ? ed->blocks[block_idx].line_start : 0;
     int x = x_left;
     int y = y_top;
-    int tab_px = ed->raw_char_w * 8;
+    int tab_px = (ed->body_space_w > 0 ? ed->body_space_w : 4) * 8;
     bool caret_drawn = false;
+
+    /* Defensively clamp any caret stuck inside a hidden block prefix [b->src_start .. src_start)
+     * so the Formatted caret can NEVER vanish! */
+    size_t eff_caret = ed->caret;
+    if (ed->mode == MP_MODE_FORMATTED && block_idx < ed->block_count) {
+        const MpVisBlock *pb = &ed->blocks[block_idx];
+        if ((pb->kind == MP_VBLK_HEADING || pb->kind == MP_VBLK_BLOCKQUOTE ||
+             pb->kind == MP_VBLK_LIST_ITEM) &&
+            eff_caret >= pb->src_start && eff_caret < src_start) {
+            eff_caret = src_start;
+        }
+    }
 
     if (nruns == 0) {
         HFONT f = (heading_level == 1) ? ed->fonts->h1
@@ -2189,7 +2344,13 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
                 : (heading_level == 3) ? ed->fonts->h3
                 : (heading_level >= 4) ? ed->fonts->h4 : ed->fonts->body;
         push_painted_run(ed, line_idx, src_start, src_end, y, line_h, x, x + 1, tab_px, f);
-        paint_caret_if_in(ed, hdc, f, x, y, line_h, tab_px, src_start, src_end, true);
+        if (ed->focused && ed->caret_visible && !ed->ghost_active &&
+            eff_caret >= src_start && eff_caret <= src_end) {
+            int cw = mp_os_scale(2, ed->dpi);
+            if (cw < 1) cw = 1;
+            RECT crc = { x, y + 1, x + cw, y + line_h - 1 };
+            mp_fill_rect(hdc, &crc, ed->pal.accent);
+        }
         return y + line_h;
     }
 
@@ -2225,9 +2386,14 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
                           ed->pal.muted, label, lab_len, tab_px, NULL);
             push_painted_run(ed, line_idx, r->src_start, r->src_end, y, line_h,
                              box.left, box.right, tab_px, ed->fonts->ui_small);
-            if (!caret_drawn && ed->caret >= r->raw_start && ed->caret <= r->raw_end) {
-                paint_caret_if_in(ed, hdc, ed->fonts->ui_small, x + pad, y, line_h, tab_px,
-                                  ed->caret, ed->caret, true);
+            if (!caret_drawn && eff_caret >= r->raw_start && eff_caret <= r->raw_end) {
+                int cx = (eff_caret <= r->src_start) ? box.left : box.right;
+                if (ed->focused && ed->caret_visible && !ed->ghost_active) {
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { cx, y + 1, cx + cw, y + line_h - 1 };
+                    mp_fill_rect(hdc, &crc, ed->pal.accent);
+                }
                 caret_drawn = true;
             }
             x = box.right + mp_os_scale(4, ed->dpi);
@@ -2249,17 +2415,34 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
                                ed->pal.surface_subtle, ed->pal.line);
             paint_range_highlights(ed, hdc, rf, x + pad, y + 1, line_h - 4, tab_px,
                                    r->src_start, r->src_end);
-            usp_draw_utf8(hdc, rf, x + pad, y + ch_off + mp_os_scale(2, ed->dpi), clip_rc, ed->pal.text,
+            COLORREF code_col = (r->href_end > r->href_start) ? ed->pal.accent : ed->pal.text;
+            usp_draw_utf8(hdc, rf, x + pad, y + ch_off + mp_os_scale(2, ed->dpi), clip_rc, code_col,
                           ed->text + r->src_start, (size_t)rlen, tab_px, NULL);
+            draw_text_decorations(ed, hdc, rf, x + pad, y + ch_off, tw, line_h, heading_level, r, code_col);
             push_painted_run(ed, line_idx, r->src_start, r->src_end, y, line_h,
                              x + pad, x + pad + tw, tab_px, rf);
-            if (!caret_drawn && ed->caret >= r->raw_start && ed->caret <= r->raw_end) {
-                size_t clamped = (ed->caret < r->src_start) ? r->src_start
-                               : (ed->caret > r->src_end)   ? r->src_end : ed->caret;
+            if (r->href_end > r->href_start) {
+                MpHitbox hb;
+                memset(&hb, 0, sizeof(hb));
+                hb.kind        = MP_HIT_LINK;
+                hb.rc          = chip;
+                hb.block_idx   = block_idx;
+                hb.byte_offset = r->src_start;
+                hb.byte_end    = r->src_end;
+                hb.href_start  = r->href_start;
+                hb.href_end    = r->href_end;
+                hb.uri_safe    = r->uri_safe;
+                push_hitbox(ed, &hb);
+            }
+            if (!caret_drawn && eff_caret >= r->raw_start && eff_caret <= r->raw_end) {
+                size_t clamped = (eff_caret < r->src_start) ? r->src_start
+                               : (eff_caret > r->src_end)   ? r->src_end : eff_caret;
                 int cx = x + pad + usp_byte_to_x(hdc, rf, ed->text + r->src_start,
                                                  (size_t)rlen, clamped - r->src_start, tab_px);
-                if (ed->focused && ed->caret_visible) {
-                    RECT crc = { cx, y + 2, cx + mp_os_scale(2, ed->dpi), y + line_h - 2 };
+                if (ed->focused && ed->caret_visible && !ed->ghost_active) {
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { cx, y + 2, cx + cw, y + line_h - 2 };
                     mp_fill_rect(hdc, &crc, ed->pal.accent);
                 }
                 caret_drawn = true;
@@ -2280,7 +2463,17 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
                                    r->src_start, r->src_end);
             usp_draw_utf8(hdc, rf, x, y + 2, clip_rc, ed->pal.accent,
                           ed->text + r->src_start, (size_t)rlen, tab_px, NULL);
-            draw_dotted_underline(hdc, x, x + hit_w, y + line_h - 3, ed->pal.accent);
+            int dot = mp_os_scale(1, ed->dpi);
+            if (dot < 1) dot = 1;
+            int ascent = measure_font_ascent(hdc, rf);
+            int uy = y + 2 + ascent + mp_os_scale(2, ed->dpi);
+            if (uy > y + line_h - dot) uy = y + line_h - dot;
+            draw_dotted_underline(hdc, x, x + hit_w, uy, ed->dpi, ed->pal.accent);
+            if (r->marks & MP_MARK_STRIKE) {
+                int sy = y + 2 + (ascent * 62) / 100;
+                RECT sr = { x, sy, x + hit_w, sy + dot };
+                mp_fill_rect(hdc, &sr, ed->pal.accent);
+            }
             push_painted_run(ed, line_idx, r->src_start, r->src_end, y, line_h,
                              x, x + hit_w, tab_px, rf);
 
@@ -2296,18 +2489,34 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
             hb.uri_safe    = true;
             push_hitbox(ed, &hb);
 
-            if (!caret_drawn && ed->caret >= r->raw_start && ed->caret <= r->raw_end) {
-                size_t cl = (ed->caret < r->src_start) ? r->src_start
-                          : (ed->caret > r->src_end)   ? r->src_end : ed->caret;
+            if (!caret_drawn && eff_caret >= r->raw_start && eff_caret <= r->raw_end) {
+                size_t cl = (eff_caret < r->src_start) ? r->src_start
+                          : (eff_caret > r->src_end)   ? r->src_end : eff_caret;
                 int cx = x + usp_byte_to_x(hdc, rf, ed->text + r->src_start,
                                            (size_t)rlen, cl - r->src_start, tab_px);
                 if (ed->focused && ed->caret_visible && !ed->ghost_active) {
-                    RECT crc = { cx, y + 1, cx + mp_os_scale(2, ed->dpi), y + line_h - 1 };
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { cx, y + 1, cx + cw, y + line_h - 1 };
                     mp_fill_rect(hdc, &crc, ed->pal.accent);
                 }
                 caret_drawn = true;
             }
             x += hit_w;
+            continue;
+        }
+
+        /* Empty visible run (e.g. <u></u> or [](url)): still map caret cleanly */
+        if (r->src_start == r->src_end) {
+            if (!caret_drawn && eff_caret >= r->raw_start && eff_caret <= r->raw_end) {
+                if (ed->focused && ed->caret_visible && !ed->ghost_active) {
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { x, y + 1, x + cw, y + line_h - 1 };
+                    mp_fill_rect(hdc, &crc, ed->pal.accent);
+                }
+                caret_drawn = true;
+            }
             continue;
         }
 
@@ -2354,15 +2563,8 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
             usp_draw_utf8(hdc, rf, x, y + 2, clip_rc, col,
                           ed->text + seg_pos, seg_n, tab_px, &adv);
             push_painted_run(ed, line_idx, seg_pos, seg_end, y, line_h, x, x + adv, tab_px, rf);
+            draw_text_decorations(ed, hdc, rf, x, y, adv, line_h, heading_level, r, col);
 
-            if ((r->marks & MP_MARK_STRIKE) && (r->marks & (MP_MARK_BOLD | MP_MARK_ITALIC))) {
-                RECT sr = { x, y + line_h / 2, x + adv, y + line_h / 2 + 1 };
-                mp_fill_rect(hdc, &sr, col);
-            }
-            if ((r->marks & MP_MARK_UNDERLINE) && (r->marks & (MP_MARK_BOLD | MP_MARK_ITALIC))) {
-                RECT ur = { x, y + line_h - 3, x + adv, y + line_h - 2 };
-                mp_fill_rect(hdc, &ur, col);
-            }
             if (r->kind == MP_SPAN_LINK) {
                 MpHitbox hb;
                 memset(&hb, 0, sizeof(hb));
@@ -2380,21 +2582,32 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
                 push_hitbox(ed, &hb);
             }
 
-            if (!caret_drawn && ed->caret >= seg_pos && ed->caret <= seg_end) {
+            if (!caret_drawn && eff_caret >= seg_pos && eff_caret <= seg_end) {
                 int cx = x + usp_byte_to_x(hdc, rf, ed->text + seg_pos, seg_n,
-                                           ed->caret - seg_pos, tab_px);
+                                           eff_caret - seg_pos, tab_px);
                 if (ed->focused && ed->caret_visible && !ed->ghost_active) {
-                    RECT crc = { cx, y + 1, cx + mp_os_scale(2, ed->dpi), y + line_h - 1 };
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { cx, y + 1, cx + cw, y + line_h - 1 };
+                    mp_fill_rect(hdc, &crc, ed->pal.accent);
+                }
+                caret_drawn = true;
+            } else if (!caret_drawn && seg_pos == r->src_start &&
+                       eff_caret >= r->raw_start && eff_caret < r->src_start) {
+                if (ed->focused && ed->caret_visible && !ed->ghost_active) {
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { x, y + 1, x + cw, y + line_h - 1 };
                     mp_fill_rect(hdc, &crc, ed->pal.accent);
                 }
                 caret_drawn = true;
             } else if (!caret_drawn && seg_end == r->src_end &&
-                       ed->caret >= r->raw_start && ed->caret <= r->raw_end) {
-                size_t cl = (ed->caret < seg_pos) ? seg_pos : seg_end;
-                int cx = x + usp_byte_to_x(hdc, rf, ed->text + seg_pos, seg_n,
-                                           cl - seg_pos, tab_px);
+                       eff_caret > r->src_end && eff_caret <= r->raw_end) {
+                int cx = x + adv;
                 if (ed->focused && ed->caret_visible && !ed->ghost_active) {
-                    RECT crc = { cx, y + 1, cx + mp_os_scale(2, ed->dpi), y + line_h - 1 };
+                    int cw = mp_os_scale(2, ed->dpi);
+                    if (cw < 1) cw = 1;
+                    RECT crc = { cx, y + 1, cx + cw, y + line_h - 1 };
                     mp_fill_rect(hdc, &crc, ed->pal.accent);
                 }
                 caret_drawn = true;
@@ -2411,11 +2624,13 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
         }
     }
 
-    if (!caret_drawn && ed->caret >= src_start && ed->caret <= src_end &&
+    if (!caret_drawn && eff_caret >= src_start && eff_caret <= src_end &&
         ed->focused && ed->caret_visible && !ed->ghost_active) {
-        int cx = (ed->caret == src_start) ? x_left : x;
-        int cy = (ed->caret == src_start) ? y_top  : y;
-        RECT crc = { cx, cy + 1, cx + mp_os_scale(2, ed->dpi), cy + line_h - 1 };
+        int cx = (eff_caret == src_start) ? x_left : x;
+        int cy = (eff_caret == src_start) ? y_top  : y;
+        int cw = mp_os_scale(2, ed->dpi);
+        if (cw < 1) cw = 1;
+        RECT crc = { cx, cy + 1, cx + cw, cy + line_h - 1 };
         mp_fill_rect(hdc, &crc, ed->pal.accent);
     }
     return y + line_h;
@@ -2542,9 +2757,10 @@ static void paint_code_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisBl
         usp_draw_utf8(hdc, ed->fonts->ui_small, gx, gy, &copy_rc,
                       hover_btn ? ed->pal.text : ed->pal.muted, COPY_GLYPH, 3, tab_px, NULL);
 
-        if (b->code_lang[0]) {
-            size_t l_len = strlen(b->code_lang);
-            int lw = usp_measure_utf8_width(hdc, ed->fonts->ui_small, b->code_lang, l_len, tab_px);
+        if (b->fence_char != '\0') {
+            const char *lang_label = b->code_lang[0] ? b->code_lang : "Plain text";
+            size_t l_len = strlen(lang_label);
+            int lw = usp_measure_utf8_width(hdc, ed->fonts->ui_small, lang_label, l_len, tab_px);
             int lpad = mp_os_scale(6, ed->dpi);
             RECT lang_rc = {
                 copy_rc.left - mp_os_scale(6, ed->dpi) - lw - lpad * 2,
@@ -2553,10 +2769,21 @@ static void paint_code_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisBl
                 copy_rc.bottom
             };
             if (lang_rc.left > box.left + pad_x) {
-                mp_fill_rect(hdc, &lang_rc, ed->pal.chrome);
+                bool hover_lang = ed->has_hover_code_block && ed->hover_code_block_idx == bi && ed->hover_code_lang;
+                mp_draw_round_rect(hdc, &lang_rc, mp_os_scale(4, ed->dpi),
+                                   hover_lang ? ed->pal.hover : ed->pal.chrome,
+                                   hover_lang ? ed->pal.line_strong : ed->pal.line);
                 int ly = lang_rc.top + ((lang_rc.bottom - lang_rc.top) - gh) / 2;
                 usp_draw_utf8(hdc, ed->fonts->ui_small, lang_rc.left + lpad, ly, &lang_rc,
-                              ed->pal.muted, b->code_lang, l_len, tab_px, NULL);
+                              hover_lang ? ed->pal.text : ed->pal.muted, lang_label, l_len, tab_px, NULL);
+
+                MpHitbox lhb;
+                memset(&lhb, 0, sizeof(lhb));
+                lhb.kind        = MP_HIT_CODE_LANG;
+                lhb.rc          = lang_rc;
+                lhb.block_idx   = bi;
+                lhb.byte_offset = b->line_start;
+                push_hitbox(ed, &lhb);
             }
         }
 
@@ -2826,7 +3053,7 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
     int content_w = ed->client_w - x_left * 2;
     if (content_w < 120) content_w = 120;
     int max_x = x_left + content_w;
-    int tab_px = ed->raw_char_w * 8;
+    int tab_px = (ed->body_space_w > 0 ? ed->body_space_w : 4) * 8;
     int code_tab_px = ed->raw_char_w * 4;
 
     /* Empty document placeholder ("Start writing…") */
@@ -2945,7 +3172,7 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
 
                 paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
                                   tx, y + 2, ed->body_line_h, max_x, 0,
-                                  b->task_checked ? ed->pal.muted : ed->pal.text, client_rc, true);
+                                  ed->pal.text, client_rc, true);
                 break;
             }
             case MP_VBLK_CODE:
@@ -3077,7 +3304,12 @@ static size_t editor_hit_test_offset(MpEditorView *ed, int client_x, int client_
         int li = (client_y + ed->scroll_y - editor_pad_y(ed)) / lh;
         if (li < 0) li = 0;
         if ((size_t)li >= ed->line_count) return ed->len;
-        return ed->line_starts[li];
+        size_t base = ed->line_starts[li];
+        if (ed->mode == MP_MODE_FORMATTED) {
+            size_t c_off = editor_line_content_offset(ed, (size_t)li);
+            if (base < c_off) base = c_off;
+        }
+        return base;
     }
 
     /* Step 1: find closest vertical distance to client_y across painted runs/lines */
@@ -3112,9 +3344,25 @@ static size_t editor_hit_test_offset(MpEditorView *ed, int client_x, int client_
         }
     }
 
-    if (best->src_end <= best->src_start) return best->src_start;
+    if (best->src_end <= best->src_start) {
+        size_t res = best->src_start;
+        if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+            size_t ln = editor_line_of_offset(ed, res);
+            size_t c_off = editor_line_content_offset(ed, ln);
+            if (res < c_off) res = c_off;
+        }
+        return res;
+    }
     if (best->x_right > 0) {
-        if (client_x <= best->x_left) return best->src_start;
+        if (client_x <= best->x_left) {
+            size_t res = best->src_start;
+            if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+                size_t ln = editor_line_of_offset(ed, res);
+                size_t c_off = editor_line_content_offset(ed, ln);
+                if (res < c_off) res = c_off;
+            }
+            return res;
+        }
         if (client_x >= best->x_right) return best->src_end;
     }
     HDC hdc = GetDC(ed->hwnd);
@@ -3123,7 +3371,13 @@ static size_t editor_hit_test_offset(MpEditorView *ed, int client_x, int client_
                                best->src_end - best->src_start,
                                client_x - best->x_left, best->tab_px);
     ReleaseDC(ed->hwnd, hdc);
-    return best->src_start + rel;
+    size_t res = best->src_start + rel;
+    if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+        size_t ln = editor_line_of_offset(ed, res);
+        size_t c_off = editor_line_content_offset(ed, ln);
+        if (res < c_off) res = c_off;
+    }
+    return res;
 }
 
 static size_t editor_line_content_offset(const MpEditorView *ed, size_t line) {
@@ -3167,6 +3421,346 @@ static size_t editor_line_content_offset(const MpEditorView *ed, size_t line) {
         return ls + ctr;
     }
     return ls;
+}
+
+/* Forward declaration: defined right before editor_line_content_offset uses it? No, declare here. */
+static bool editor_line_uses_inline_md(const MpEditorView *ed, size_t line) {
+    if (!ed || ed->mode != MP_MODE_FORMATTED || line >= ed->line_count) return false;
+    MpEditorView *mut = (MpEditorView *)ed;
+    if (mut->blocks_dirty) editor_rebuild_blocks(mut);
+    if (ed->block_count == 0) return false;
+    size_t bi = editor_block_of_line(ed, line);
+    MpVisBlockKind k = ed->blocks[bi].kind;
+    return (k == MP_VBLK_PARAGRAPH || k == MP_VBLK_HEADING ||
+            k == MP_VBLK_BLOCKQUOTE || k == MP_VBLK_LIST_ITEM);
+}
+
+/* 0-based visible codepoint column on `line` from c_off up to `pos`. */
+static size_t editor_formatted_vis_col(const MpEditorView *ed, size_t line, size_t pos) {
+    if (!ed || line >= ed->line_count) return 0;
+    size_t ls = ed->line_starts[line];
+    size_t le = editor_line_end_lf(ed, line);
+    size_t c_off = editor_line_content_offset(ed, line);
+    if (pos <= c_off) return 0;
+    if (pos > le) pos = le;
+
+    if (!editor_line_uses_inline_md(ed, line)) {
+        size_t col = 0;
+        size_t p = ls;
+        while (p < pos && p < ed->len) {
+            mp_utf8_next(ed->text, pos, &p);
+            col++;
+        }
+        return col;
+    }
+
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    size_t col = 0;
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (r->raw_end <= pos) col++;
+            else break;
+            continue;
+        }
+        if (r->src_start >= pos) break;
+        size_t limit = (pos < r->src_end) ? pos : r->src_end;
+        size_t p = r->src_start;
+        while (p < limit) {
+            mp_utf8_next(ed->text, limit, &p);
+            col++;
+        }
+        if (pos <= r->src_end) break;
+    }
+    return col;
+}
+
+/* LF byte offset on `line` at 0-based visible codepoint column `vis_col` (always >= c_off). */
+static size_t editor_formatted_offset_at_vis_col(const MpEditorView *ed, size_t line, size_t vis_col) {
+    if (!ed || line >= ed->line_count) return 0;
+    size_t ls = ed->line_starts[line];
+    size_t le = editor_line_end_lf(ed, line);
+    size_t c_off = editor_line_content_offset(ed, line);
+    if (vis_col == 0) return c_off;
+
+    if (!editor_line_uses_inline_md(ed, line)) {
+        size_t p = ls;
+        size_t cur = 0;
+        while (p < le && cur < vis_col) {
+            mp_utf8_next(ed->text, le, &p);
+            cur++;
+        }
+        return (p < c_off) ? c_off : p;
+    }
+
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    size_t cur = 0;
+    size_t last_vis_end = c_off;
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (cur == vis_col) return r->raw_start;
+            cur++;
+            last_vis_end = r->raw_end;
+            if (cur == vis_col) return r->raw_end;
+            continue;
+        }
+        size_t p = r->src_start;
+        while (p < r->src_end) {
+            if (cur == vis_col) return p;
+            mp_utf8_next(ed->text, r->src_end, &p);
+            cur++;
+        }
+        last_vis_end = r->src_end;
+        if (cur == vis_col) return r->src_end;
+    }
+    return (last_vis_end < c_off) ? c_off : last_vis_end;
+}
+
+static size_t editor_formatted_step_left(const MpEditorView *ed, size_t pos) {
+    if (!ed || ed->line_count == 0) return 0;
+    pos = clamp_size(pos, ed->len);
+    size_t ln = editor_line_of_offset(ed, pos);
+    size_t c_off = editor_line_content_offset(ed, ln);
+    if (pos <= c_off) {
+        if (ln > 0) {
+            size_t prev_le = editor_line_end_lf(ed, ln - 1);
+            size_t prev_c  = editor_line_content_offset(ed, ln - 1);
+            return (prev_le < prev_c) ? prev_c : prev_le;
+        }
+        return c_off;
+    }
+
+    if (!editor_line_uses_inline_md(ed, ln)) {
+        size_t prev = utf8_prev_cp(ed->text, pos);
+        return (prev < c_off) ? c_off : prev;
+    }
+
+    size_t le = editor_line_end_lf(ed, ln);
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    bool found = false;
+    size_t prev_cp_start = c_off;
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (r->raw_end <= pos) {
+                found = true;
+                prev_cp_start = r->raw_start;
+            }
+            continue;
+        }
+        size_t p = r->src_start;
+        while (p < r->src_end) {
+            size_t cp_s = p;
+            mp_utf8_next(ed->text, r->src_end, &p);
+            if (p <= pos) {
+                found = true;
+                prev_cp_start = cp_s;
+            } else {
+                break;
+            }
+        }
+    }
+    if (found) return (prev_cp_start < c_off) ? c_off : prev_cp_start;
+    if (ln > 0) {
+        size_t prev_le = editor_line_end_lf(ed, ln - 1);
+        size_t prev_c  = editor_line_content_offset(ed, ln - 1);
+        return (prev_le < prev_c) ? prev_c : prev_le;
+    }
+    return c_off;
+}
+
+static size_t editor_formatted_step_right(const MpEditorView *ed, size_t pos) {
+    if (!ed || ed->line_count == 0) return 0;
+    pos = clamp_size(pos, ed->len);
+    size_t ln = editor_line_of_offset(ed, pos);
+    size_t c_off = editor_line_content_offset(ed, ln);
+    size_t le = editor_line_end_lf(ed, ln);
+    if (pos < c_off) pos = c_off;
+
+    if (!editor_line_uses_inline_md(ed, ln)) {
+        if (pos >= le) {
+            if (ln + 1 < ed->line_count) return editor_line_content_offset(ed, ln + 1);
+            return ed->len;
+        }
+        return utf8_next_cp(ed->text, ed->len, pos);
+    }
+
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (r->raw_start >= pos) return r->raw_end;
+            continue;
+        }
+        size_t p = r->src_start;
+        while (p < r->src_end) {
+            size_t cp_s = p;
+            mp_utf8_next(ed->text, r->src_end, &p);
+            if (cp_s >= pos) return p;
+        }
+    }
+    if (ln + 1 < ed->line_count) {
+        return editor_line_content_offset(ed, ln + 1);
+    }
+    return ed->len;
+}
+
+static void editor_expand_empty_wrappers(const MpEditorView *ed, size_t c_off, size_t le,
+                                         const MpVisRun *r, size_t *io_from, size_t *io_to) {
+    if (!ed || !r || !io_from || !io_to) return;
+    if (*io_from != r->src_start || *io_to != r->src_end) return;
+
+    size_t min_from = (r->raw_start > c_off) ? r->raw_start : c_off;
+    size_t max_to   = (r->raw_end < le) ? r->raw_end : le;
+
+    /* Escaped single character \* -> delete backslash too */
+    if (*io_from == min_from + 1 && *io_to == max_to && ed->text[min_from] == '\\') {
+        *io_from = min_from;
+        return;
+    }
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        if (*io_from >= min_from + 3 && *io_to + 4 <= max_to &&
+            mp_ascii_ncasecmp(ed->text + *io_from - 3, "<u>", 3) == 0 &&
+            mp_ascii_ncasecmp(ed->text + *io_to, "</u>", 4) == 0) {
+            *io_from -= 3;
+            *io_to   += 4;
+            changed = true;
+            continue;
+        }
+        if (*io_from >= min_from + 2 && *io_to + 2 <= max_to) {
+            const char *l  = ed->text + *io_from - 2;
+            const char *rt = ed->text + *io_to;
+            if ((l[0] == '*' && l[1] == '*' && rt[0] == '*' && rt[1] == '*') ||
+                (l[0] == '_' && l[1] == '_' && rt[0] == '_' && rt[1] == '_') ||
+                (l[0] == '~' && l[1] == '~' && rt[0] == '~' && rt[1] == '~')) {
+                *io_from -= 2;
+                *io_to   += 2;
+                changed = true;
+                continue;
+            }
+        }
+        if (*io_from >= min_from + 1 && *io_to + 1 <= max_to) {
+            char lc = ed->text[*io_from - 1];
+            char rc = ed->text[*io_to];
+            if ((lc == '*' && rc == '*') || (lc == '_' && rc == '_') || (lc == '`' && rc == '`')) {
+                (*io_from)--;
+                (*io_to)++;
+                changed = true;
+                continue;
+            }
+        }
+        /* Non-live regular link whose entire label was just deleted: remove empty [ ](url) */
+        if (r->kind == MP_SPAN_LINK && !r->is_live_cell &&
+            *io_from == min_from + 1 && ed->text[min_from] == '[' &&
+            *io_to < max_to && ed->text[*io_to] == ']' && ed->text[max_to - 1] == ')') {
+            *io_from = min_from;
+            *io_to   = max_to;
+            changed = true;
+            continue;
+        }
+    }
+}
+
+/* Finds the visible char immediately before `pos` on the current Formatted line.
+ * Returns true if a visible char on this line was found (setting deletion range + wrapper cleanup). */
+static bool editor_formatted_prev_vis_del_range(const MpEditorView *ed, size_t pos,
+                                                size_t *out_from, size_t *out_to) {
+    size_t ln = editor_line_of_offset(ed, pos);
+    if (!editor_line_uses_inline_md(ed, ln)) return false;
+    size_t c_off = editor_line_content_offset(ed, ln);
+    size_t le    = editor_line_end_lf(ed, ln);
+    if (pos <= c_off) return false;
+
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    bool found = false;
+    size_t df = 0, dt = 0;
+    MpVisRun hit_run;
+    memset(&hit_run, 0, sizeof(hit_run));
+
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (r->raw_end <= pos) {
+                found = true;
+                df = r->raw_start;
+                dt = r->raw_end;
+                hit_run = *r;
+            }
+            continue;
+        }
+        size_t p = r->src_start;
+        while (p < r->src_end) {
+            size_t cp_s = p;
+            mp_utf8_next(ed->text, r->src_end, &p);
+            if (p <= pos) {
+                found = true;
+                df = cp_s;
+                dt = p;
+                hit_run = *r;
+            } else {
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+    if (hit_run.kind != MP_SPAN_IMAGE) {
+        editor_expand_empty_wrappers(ed, c_off, le, &hit_run, &df, &dt);
+    }
+    *out_from = df;
+    *out_to   = dt;
+    return true;
+}
+
+/* Finds the visible char immediately at/after `pos` on the current Formatted line. */
+static bool editor_formatted_next_vis_del_range(const MpEditorView *ed, size_t pos,
+                                                size_t *out_from, size_t *out_to) {
+    size_t ln = editor_line_of_offset(ed, pos);
+    if (!editor_line_uses_inline_md(ed, ln)) return false;
+    size_t c_off = editor_line_content_offset(ed, ln);
+    size_t le    = editor_line_end_lf(ed, ln);
+    if (pos < c_off) pos = c_off;
+
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(ed->text, c_off, (le > c_off) ? (le - c_off) : 0,
+                                     0, runs, 128, 0);
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) {
+            if (r->raw_start >= pos) {
+                *out_from = r->raw_start;
+                *out_to   = r->raw_end;
+                return true;
+            }
+            continue;
+        }
+        size_t p = r->src_start;
+        while (p < r->src_end) {
+            size_t cp_s = p;
+            mp_utf8_next(ed->text, r->src_end, &p);
+            if (cp_s >= pos) {
+                size_t df = cp_s, dt = p;
+                editor_expand_empty_wrappers(ed, c_off, le, r, &df, &dt);
+                *out_from = df;
+                *out_to   = dt;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static const MpHitbox *editor_hit_test_box(const MpEditorView *ed, int x, int y) {
@@ -3284,10 +3878,6 @@ static void editor_set_selection_internal(MpEditorView *ed, size_t anchor, size_
 
 static void editor_move_vertical(MpEditorView *ed, int delta_lines, bool extend_sel) {
     size_t cur_line = editor_line_of_offset(ed, ed->caret);
-    size_t ls = ed->line_starts[cur_line];
-    size_t col_bytes = ed->caret - ls;
-    if (ed->preferred_x < 0) ed->preferred_x = (int)col_bytes;
-
     size_t next_line = cur_line;
     if (delta_lines < 0) {
         size_t d = (size_t)(-delta_lines);
@@ -3296,6 +3886,22 @@ static void editor_move_vertical(MpEditorView *ed, int delta_lines, bool extend_
         size_t d = (size_t)delta_lines;
         next_line = (cur_line + d < ed->line_count) ? (cur_line + d) : (ed->line_count - 1);
     }
+
+    if (ed->mode == MP_MODE_FORMATTED) {
+        size_t vis_col = editor_formatted_vis_col(ed, cur_line, ed->caret);
+        if (ed->preferred_x < 0) ed->preferred_x = (int)vis_col;
+        size_t target = editor_formatted_offset_at_vis_col(ed, next_line,
+                                                           (size_t)(ed->preferred_x > 0 ? ed->preferred_x : 0));
+        size_t target_c_off = editor_line_content_offset(ed, next_line);
+        if (target < target_c_off) target = target_c_off;
+        editor_set_selection_internal(ed, extend_sel ? ed->anchor : target, target, true, true);
+        return;
+    }
+
+    size_t ls = ed->line_starts[cur_line];
+    size_t col_bytes = ed->caret - ls;
+    if (ed->preferred_x < 0) ed->preferred_x = (int)col_bytes;
+
     size_t nls = ed->line_starts[next_line];
     size_t nle = editor_line_end_lf(ed, next_line);
     size_t target = nls + (size_t)ed->preferred_x;
@@ -3357,6 +3963,17 @@ static void editor_handle_enter(MpEditorView *ed) {
             }
             mp_buf_free(&cb);
             return;
+        }
+
+        /* 2a2. Heading at visual start (content_offset): insert blank line BEFORE heading
+         * so heading stays intact instead of leaving empty "# " above demoted paragraph! */
+        {
+            int hl = 0;
+            size_t hrel = 0;
+            if (scan_atx_heading(line_s, llen, &hl, &hrel) && smin == ls + hrel) {
+                editor_apply_edit(ed, ls, ls, "\n", 1, smin + 1, smin + 1, true, false, false);
+                return;
+            }
         }
 
         /* 2b. Empty blockquote (> ) -> remove empty prefix and exit cleanly to Paragraph */
@@ -3519,19 +4136,62 @@ static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
                 editor_set_selection_internal(ed, shift ? ed->anchor : ed->len, ed->len, false, true);
                 return;
             case VK_LEFT: {
-                size_t p = find_word_left(ed->text ? ed->text : "", ed->caret);
+                size_t p = ed->caret;
+                if (ed->mode == MP_MODE_FORMATTED) {
+                    size_t ln = editor_line_of_offset(ed, ed->caret);
+                    size_t c_off = editor_line_content_offset(ed, ln);
+                    if (ed->caret <= c_off) {
+                        if (ln > 0) {
+                            size_t prev_le = editor_line_end_lf(ed, ln - 1);
+                            size_t prev_c  = editor_line_content_offset(ed, ln - 1);
+                            p = (prev_le < prev_c) ? prev_c : prev_le;
+                        } else {
+                            p = c_off;
+                        }
+                    } else {
+                        p = find_word_left(ed->text ? ed->text : "", ed->caret);
+                        size_t pln = editor_line_of_offset(ed, p);
+                        if (pln == ln && p < c_off) {
+                            p = c_off;
+                        } else if (pln < ln) {
+                            size_t pc = editor_line_content_offset(ed, pln);
+                            if (p < pc) p = pc;
+                        }
+                    }
+                } else {
+                    p = find_word_left(ed->text ? ed->text : "", ed->caret);
+                }
                 editor_set_selection_internal(ed, shift ? ed->anchor : p, p, false, true);
                 return;
             }
             case VK_RIGHT: {
                 size_t p = find_word_right(ed->text ? ed->text : "", ed->len, ed->caret);
+                if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+                    size_t pln = editor_line_of_offset(ed, p);
+                    size_t pc  = editor_line_content_offset(ed, pln);
+                    if (p < pc) p = pc;
+                }
                 editor_set_selection_internal(ed, shift ? ed->anchor : p, p, false, true);
                 return;
             }
             case VK_BACK: {
                 size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
                 size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
-                if (smin == smax && smin > 0) smin = find_word_left(ed->text, smin);
+                if (smin == smax && smin > 0) {
+                    if (ed->mode == MP_MODE_FORMATTED) {
+                        size_t ln = editor_line_of_offset(ed, smin);
+                        size_t ls = ed->line_starts[ln];
+                        size_t c_off = editor_line_content_offset(ed, ln);
+                        if (smin == c_off && c_off > ls) {
+                            smin = ls;
+                        } else {
+                            smin = find_word_left(ed->text, smin);
+                            if (editor_line_of_offset(ed, smin) == ln && smin < c_off) smin = c_off;
+                        }
+                    } else {
+                        smin = find_word_left(ed->text, smin);
+                    }
+                }
                 if (smax > smin) editor_apply_edit(ed, smin, smax, "", 0, smin, smin, true, false, true);
                 return;
             }
@@ -3550,13 +4210,37 @@ static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
     switch (vk) {
         case VK_LEFT: {
             size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
-            size_t next = (!shift && ed->anchor != ed->caret) ? smin : utf8_prev_cp(ed->text, ed->caret);
+            size_t next;
+            if (!shift && ed->anchor != ed->caret) {
+                next = smin;
+                if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+                    size_t ln = editor_line_of_offset(ed, next);
+                    size_t c_off = editor_line_content_offset(ed, ln);
+                    if (next < c_off) next = c_off;
+                }
+            } else if (ed->mode == MP_MODE_FORMATTED) {
+                next = editor_formatted_step_left(ed, ed->caret);
+            } else {
+                next = utf8_prev_cp(ed->text, ed->caret);
+            }
             editor_set_selection_internal(ed, shift ? ed->anchor : next, next, false, true);
             break;
         }
         case VK_RIGHT: {
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
-            size_t next = (!shift && ed->anchor != ed->caret) ? smax : utf8_next_cp(ed->text, ed->len, ed->caret);
+            size_t next;
+            if (!shift && ed->anchor != ed->caret) {
+                next = smax;
+                if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+                    size_t ln = editor_line_of_offset(ed, next);
+                    size_t c_off = editor_line_content_offset(ed, ln);
+                    if (next < c_off) next = c_off;
+                }
+            } else if (ed->mode == MP_MODE_FORMATTED) {
+                next = editor_formatted_step_right(ed, ed->caret);
+            } else {
+                next = utf8_next_cp(ed->text, ed->len, ed->caret);
+            }
             editor_set_selection_internal(ed, shift ? ed->anchor : next, next, false, true);
             break;
         }
@@ -3581,11 +4265,8 @@ static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
         case VK_HOME: {
             size_t line = editor_line_of_offset(ed, ed->caret);
             size_t ls = ed->line_starts[line];
-            size_t target = ls;
-            if (ed->mode == MP_MODE_FORMATTED) {
-                size_t c_off = editor_line_content_offset(ed, line);
-                if (c_off > ls && ed->caret != c_off) target = c_off;
-            }
+            size_t target = (ed->mode == MP_MODE_FORMATTED)
+                            ? editor_line_content_offset(ed, line) : ls;
             editor_set_selection_internal(ed, shift ? ed->anchor : target, target, false, true);
             break;
         }
@@ -3602,11 +4283,27 @@ static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
                 if (smin == 0) return;
                 if (ed->mode == MP_MODE_FORMATTED) {
                     size_t line = editor_line_of_offset(ed, smin);
-                    size_t ls = ed->line_starts[line];
-                    size_t c_off = editor_line_content_offset(ed, line);
-                    if (c_off > ls && smin == c_off) {
-                        editor_apply_edit(ed, ls, c_off, "", 0, ls, ls, true, false, true);
-                        break;
+                    if (editor_line_uses_inline_md(ed, line)) {
+                        size_t ls = ed->line_starts[line];
+                        size_t c_off = editor_line_content_offset(ed, line);
+                        size_t df = 0, dt = 0;
+                        if (editor_formatted_prev_vis_del_range(ed, smin, &df, &dt)) {
+                            editor_apply_edit(ed, df, dt, "", 0, df, df, true, false, true);
+                            break;
+                        }
+                        /* At visual start of line: unwrap hidden block prefix if present */
+                        if (c_off > ls && smin >= ls) {
+                            size_t new_pos = (smin > c_off) ? (ls + (smin - c_off)) : ls;
+                            editor_apply_edit(ed, ls, c_off, "", 0, new_pos, new_pos, true, false, true);
+                            break;
+                        }
+                        /* At visual start of plain line (possibly after opening inline delimiter):
+                         * delete preceding newline to join with previous line */
+                        if (line > 0 && ls > 0) {
+                            editor_apply_edit(ed, ls - 1, ls, "", 0, ls - 1, ls - 1, true, false, true);
+                            break;
+                        }
+                        return;
                     }
                 }
                 smin = utf8_prev_cp(ed->text, smin);
@@ -3619,9 +4316,40 @@ static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
             if (smin == smax) {
                 if (smax >= ed->len) return;
+                if (ed->mode == MP_MODE_FORMATTED) {
+                    size_t line = editor_line_of_offset(ed, smin);
+                    if (editor_line_uses_inline_md(ed, line)) {
+                        size_t le = editor_line_end_lf(ed, line);
+                        size_t df = 0, dt = 0;
+                        if (editor_formatted_next_vis_del_range(ed, smin, &df, &dt)) {
+                            editor_apply_edit(ed, df, dt, "", 0, df, df, true, false, true);
+                            break;
+                        }
+                        /* At visual end of line: join with next line by deleting trailing '\n' */
+                        if (le < ed->len && ed->text[le] == '\n') {
+                            editor_apply_edit(ed, le, le + 1, "", 0, smin, smin, true, false, true);
+                            if (ed->line_count > 0) {
+                                size_t nl = editor_line_of_offset(ed, ed->caret);
+                                size_t nc = editor_line_content_offset(ed, nl);
+                                if (ed->caret < nc) {
+                                    editor_set_selection_internal(ed, nc, nc, false, true);
+                                }
+                            }
+                            break;
+                        }
+                        return;
+                    }
+                }
                 smax = utf8_next_cp(ed->text, ed->len, smax);
             }
             editor_apply_edit(ed, smin, smax, "", 0, smin, smin, true, false, true);
+            if (ed->mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+                size_t nl = editor_line_of_offset(ed, ed->caret);
+                size_t nc = editor_line_content_offset(ed, nl);
+                if (ed->caret < nc) {
+                    editor_set_selection_internal(ed, nc, nc, false, true);
+                }
+            }
             break;
         }
         case VK_RETURN:
@@ -3742,6 +4470,10 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     if (!ed) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
+        case WM_CREATE:
+            mp_os_apply_dark_scrollbars(hwnd, ed->pal.is_dark);
+            return 0;
+
         case WM_ERASEBKGND:
             return 1; /* Double-buffered WM_PAINT paints entire background */
 
@@ -3806,6 +4538,94 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (editor_on_ime_composition(ed, lParam)) return 0;
             return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+        case WM_CONTEXTMENU: {
+            SetFocus(hwnd);
+            int sx = GET_X_LPARAM(lParam);
+            int sy = GET_Y_LPARAM(lParam);
+            if (sx == -1 && sy == -1) {
+                size_t cl = editor_line_of_offset(ed, ed->caret);
+                int lh = (ed->mode == MP_MODE_RAW) ? ed->raw_line_h : ed->body_line_h;
+                POINT pt;
+                pt.x = editor_pad_x(ed);
+                pt.y = editor_y_of_line(ed, cl) - ed->scroll_y + lh;
+                ClientToScreen(hwnd, &pt);
+                sx = pt.x;
+                sy = pt.y;
+            }
+
+            size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
+            size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
+            bool has_sel = (smax > smin);
+            bool numeric_valid = false;
+            bool numeric_is_eq = false;
+            if (has_sel) {
+                char *sel = mp_strdup_n(ed->text + smin, smax - smin);
+                if (sel) {
+                    MpCalcState tmp_calc;
+                    MpCalcResult cr;
+                    mp_calc_init(&tmp_calc);
+                    memset(&cr, 0, sizeof(cr));
+                    if (mp_calc_eval_inline(&tmp_calc, sel, &cr) && cr.valid) {
+                        numeric_valid = true;
+                        numeric_is_eq = cr.is_equation;
+                    }
+                    mp_calc_free(&tmp_calc);
+                    free(sel);
+                }
+            }
+
+            enum {
+                MP_CTX_SEND_CALC   = 1,
+                MP_CTX_EVAL_INLINE = 2,
+                MP_CTX_SEND_SHEET  = 3,
+                MP_CTX_COPY        = 4,
+                MP_CTX_CUT         = 5,
+                MP_CTX_PASTE       = 6,
+                MP_CTX_SELECT_ALL  = 7
+            };
+
+            HMENU hmenu = CreatePopupMenu();
+            if (!hmenu) return 0;
+            AppendMenuW(hmenu, MF_STRING | (numeric_valid ? MF_ENABLED : MF_GRAYED),
+                        MP_CTX_SEND_CALC, L"Send to calc\tAlt+Shift+Right");
+            AppendMenuW(hmenu, MF_STRING | ((numeric_valid && numeric_is_eq) ? MF_ENABLED : MF_GRAYED),
+                        MP_CTX_EVAL_INLINE, L"Append equation result\tAlt+Ctrl+Shift+Right");
+            AppendMenuW(hmenu, MF_STRING | (has_sel ? MF_ENABLED : MF_GRAYED),
+                        MP_CTX_SEND_SHEET, L"Send to spreadsheet\tAlt+Ctrl+Right");
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(hmenu, MF_STRING | (has_sel ? MF_ENABLED : MF_GRAYED),
+                        MP_CTX_COPY, L"Copy\tCtrl+C");
+            AppendMenuW(hmenu, MF_STRING | (has_sel ? MF_ENABLED : MF_GRAYED),
+                        MP_CTX_CUT, L"Cut\tCtrl+X");
+            AppendMenuW(hmenu, MF_STRING | MF_ENABLED,
+                        MP_CTX_PASTE, L"Paste\tCtrl+V");
+            AppendMenuW(hmenu, MF_STRING | MF_ENABLED,
+                        MP_CTX_SELECT_ALL, L"Select all\tCtrl+A");
+
+            UINT cmd = (UINT)TrackPopupMenuEx(
+                hmenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                sx, sy, hwnd, NULL);
+            DestroyMenu(hmenu);
+
+            switch (cmd) {
+                case MP_CTX_SEND_CALC:
+                    if (ed->cbs.on_send_to_calc) ed->cbs.on_send_to_calc(ed->cbs.user_data);
+                    break;
+                case MP_CTX_EVAL_INLINE:
+                    if (ed->cbs.on_eval_inline) ed->cbs.on_eval_inline(ed->cbs.user_data);
+                    break;
+                case MP_CTX_SEND_SHEET:
+                    if (ed->cbs.on_send_to_sheet) ed->cbs.on_send_to_sheet(ed->cbs.user_data);
+                    break;
+                case MP_CTX_COPY:       mp_editor_copy(ed); break;
+                case MP_CTX_CUT:        mp_editor_cut(ed); break;
+                case MP_CTX_PASTE:      mp_editor_paste(ed); break;
+                case MP_CTX_SELECT_ALL: mp_editor_select_all(ed); break;
+                default: break;
+            }
+            return 0;
+        }
+
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
             SetFocus(hwnd);
@@ -3827,6 +4647,60 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         if (ce < cs) ce = cs;
                         editor_copy_utf8_to_clipboard(ed, ed->text + cs, ce - cs);
                         if (ed->cbs.on_toast) ed->cbs.on_toast(ed->cbs.user_data, "Copied code");
+                        return 0;
+                    }
+                    if (hb->kind == MP_HIT_CODE_LANG && hb->block_idx < ed->block_count) {
+                        static const char *const CODE_LANGS[] = {
+                            "", "javascript", "typescript", "python", "c", "cpp",
+                            "html", "css", "json", "bash", "sql", "markdown", "yaml", "powershell"
+                        };
+                        static const wchar_t *const CODE_LANG_LABELS[] = {
+                            L"Plain text", L"javascript", L"typescript", L"python", L"c", L"cpp",
+                            L"html", L"css", L"json", L"bash", L"sql", L"markdown", L"yaml", L"powershell"
+                        };
+                        const size_t nlangs = sizeof(CODE_LANGS) / sizeof(CODE_LANGS[0]);
+                        size_t fence_line = hb->byte_offset;
+                        char cur_lang[32];
+                        strncpy(cur_lang, ed->blocks[hb->block_idx].code_lang, sizeof(cur_lang) - 1);
+                        cur_lang[sizeof(cur_lang) - 1] = '\0';
+                        size_t cur_lang_len = strlen(cur_lang);
+
+                        POINT pt = { hb->rc.left, hb->rc.bottom };
+                        ClientToScreen(hwnd, &pt);
+
+                        HMENU hmenu = CreatePopupMenu();
+                        if (!hmenu) return 0;
+                        for (size_t k = 0; k < nlangs; k++) {
+                            size_t kl = strlen(CODE_LANGS[k]);
+                            bool is_cur = (kl == cur_lang_len) &&
+                                          (kl == 0 || mp_ascii_ncasecmp(cur_lang, CODE_LANGS[k], kl) == 0);
+                            AppendMenuW(hmenu, MF_STRING | (is_cur ? MF_CHECKED : MF_UNCHECKED),
+                                        (UINT_PTR)(k + 1), CODE_LANG_LABELS[k]);
+                        }
+                        UINT cmd = (UINT)TrackPopupMenuEx(
+                            hmenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                            pt.x, pt.y, hwnd, NULL);
+                        DestroyMenu(hmenu);
+
+                        if (cmd >= 1 && (size_t)(cmd - 1) < nlangs && fence_line < ed->line_count) {
+                            const char *new_lang = CODE_LANGS[cmd - 1];
+                            size_t new_lang_len = strlen(new_lang);
+                            size_t ls = ed->line_starts[fence_line];
+                            size_t le = editor_line_end_lf(ed, fence_line);
+                            MpFence fence;
+                            if (mp_is_fence_open(ed->text + ls, le - ls, &fence)) {
+                                size_t p = 0;
+                                while (ls + p < le && ed->text[ls + p] == ' ') p++;
+                                p += fence.len;
+                                size_t info_start = ls + p;
+                                size_t new_a = ed->anchor;
+                                size_t new_c = ed->caret;
+                                adjust_offset_for_edit(&new_a, info_start, le, new_lang_len);
+                                adjust_offset_for_edit(&new_c, info_start, le, new_lang_len);
+                                editor_apply_edit(ed, info_start, le, new_lang, new_lang_len,
+                                                  new_a, new_c, true, false, false);
+                            }
+                        }
                         return 0;
                     }
                     if (hb->kind == MP_HIT_CHECKBOX && hb->byte_offset < ed->len) {
@@ -3897,7 +4771,8 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 editor_set_selection_internal(ed, ws, we, false, false);
             } else if (ed->click_count >= 3) {
                 size_t li = editor_line_of_offset(ed, off);
-                size_t ls = ed->line_starts[li];
+                size_t ls = (ed->mode == MP_MODE_FORMATTED)
+                            ? editor_line_content_offset(ed, li) : ed->line_starts[li];
                 size_t le = editor_line_end_lf(ed, li);
                 editor_set_selection_internal(ed, ls, le, false, false);
                 ed->click_count = 0;
@@ -3932,6 +4807,7 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             bool new_hover_code = false;
             size_t new_hover_idx = 0;
             bool new_hover_copy = false;
+            bool new_hover_lang = false;
             if (ed->mode == MP_MODE_FORMATTED) {
                 for (size_t i = 0; i < ed->hitbox_count; i++) {
                     const MpHitbox *hb = &ed->hitboxes[i];
@@ -3940,6 +4816,11 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             new_hover_code = true;
                             new_hover_idx  = hb->block_idx;
                             new_hover_copy = true;
+                            hand = true;
+                        } else if (hb->kind == MP_HIT_CODE_LANG) {
+                            new_hover_code = true;
+                            new_hover_idx  = hb->block_idx;
+                            new_hover_lang = true;
                             hand = true;
                         } else if (hb->kind == MP_HIT_CODE_BOX) {
                             new_hover_code = true;
@@ -3954,10 +4835,12 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (new_hover_code != ed->has_hover_code_block ||
                 (new_hover_code && new_hover_idx != ed->hover_code_block_idx) ||
-                new_hover_copy != ed->hover_code_copy) {
+                new_hover_copy != ed->hover_code_copy ||
+                new_hover_lang != ed->hover_code_lang) {
                 ed->has_hover_code_block = new_hover_code;
                 ed->hover_code_block_idx = new_hover_idx;
                 ed->hover_code_copy      = new_hover_copy;
+                ed->hover_code_lang      = new_hover_lang;
                 editor_invalidate(ed);
             }
             SetCursor(LoadCursorW(NULL, hand ? (LPCWSTR)(ULONG_PTR)IDC_HAND : (LPCWSTR)(ULONG_PTR)IDC_IBEAM));
@@ -3966,9 +4849,10 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_MOUSELEAVE:
             ed->tracking_mouse = false;
-            if (ed->has_hover_code_block || ed->hover_code_copy) {
+            if (ed->has_hover_code_block || ed->hover_code_copy || ed->hover_code_lang) {
                 ed->has_hover_code_block = false;
                 ed->hover_code_copy      = false;
+                ed->hover_code_lang      = false;
                 editor_invalidate(ed);
             }
             return 0;
@@ -4187,6 +5071,7 @@ void mp_editor_set_theme(MpEditorView *ed, const MpPalette *pal, const MpFonts *
     if (pal) ed->pal = *pal;
     if (fonts) ed->fonts = fonts;
     ed->dpi = ed->hwnd ? mp_os_get_dpi(ed->hwnd) : 96;
+    if (ed->hwnd) mp_os_apply_dark_scrollbars(ed->hwnd, ed->pal.is_dark);
     editor_refresh_metrics(ed);
     ed->layout_dirty = true;
     editor_ensure_layout(ed);
@@ -4235,6 +5120,7 @@ bool mp_editor_set_body(MpEditorView *ed, const char *utf8, size_t len, MpEditor
     ed->ghost_active = false;
     ed->has_hover_code_block = false;
     ed->hover_code_copy = false;
+    ed->hover_code_lang = false;
     ed->find_count   = 0;
     ed->find_current = -1;
     ed->edit_gen++;
@@ -4269,6 +5155,7 @@ bool mp_editor_switch_mode(MpEditorView *ed, MpEditorMode mode) {
     ed->ghost_active = false;
     ed->has_hover_code_block = false;
     ed->hover_code_copy = false;
+    ed->hover_code_lang = false;
     ed->scroll_x = 0;
     ed->blocks_dirty = true;
     ed->layout_dirty = true;
@@ -4355,36 +5242,240 @@ size_t mp_editor_get_body_byte_len(const MpEditorView *ed) {
     return n;
 }
 
+/* ============================================================================
+ * Formatted Visible-Text Projection (Shared by Status Metrics & Formatted Find)
+ * ============================================================================ */
+
+typedef struct {
+    MpBuf   text;
+    size_t *lf_start;
+    size_t *lf_end;
+    size_t  map_cap;
+    bool    track_map;
+    bool    oom;
+} MpVisTextMap;
+
+static void vis_map_init(MpVisTextMap *m, bool track_map) {
+    memset(m, 0, sizeof(*m));
+    mp_buf_init(&m->text);
+    m->track_map = track_map;
+}
+
+static void vis_map_free(MpVisTextMap *m) {
+    mp_buf_free(&m->text);
+    free(m->lf_start);
+    free(m->lf_end);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool vis_map_push(MpVisTextMap *m, char ch, size_t lf_s, size_t lf_e) {
+    if (m->oom) return false;
+    if (!mp_buf_push_char(&m->text, ch)) {
+        m->oom = true;
+        return false;
+    }
+    if (m->track_map) {
+        size_t idx = m->text.len - 1;
+        if (idx >= m->map_cap) {
+            size_t ncap = m->map_cap ? (m->map_cap * 2) : 256;
+            while (ncap <= idx) ncap *= 2;
+            size_t *ns = (size_t *)realloc(m->lf_start, ncap * sizeof(size_t));
+            if (!ns) { m->oom = true; return false; }
+            m->lf_start = ns;
+            size_t *ne = (size_t *)realloc(m->lf_end, ncap * sizeof(size_t));
+            if (!ne) { m->oom = true; return false; }
+            m->lf_end = ne;
+            m->map_cap = ncap;
+        }
+        m->lf_start[idx] = lf_s;
+        m->lf_end[idx]   = lf_e;
+    }
+    return true;
+}
+
+static void vis_map_push_range(MpVisTextMap *m, const char *buf,
+                               size_t s, size_t e, size_t clip_from, size_t clip_to) {
+    if (s < clip_from) s = clip_from;
+    if (e > clip_to)   e = clip_to;
+    for (size_t p = s; p < e; p++) {
+        if (!vis_map_push(m, buf[p], p, p + 1)) return;
+    }
+}
+
+static void vis_map_push_inlines(MpVisTextMap *m, const char *text,
+                                 size_t seg_s, size_t seg_e,
+                                 size_t clip_from, size_t clip_to) {
+    if (seg_e <= seg_s || seg_e <= clip_from || seg_s >= clip_to) return;
+    MpVisRun runs[128];
+    size_t nruns = parse_vis_inlines(text, seg_s, seg_e - seg_s, 0, runs, 128, 0);
+    for (size_t i = 0; i < nruns; i++) {
+        const MpVisRun *r = &runs[i];
+        if (r->kind == MP_SPAN_IMAGE) continue;
+        vis_map_push_range(m, text, r->src_start, r->src_end, clip_from, clip_to);
+    }
+}
+
+static bool editor_build_visible_text(const MpEditorView *ed, size_t clip_from, size_t clip_to,
+                                      bool track_map, MpVisTextMap *out) {
+    vis_map_init(out, track_map);
+    if (!ed || !ed->text || ed->len == 0) return true;
+    if (clip_from > ed->len) clip_from = ed->len;
+    if (clip_to   > ed->len) clip_to   = ed->len;
+    if (clip_to <= clip_from) return true;
+
+    MpEditorView *mut = (MpEditorView *)ed;
+    if (mut->blocks_dirty) editor_rebuild_blocks(mut);
+
+    for (size_t bi = 0; bi < ed->block_count && !out->oom; bi++) {
+        const MpVisBlock *b = &ed->blocks[bi];
+        if (b->src_end < clip_from) continue;
+        if (b->src_start > clip_to) break;
+
+        switch (b->kind) {
+            case MP_VBLK_BLANK:
+            case MP_VBLK_HR:
+                break;
+
+            case MP_VBLK_HEADING:
+            case MP_VBLK_BLOCKQUOTE:
+            case MP_VBLK_LIST_ITEM:
+            case MP_VBLK_PARAGRAPH:
+                vis_map_push_inlines(out, ed->text, b->content_offset, b->src_end, clip_from, clip_to);
+                break;
+
+            case MP_VBLK_CODE: {
+                size_t first_cl = (b->fence_char != '\0') ? (b->line_start + 1) : b->line_start;
+                size_t last_cl  = (b->line_end > b->line_start) ? b->line_end : b->line_start;
+                bool empty_fenced = false;
+                if (b->fence_char != '\0' && b->line_end >= first_cl) {
+                    size_t cls = ed->line_starts[b->line_end];
+                    size_t cle = editor_line_end_lf(ed, b->line_end);
+                    MpFence f = { b->fence_char, b->fence_len };
+                    if (mp_is_fence_close(ed->text + cls, cle - cls, f)) {
+                        if (b->line_end == first_cl) empty_fenced = true;
+                        else last_cl = b->line_end - 1;
+                    }
+                }
+                if (!empty_fenced) {
+                    for (size_t li = first_cl; li <= last_cl && li < ed->line_count && !out->oom; li++) {
+                        size_t ls = ed->line_starts[li];
+                        size_t le = editor_line_end_lf(ed, li);
+                        size_t code_ls = ls;
+                        if (b->fence_char == '\0' && le - ls >= 4 && memcmp(ed->text + ls, "    ", 4) == 0) {
+                            code_ls = ls + 4;
+                        }
+                        vis_map_push_range(out, ed->text, code_ls, le, clip_from, clip_to);
+                        if (li < last_cl && le >= clip_from && le < clip_to) {
+                            vis_map_push(out, '\n', le, le + 1);
+                        }
+                    }
+                }
+                break;
+            }
+
+            case MP_VBLK_TABLE: {
+                size_t cell_s[32], cell_e[32];
+                for (size_t li = b->line_start; li <= b->line_end && li < ed->line_count && !out->oom; li++) {
+                    if (li == b->line_start + 1) continue; /* skip delimiter row */
+                    size_t ls = ed->line_starts[li];
+                    size_t le = editor_line_end_lf(ed, li);
+                    if (b->table_cols > 0 && b->table_cols <= 32) {
+                        size_t ncols = locate_table_row_cells(ed->text, ls, le, b->table_cols, cell_s, cell_e);
+                        for (size_t c = 0; c < ncols && !out->oom; c++) {
+                            if (c > 0 && cell_s[c] > clip_from && cell_e[c - 1] < clip_to) {
+                                vis_map_push(out, '\t', cell_e[c - 1], cell_s[c]);
+                            }
+                            vis_map_push_inlines(out, ed->text, cell_s[c], cell_e[c], clip_from, clip_to);
+                        }
+                    } else {
+                        vis_map_push_inlines(out, ed->text, ls, le, clip_from, clip_to);
+                    }
+                    bool has_next_row = (li + 1 <= b->line_end && li + 1 != b->line_start + 1) ||
+                                        (li + 2 <= b->line_end && li + 1 == b->line_start + 1);
+                    if (has_next_row && le >= clip_from && le < clip_to) {
+                        vis_map_push(out, '\n', le, le + 1);
+                    }
+                }
+                break;
+            }
+
+            case MP_VBLK_HTML: {
+                for (size_t li = b->line_start; li <= b->line_end && li < ed->line_count && !out->oom; li++) {
+                    size_t ls = ed->line_starts[li];
+                    size_t le = editor_line_end_lf(ed, li);
+                    vis_map_push_range(out, ed->text, ls, le, clip_from, clip_to);
+                    if (li < b->line_end && le >= clip_from && le < clip_to) {
+                        vis_map_push(out, '\n', le, le + 1);
+                    }
+                }
+                break;
+            }
+        }
+
+        if (bi + 1 < ed->block_count && b->src_end >= clip_from && b->src_end < clip_to) {
+            vis_map_push(out, '\n', b->src_end, b->src_end + 1);
+        }
+    }
+
+    return !out->oom;
+}
+
 void mp_editor_get_status(const MpEditorView *ed, MpEditorStatus *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!ed) return;
 
     MpEditorView *mut = (MpEditorView *)ed;
-    if (mut->stats_gen != ed->edit_gen) {
-        mut->cached_stats = mp_text_stats(ed->text ? ed->text : "", ed->len);
-        mut->stats_gen = ed->edit_gen;
+    if (mut->stats_gen != ed->edit_gen || mut->stats_mode != ed->mode) {
+        if (ed->mode == MP_MODE_FORMATTED) {
+            MpVisTextMap vm;
+            if (editor_build_visible_text(ed, 0, ed->len, false, &vm)) {
+                mut->cached_stats = mp_text_stats(vm.text.data ? vm.text.data : "", vm.text.len);
+            } else {
+                mut->cached_stats = mp_text_stats(ed->text ? ed->text : "", ed->len);
+            }
+            vis_map_free(&vm);
+        } else {
+            mut->cached_stats = mp_text_stats(ed->text ? ed->text : "", ed->len);
+        }
+        mut->stats_gen  = ed->edit_gen;
+        mut->stats_mode = ed->mode;
     }
     out->chars = ed->cached_stats.chars;
     out->words = ed->cached_stats.words;
     out->lines = ed->cached_stats.lines;
 
-    /* O(log L + line_col) 1-based caret line/column matching mp_text_line_col */
+    /* 1-based caret line/column: visible codepoints from c_off in Formatted, raw in Raw */
     size_t line = editor_line_of_offset(ed, ed->caret);
     out->caret_line = line + 1;
     size_t ls = ed->line_starts[line];
-    size_t col = 1;
-    size_t p = ls;
-    while (p < ed->caret && p < ed->len) {
-        mp_utf8_next(ed->text, ed->caret, &p);
-        col++;
+    if (ed->mode == MP_MODE_FORMATTED) {
+        out->caret_col = editor_formatted_vis_col(ed, line, ed->caret) + 1;
+    } else {
+        size_t col = 1;
+        size_t p = ls;
+        while (p < ed->caret && p < ed->len) {
+            mp_utf8_next(ed->text, ed->caret, &p);
+            col++;
+        }
+        out->caret_col = col;
     }
-    out->caret_col = col;
 
     size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
     size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
     if (smax > smin) {
-        MpTextStats ss = mp_text_stats(ed->text + smin, smax - smin);
+        MpTextStats ss;
+        if (ed->mode == MP_MODE_FORMATTED) {
+            MpVisTextMap svm;
+            if (editor_build_visible_text(ed, smin, smax, false, &svm)) {
+                ss = mp_text_stats(svm.text.data ? svm.text.data : "", svm.text.len);
+            } else {
+                ss = mp_text_stats(ed->text + smin, smax - smin);
+            }
+            vis_map_free(&svm);
+        } else {
+            ss = mp_text_stats(ed->text + smin, smax - smin);
+        }
         out->has_selection = true;
         out->sel_chars     = ss.chars;
         out->sel_words     = ss.words;
@@ -5233,12 +6324,45 @@ size_t mp_editor_replace_all(MpEditorView *ed, const MpFindMatch *matches,
 bool mp_editor_find_matches(const MpEditorView *ed, const char *query, size_t query_len,
                             const MpFindOptions *opts, MpFindResult *out) {
     if (!ed || !out) return false;
-    bool ok = mp_find_matches(ed->text ? ed->text : "", ed->len, query, query_len, opts, out);
-    if (ok && (ed->use_crlf || ed->has_bom)) {
+    if (ed->mode == MP_MODE_RAW) {
+        bool ok = mp_find_matches(ed->text ? ed->text : "", ed->len, query, query_len, opts, out);
+        if (ok && (ed->use_crlf || ed->has_bom)) {
+            for (size_t i = 0; i < out->count; i++) {
+                out->items[i].start = editor_lf_to_body_offset(ed, out->items[i].start);
+                out->items[i].end   = editor_lf_to_body_offset(ed, out->items[i].end);
+            }
+        }
+        return ok;
+    }
+
+    /* MP_MODE_FORMATTED: search visible text only and map matches back to body offsets */
+    MpVisTextMap vm;
+    if (!editor_build_visible_text(ed, 0, ed->len, true, &vm)) {
+        vis_map_free(&vm);
+        return false;
+    }
+    const char *vtext = vm.text.data ? vm.text.data : "";
+    size_t vlen = vm.text.len;
+    bool ok = mp_find_matches(vtext, vlen, query, query_len, opts, out);
+    if (ok) {
         for (size_t i = 0; i < out->count; i++) {
-            out->items[i].start = editor_lf_to_body_offset(ed, out->items[i].start);
-            out->items[i].end   = editor_lf_to_body_offset(ed, out->items[i].end);
+            size_t vs = out->items[i].start;
+            size_t ve = out->items[i].end;
+            size_t lf_s = 0, lf_e = 0;
+            if (ve > vs && vs < vlen && ve <= vlen) {
+                lf_s = vm.lf_start[vs];
+                lf_e = vm.lf_end[ve - 1];
+            } else if (vs < vlen) {
+                lf_s = vm.lf_start[vs];
+                lf_e = lf_s;
+            } else {
+                lf_s = ed->len;
+                lf_e = ed->len;
+            }
+            out->items[i].start = editor_lf_to_body_offset(ed, lf_s);
+            out->items[i].end   = editor_lf_to_body_offset(ed, lf_e);
         }
     }
+    vis_map_free(&vm);
     return ok;
 }
