@@ -5,12 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MP_CALC_PANE_CLASS       L"MarkpadCalcPane"
-#define ID_CALC_EXPR_EDIT        1201
+#define MP_CALC_PANE_CLASS        L"MarkpadCalcPane"
+#define ID_CALC_EXPR_EDIT         1201
 #define MP_CALC_MAX_VISIBLE_CHIPS 64
-#define MP_CALC_KEY_ROWS         5
-#define MP_CALC_KEY_COLS         4
-#define MP_CALC_KEY_COUNT        (MP_CALC_KEY_ROWS * MP_CALC_KEY_COLS)
+#define MP_CALC_KEY_ROWS          5
+#define MP_CALC_KEY_COLS          4
+#define MP_CALC_KEY_COUNT         (MP_CALC_KEY_ROWS * MP_CALC_KEY_COLS)
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
@@ -18,7 +18,7 @@
 
 typedef enum {
     HIT_NONE = 0,
-    HIT_CLEAR_BTN,
+    HIT_COPY_BTN,
     HIT_RESULT_COPY,
     HIT_INSERT_BTN,
     HIT_CHIP,
@@ -41,19 +41,22 @@ typedef struct {
 typedef struct {
     const wchar_t *label;
     const char    *insert_text; /* NULL for special actions */
-    int            kind;        /* 0=digit, 1=op, 2=action, 3=equals */
+    int            kind;        /* 0=digit, 1=operator, 2=equals */
 } CalcKeyDef;
 
+/* Exact 1:1 Electron 5x4 keypad layout (src/main.js) */
 static const CalcKeyDef k_keypad[MP_CALC_KEY_COUNT] = {
-    { L"C",      NULL, 2 }, { L"(",      "(",  1 }, { L")",      ")",  1 }, { L"\x00F7", "/",  1 },
+    { L"C",      NULL, 1 }, { L"%",      "%",  1 }, { L"\x232B", NULL, 1 }, { L"\x00F7", "/",  1 },
     { L"7",      "7",  0 }, { L"8",      "8",  0 }, { L"9",      "9",  0 }, { L"\x00D7", "*",  1 },
     { L"4",      "4",  0 }, { L"5",      "5",  0 }, { L"6",      "6",  0 }, { L"\x2212", "-",  1 },
     { L"1",      "1",  0 }, { L"2",      "2",  0 }, { L"3",      "3",  0 }, { L"+",      "+",  1 },
-    { L"0",      "0",  0 }, { L".",      ".",  0 }, { L"\x2190", NULL, 2 }, { L"=",      NULL, 3 }
+    { L"\x00B1", NULL, 1 }, { L"0",      "0",  0 }, { L".",      ".",  0 }, { L"=",      NULL, 2 }
 };
 
 #define KEY_IDX_CLEAR     0
-#define KEY_IDX_BACKSPACE 18
+#define KEY_IDX_PERCENT   1
+#define KEY_IDX_BACKSPACE 2
+#define KEY_IDX_NEGATE    16
 #define KEY_IDX_EQUALS    19
 
 struct MpCalcPane {
@@ -69,6 +72,8 @@ struct MpCalcPane {
     HWND                edit_expr;
     WNDPROC             orig_edit_proc;
     HBRUSH              edit_brush;
+    HFONT               chip_font;
+    HFONT               key_font_compact;
 
     /* Reusable offscreen backbuffer (zero GDI churn across repaints) */
     HDC                 bb_dc;
@@ -87,18 +92,20 @@ struct MpCalcPane {
     bool                preview_has_input;
 
     bool                input_dirty;
+    bool                calc_after_equals;
     bool                suppress_change;
     bool                in_history_nav;
+    bool                is_compact;
 
     /* Layout rects */
-    RECT                rc_header;
-    RECT                rc_clear_btn;
     RECT                rc_expr_box;
-    RECT                rc_result_card;
+    RECT                rc_result_row;
+    RECT                rc_copy_btn;
     RECT                rc_result_copy;
-    RECT                rc_insert_btn;
+    RECT                rc_error_row;
     RECT                rc_chips_strip;
     RECT                rc_keypad[MP_CALC_KEY_COUNT];
+    RECT                rc_insert_btn;
     bool                keypad_visible;
 
     CalcChip            chips[MP_CALC_MAX_VISIBLE_CHIPS];
@@ -114,6 +121,13 @@ struct MpCalcPane {
 /* ============================================================================
  * Utilities & Resource Lifecycle
  * ============================================================================ */
+
+static COLORREF calc_blend_rgb(COLORREF a, COLORREF b, int num, int den) {
+    int r  = (GetRValue(a) * num + GetRValue(b) * (den - num)) / den;
+    int g  = (GetGValue(a) * num + GetGValue(b) * (den - num)) / den;
+    int bl = (GetBValue(a) * num + GetBValue(b) * (den - num)) / den;
+    return RGB(r, g, bl);
+}
 
 static wchar_t *calc_utf8_to_wide(const char *s) {
     if (!s) s = "";
@@ -202,13 +216,39 @@ static bool calc_ensure_backbuffer(MpCalcPane *cp, HDC hdc, int w, int h) {
     return true;
 }
 
-static void calc_rebuild_brush(MpCalcPane *cp) {
+static void calc_free_local_fonts(MpCalcPane *cp) {
+    if (!cp) return;
+    if (cp->chip_font) {
+        DeleteObject(cp->chip_font);
+        cp->chip_font = NULL;
+    }
+    if (cp->key_font_compact) {
+        DeleteObject(cp->key_font_compact);
+        cp->key_font_compact = NULL;
+    }
+}
+
+static void calc_rebuild_resources(MpCalcPane *cp) {
     if (!cp) return;
     if (cp->edit_brush) {
         DeleteObject(cp->edit_brush);
         cp->edit_brush = NULL;
     }
     cp->edit_brush = CreateSolidBrush(cp->pal.bg);
+
+    calc_free_local_fonts(cp);
+    UINT dpi = cp->fonts.dpi ? cp->fonts.dpi : (cp->hwnd ? mp_os_get_dpi(cp->hwnd) : 96);
+    LOGFONTW lf;
+    if (cp->fonts.code && GetObjectW(cp->fonts.code, sizeof(lf), &lf) == sizeof(lf)) {
+        lf.lfHeight = -mp_os_scale(11, dpi);
+        lf.lfWeight = FW_NORMAL;
+        cp->chip_font = CreateFontIndirectW(&lf);
+    }
+    if (cp->fonts.ui && GetObjectW(cp->fonts.ui, sizeof(lf), &lf) == sizeof(lf)) {
+        lf.lfHeight = -mp_os_scale(11, dpi);
+        lf.lfWeight = FW_NORMAL;
+        cp->key_font_compact = CreateFontIndirectW(&lf);
+    }
 }
 
 static bool calc_copy_utf8_to_clipboard(HWND owner, const char *utf8) {
@@ -264,7 +304,7 @@ static bool calc_hit_eq(CalcHit a, CalcHit b) {
  * Evaluation Helpers (Live Preview vs Commit)
  * ============================================================================ */
 
-static const char *calc_current_display_result(const MpCalcPane *cp) {
+static const char *calc_current_valid_result(const MpCalcPane *cp) {
     if (!cp) return NULL;
     if (cp->preview_has_input) {
         if (cp->preview_valid && cp->preview_result[0]) return cp->preview_result;
@@ -274,16 +314,33 @@ static const char *calc_current_display_result(const MpCalcPane *cp) {
     return NULL;
 }
 
+static const char *calc_display_result_text(const MpCalcPane *cp) {
+    if (!cp) return "0";
+    if (cp->preview_has_input && cp->preview_valid && cp->preview_result[0]) {
+        return cp->preview_result;
+    }
+    if (cp->has_committed && cp->committed_result[0]) {
+        return cp->committed_result;
+    }
+    return "0";
+}
+
+static bool calc_has_error(const MpCalcPane *cp) {
+    return cp && cp->preview_has_input && !cp->preview_valid && cp->preview_error[0] != '\0';
+}
+
 static void calc_layout(MpCalcPane *cp);
 
 static void calc_eval_preview_from_text(MpCalcPane *cp, const char *expr) {
     if (!cp) return;
+    bool had_err = calc_has_error(cp);
     cp->preview_result[0] = '\0';
     cp->preview_error[0] = '\0';
     cp->preview_valid = false;
 
     if (calc_is_blank(expr)) {
         cp->preview_has_input = false;
+        if (had_err) calc_layout(cp);
         return;
     }
 
@@ -295,8 +352,11 @@ static void calc_eval_preview_from_text(MpCalcPane *cp, const char *expr) {
         cp->preview_valid = true;
     } else {
         snprintf(cp->preview_error, sizeof(cp->preview_error), "%s",
-                 res.error[0] ? res.error : "Invalid expression");
+                 res.error[0] ? res.error : "Enter a valid number or expression.");
         cp->preview_valid = false;
+    }
+    if (had_err != calc_has_error(cp)) {
+        calc_layout(cp);
     }
 }
 
@@ -316,6 +376,8 @@ static bool calc_commit_expr(MpCalcPane *cp, const char *expr) {
     if (calc_is_blank(expr)) {
         cp->preview_has_input = false;
         cp->input_dirty = false;
+        cp->calc_after_equals = false;
+        calc_layout(cp);
         if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
         return false;
     }
@@ -329,6 +391,7 @@ static bool calc_commit_expr(MpCalcPane *cp, const char *expr) {
         cp->has_committed = true;
         cp->preview_valid = true;
         cp->input_dirty = false;
+        cp->calc_after_equals = true;
         mp_calc_history_reset_nav(&cp->calc);
         calc_layout(cp);
         if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
@@ -336,8 +399,9 @@ static bool calc_commit_expr(MpCalcPane *cp, const char *expr) {
     }
 
     snprintf(cp->preview_error, sizeof(cp->preview_error), "%s",
-             res.error[0] ? res.error : "Invalid expression");
+             res.error[0] ? res.error : "Enter a valid number or expression.");
     cp->preview_valid = false;
+    calc_layout(cp);
     if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
     return false;
 }
@@ -359,8 +423,55 @@ static void calc_insert_into_edit(MpCalcPane *cp, const char *text) {
     SetFocus(cp->edit_expr);
 }
 
+static void calc_insert_var_chip(MpCalcPane *cp, const char *var_name) {
+    if (!cp || !cp->edit_expr || !var_name || !var_name[0]) return;
+    if (cp->calc_after_equals) {
+        cp->calc_after_equals = false;
+        cp->input_dirty = true;
+        mp_calc_history_reset_nav(&cp->calc);
+        calc_set_edit_utf8(cp, var_name, false);
+        calc_eval_preview_from_text(cp, var_name);
+        SetFocus(cp->edit_expr);
+        if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
+        return;
+    }
+    calc_insert_into_edit(cp, var_name);
+}
+
+static void calc_insert_keypad_token(MpCalcPane *cp, const char *text, bool is_digit) {
+    if (!cp || !cp->edit_expr || !text || !text[0]) return;
+    if (cp->calc_after_equals) {
+        cp->calc_after_equals = false;
+        cp->input_dirty = true;
+        mp_calc_history_reset_nav(&cp->calc);
+        if (is_digit) {
+            calc_set_edit_utf8(cp, text, false);
+            calc_eval_preview_from_text(cp, text);
+        } else {
+            char base[96];
+            double ans = 0.0;
+            if (mp_calc_get_var(&cp->calc, "ans", &ans) && mp_format_number(ans, base, sizeof(base))) {
+                /* use numeric ans value */
+            } else if (cp->has_committed && cp->committed_result[0]) {
+                snprintf(base, sizeof(base), "%s", cp->committed_result);
+            } else {
+                snprintf(base, sizeof(base), "0");
+            }
+            char next[128];
+            snprintf(next, sizeof(next), "%s%s", base, text);
+            calc_set_edit_utf8(cp, next, false);
+            calc_eval_preview_from_text(cp, next);
+        }
+        SetFocus(cp->edit_expr);
+        if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
+        return;
+    }
+    calc_insert_into_edit(cp, text);
+}
+
 static void calc_backspace_edit(MpCalcPane *cp) {
     if (!cp || !cp->edit_expr) return;
+    cp->calc_after_equals = false;
     DWORD sel_start = 0, sel_end = 0;
     SendMessageW(cp->edit_expr, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
     if (sel_start == sel_end && sel_start > 0) {
@@ -370,23 +481,50 @@ static void calc_backspace_edit(MpCalcPane *cp) {
     SetFocus(cp->edit_expr);
 }
 
-static void calc_clear_entry(MpCalcPane *cp) {
-    if (!cp) return;
-    calc_set_edit_utf8(cp, "", false);
-    cp->preview_result[0] = '\0';
-    cp->preview_error[0] = '\0';
-    cp->preview_valid = false;
-    cp->preview_has_input = false;
-    cp->input_dirty = false;
+static bool calc_is_wrapped_negation(const char *s, size_t len) {
+    if (!s || len < 4 || s[0] != '-' || s[1] != '(' || s[len - 1] != ')') return false;
+    int depth = 0;
+    for (size_t i = 1; i < len; i++) {
+        if (s[i] == '(') {
+            depth++;
+        } else if (s[i] == ')') {
+            depth--;
+            if (depth == 0 && i < len - 1) return false;
+        }
+    }
+    return depth == 0;
+}
+
+static void calc_negate_edit(MpCalcPane *cp) {
+    if (!cp || !cp->edit_expr) return;
+    char *cur = calc_get_edit_utf8(cp->edit_expr);
+    if (!cur) return;
+    size_t len = strlen(cur);
+    char *next = NULL;
+    if (calc_is_wrapped_negation(cur, len)) {
+        next = mp_strdup_n(cur + 2, len - 3);
+    } else {
+        const char *inner = (len > 0) ? cur : "0";
+        size_t cap = strlen(inner) + 4;
+        next = (char *)malloc(cap);
+        if (next) snprintf(next, cap, "-(%s)", inner);
+    }
+    free(cur);
+    if (!next) return;
+
+    cp->calc_after_equals = false;
+    cp->input_dirty = true;
     mp_calc_history_reset_nav(&cp->calc);
-    if (cp->edit_expr) SetFocus(cp->edit_expr);
+    calc_set_edit_utf8(cp, next, false);
+    calc_eval_preview_from_text(cp, next);
+    free(next);
+    SetFocus(cp->edit_expr);
     if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
 }
 
-static void calc_clear_all(MpCalcPane *cp) {
+static void calc_clear_entry(MpCalcPane *cp) {
     if (!cp) return;
-    mp_calc_clear_vars(&cp->calc);
-    mp_calc_history_reset_nav(&cp->calc);
+    calc_set_edit_utf8(cp, "", false);
     cp->committed_result[0] = '\0';
     cp->has_committed = false;
     cp->preview_result[0] = '\0';
@@ -394,7 +532,8 @@ static void calc_clear_all(MpCalcPane *cp) {
     cp->preview_valid = false;
     cp->preview_has_input = false;
     cp->input_dirty = false;
-    calc_set_edit_utf8(cp, "", false);
+    cp->calc_after_equals = false;
+    mp_calc_history_reset_nav(&cp->calc);
     calc_layout(cp);
     if (cp->edit_expr) SetFocus(cp->edit_expr);
     if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
@@ -409,6 +548,7 @@ static void calc_history_step(MpCalcPane *cp, int direction) {
         cp->in_history_nav = true;
         calc_set_edit_utf8(cp, recalled.data ? recalled.data : "", false);
         cp->in_history_nav = false;
+        cp->calc_after_equals = false;
         cp->input_dirty = true;
         calc_eval_preview_from_text(cp, recalled.data ? recalled.data : "");
         if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
@@ -418,7 +558,7 @@ static void calc_history_step(MpCalcPane *cp, int direction) {
 }
 
 /* ============================================================================
- * Responsive Layout (Zero Clipping at 600x420 @ 150% DPI and 240x140)
+ * Responsive Layout (Exact 1:1 Electron Floating Card + Compact 170dp Parity)
  * ============================================================================ */
 
 static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
@@ -428,7 +568,8 @@ static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
 
     HDC hdc = GetDC(cp->hwnd);
     if (!hdc) return;
-    HGDIOBJ old_font = SelectObject(hdc, cp->fonts.ui_small);
+    HFONT cf = cp->chip_font ? cp->chip_font : cp->fonts.ui_small;
+    HGDIOBJ old_font = SelectObject(hdc, cf);
 
     /* Order: `ans` first (if present), then all user variables */
     size_t order[MP_CALC_MAX_VISIBLE_CHIPS];
@@ -450,9 +591,9 @@ static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
     int top = cp->rc_chips_strip.top;
     int bot = cp->rc_chips_strip.bottom;
     int pad_x = mp_os_scale(7, dpi);
-    int gap_x = mp_os_scale(5, dpi);
-    int max_pill_w = mp_os_scale(116, dpi);
-    int min_pill_w = mp_os_scale(28, dpi);
+    int gap_x = mp_os_scale(4, dpi);
+    int max_pill_w = mp_os_scale(140, dpi);
+    int min_pill_w = mp_os_scale(32, dpi);
 
     for (int k = 0; k < order_count; k++) {
         size_t vi = order[k];
@@ -465,7 +606,7 @@ static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
         }
 
         char label[72];
-        snprintf(label, sizeof(label), "%s=%s", v->name, num_str);
+        snprintf(label, sizeof(label), "%s = %s", v->name, num_str);
 
         wchar_t *wlbl = calc_utf8_to_wide(label);
         SIZE sz = { 0, 0 };
@@ -478,7 +619,6 @@ static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
         if (pill_w < min_pill_w) pill_w = min_pill_w;
         if (pill_w > max_pill_w) pill_w = max_pill_w;
 
-        /* Clean overflow clipping: never extend past right edge of strip */
         if (x + pill_w > right_lim) {
             int rem = right_lim - x;
             if (cp->chip_count == 0 && rem >= min_pill_w) {
@@ -515,13 +655,13 @@ static void calc_layout(MpCalcPane *cp) {
     int h = rc.bottom - rc.top;
     UINT dpi = mp_os_get_dpi(cp->hwnd);
 
-    SetRectEmpty(&cp->rc_header);
-    SetRectEmpty(&cp->rc_clear_btn);
     SetRectEmpty(&cp->rc_expr_box);
-    SetRectEmpty(&cp->rc_result_card);
+    SetRectEmpty(&cp->rc_result_row);
+    SetRectEmpty(&cp->rc_copy_btn);
     SetRectEmpty(&cp->rc_result_copy);
-    SetRectEmpty(&cp->rc_insert_btn);
+    SetRectEmpty(&cp->rc_error_row);
     SetRectEmpty(&cp->rc_chips_strip);
+    SetRectEmpty(&cp->rc_insert_btn);
     for (int i = 0; i < MP_CALC_KEY_COUNT; i++) SetRectEmpty(&cp->rc_keypad[i]);
     cp->keypad_visible = false;
     cp->chip_count = 0;
@@ -532,144 +672,169 @@ static void calc_layout(MpCalcPane *cp) {
         return;
     }
 
-    int pad_x  = mp_os_scale(10, dpi);
-    int pad_y  = mp_os_scale(7, dpi);
-    int gap    = mp_os_scale(6, dpi);
-    int hdr_h  = mp_os_scale(22, dpi);
-    int expr_h = mp_os_scale(28, dpi);
-    int res_h  = mp_os_scale(36, dpi);
-    int chip_h = mp_os_scale(22, dpi);
-
-    if (pad_x * 2 + 40 > w) pad_x = 4;
+    bool compact = (h < mp_os_scale(220, dpi));
+    cp->is_compact = compact;
 
     bool has_chips = (cp->calc.var_count > 0);
-    int want_chips_h = has_chips ? chip_h : 0;
-    int want_chips_gap = has_chips ? gap : 0;
+    bool has_err   = calc_has_error(cp);
 
-    /* Compact height compression so expression box, result & chips NEVER clip even at 240x140 @ 150% DPI */
-    int core_h = pad_y * 2 + hdr_h + gap + expr_h + gap + res_h + want_chips_gap + want_chips_h;
-    if (core_h > h) {
-        pad_y = mp_os_scale(4, dpi);
-        gap   = mp_os_scale(4, dpi);
-        if (pad_y > 4) pad_y = 4;
-        if (gap > 4) gap = 4;
-        want_chips_gap = has_chips ? gap : 0;
-        core_h = pad_y * 2 + hdr_h + gap + expr_h + gap + res_h + want_chips_gap + want_chips_h;
-    }
-    if (core_h > h) {
-        int fixed_chrome = pad_y * 2 + gap * (has_chips ? 3 : 2);
-        int avail = h - fixed_chrome;
-        if (avail < 40) {
-            pad_y = 2;
-            gap = 2;
-            fixed_chrome = pad_y * 2 + gap * (has_chips ? 3 : 2);
-            avail = h - fixed_chrome;
-        }
-        if (avail < 20) avail = 20;
-        int sum = hdr_h + expr_h + res_h + want_chips_h;
-        if (sum > 0) {
-            hdr_h  = (hdr_h  * avail) / sum;
-            expr_h = (expr_h * avail) / sum;
-            res_h  = (res_h  * avail) / sum;
-            if (has_chips) {
-                want_chips_h = avail - hdr_h - expr_h - res_h;
-                if (want_chips_h < 14) want_chips_h = 14;
-            }
-            if (hdr_h  < 14) hdr_h  = 14;
-            if (expr_h < 18) expr_h = 18;
-            if (res_h  < 20) res_h  = 20;
-            /* Final clamp to strictly stay inside h */
-            int excess = (pad_y * 2 + hdr_h + expr_h + res_h + want_chips_h + gap * (has_chips ? 3 : 2)) - h;
-            while (excess > 0 && res_h > 18)  { res_h--;  excess--; }
-            while (excess > 0 && expr_h > 16) { expr_h--; excess--; }
-            while (excess > 0 && hdr_h > 12)  { hdr_h--;  excess--; }
-            while (excess > 0 && has_chips && want_chips_h > 12) { want_chips_h--; excess--; }
+    int margin_x = mp_os_scale(12, dpi);
+    if (margin_x * 2 + 48 > w) margin_x = mp_os_scale(6, dpi);
+    if (margin_x * 2 + 24 > w) margin_x = 3;
+
+    int pad_top  = mp_os_scale(compact ? 3 : 9, dpi);
+    int pad_bot  = mp_os_scale(compact ? 3 : 8, dpi);
+
+    /* Measure expression font height so the EDIT text never clips vertically */
+    int code_h = mp_os_scale(15, dpi);
+    if (cp->fonts.code) {
+        HDC hdc_m = GetDC(cp->hwnd);
+        if (hdc_m) {
+            HGDIOBJ of = SelectObject(hdc_m, cp->fonts.code);
+            TEXTMETRICW tm;
+            memset(&tm, 0, sizeof(tm));
+            if (GetTextMetricsW(hdc_m, &tm) && tm.tmHeight > 0) code_h = tm.tmHeight;
+            SelectObject(hdc_m, of);
+            ReleaseDC(cp->hwnd, hdc_m);
         }
     }
 
-    int left = pad_x + 1; /* keep 1px left border clean */
-    int right = w - pad_x;
-    if (right < left + 20) right = left + 20;
-    if (right > w) right = w;
+    int expr_h   = mp_os_scale(compact ? 22 : 29, dpi);
+    if (expr_h < code_h + 4 && !compact) expr_h = code_h + 4;
+    int res_h    = compact ? mp_os_scale(24, dpi)
+                           : mp_os_scale(has_chips ? 36 : 42, dpi);
+    int err_h    = has_err ? mp_os_scale(compact ? 11 : 14, dpi)
+                           : (compact ? 0 : mp_os_scale(2, dpi));
+    int chip_h   = has_chips ? mp_os_scale(compact ? 18 : 20, dpi) : 0;
+    int chip_gap = has_chips ? mp_os_scale(compact ? 2 : 4, dpi) : 0;
+    int ins_h    = mp_os_scale(compact ? 21 : 30, dpi);
+    int ins_gap  = mp_os_scale(compact ? 2 : 6, dpi);
+    int kp_gap   = mp_os_scale(compact ? 2 : 3, dpi);
+    int top_gap  = mp_os_scale(compact ? 1 : 4, dpi);
+    int kp_top_g = mp_os_scale(compact ? 1 : 3, dpi);
 
-    int y = pad_y;
+    /* Check if pane is extremely short (< 130dp): hide keypad & compress gracefully */
+    bool allow_keypad = (h >= mp_os_scale(130, dpi)) && ((w - margin_x * 2) >= mp_os_scale(80, dpi));
 
-    /* 1. Header strip: "Calculator" + "Clear" button */
-    SetRect(&cp->rc_header, left, y, right, y + hdr_h);
-    int clear_w = mp_os_scale(46, dpi);
-    if (clear_w > (right - left) / 2) clear_w = (right - left) / 2;
-    SetRect(&cp->rc_clear_btn, right - clear_w, y, right, y + hdr_h);
-    y += hdr_h + gap;
+    /* Reserve bottom insert button height first so it NEVER clips */
+    int ins_total = ins_gap + ins_h + pad_bot;
+    int core_h = pad_top + expr_h + top_gap + res_h + err_h + chip_h + chip_gap + ins_total;
 
-    /* 2. Expression input box */
+    if (core_h > h) {
+        pad_top  = 2;
+        pad_bot  = 2;
+        top_gap  = 2;
+        ins_gap  = 2;
+        chip_gap = has_chips ? 2 : 0;
+        ins_total = ins_gap + ins_h + pad_bot;
+        core_h = pad_top + expr_h + top_gap + res_h + err_h + chip_h + chip_gap + ins_total;
+        int excess = core_h - h;
+        while (excess > 0 && res_h > mp_os_scale(18, dpi))  { res_h--;  excess--; }
+        while (excess > 0 && ins_h > mp_os_scale(16, dpi))  { ins_h--;  excess--; }
+        while (excess > 0 && expr_h > mp_os_scale(16, dpi)) { expr_h--; excess--; }
+        while (excess > 0 && has_chips && chip_h > mp_os_scale(14, dpi)) { chip_h--; excess--; }
+        while (excess > 0 && has_err && err_h > mp_os_scale(9, dpi))     { err_h--;  excess--; }
+        ins_total = ins_gap + ins_h + pad_bot;
+    }
+
+    int left  = margin_x;
+    int right = w - margin_x;
+    if (right < left + 20) { left = 2; right = w - 2; }
+
+    int y = pad_top;
+
+    /* 1. Expression input box (#calc-expression) */
     SetRect(&cp->rc_expr_box, left, y, right, y + expr_h);
     if (cp->edit_expr) {
-        int inset_x = mp_os_scale(6, dpi);
-        int inset_y = mp_os_scale(4, dpi);
-        if (inset_y * 2 + 12 > expr_h) inset_y = (expr_h > 14) ? (expr_h - 14) / 2 : 1;
+        int inset_x = mp_os_scale(compact ? 6 : 9, dpi);
+        int box_h = cp->rc_expr_box.bottom - cp->rc_expr_box.top;
+        int eh = (code_h <= box_h - 2) ? code_h : (box_h - 2);
+        if (eh < 10) eh = 10;
+        int inset_y = (box_h - eh) / 2;
         if (inset_y < 1) inset_y = 1;
         int ex = cp->rc_expr_box.left + inset_x;
         int ey = cp->rc_expr_box.top + inset_y;
         int ew = (cp->rc_expr_box.right - cp->rc_expr_box.left) - inset_x * 2;
-        int eh = (cp->rc_expr_box.bottom - cp->rc_expr_box.top) - inset_y * 2;
         if (ew < 8) ew = 8;
-        if (eh < 8) eh = 8;
         MoveWindow(cp->edit_expr, ex, ey, ew, eh, TRUE);
         ShowWindow(cp->edit_expr, SW_SHOW);
     }
-    y += expr_h + gap;
+    y += expr_h + top_gap;
 
-    /* 3. Result readout bar + compact Insert pill */
-    SetRect(&cp->rc_result_card, left, y, right, y + res_h);
-    int ins_w = mp_os_scale(50, dpi);
-    int ins_pad = mp_os_scale(5, dpi);
-    if (ins_pad * 2 + 16 > res_h) ins_pad = 2;
-    if (ins_w > (right - left) / 2) ins_w = (right - left) / 3;
-    int ins_h = res_h - ins_pad * 2;
-    if (ins_h < 14) ins_h = 14;
-    int ins_y = y + (res_h - ins_h) / 2;
-    SetRect(&cp->rc_insert_btn, right - ins_pad - ins_w, ins_y, right - ins_pad, ins_y + ins_h);
-    SetRect(&cp->rc_result_copy, left, y, cp->rc_insert_btn.left - mp_os_scale(4, dpi), y + res_h);
+    /* 2. Result row (.calc-result-row): left 24x24 copy button + right big result */
+    int copy_inset = mp_os_scale(10, dpi);
+    int copy_sz = mp_os_scale(compact ? 20 : 24, dpi);
+    if (copy_sz > res_h) copy_sz = res_h;
+    if (copy_sz < 14) copy_sz = 14;
+    int copy_y = y + (res_h - copy_sz) / 2;
+    SetRect(&cp->rc_result_row, copy_inset, y, w - mp_os_scale(4, dpi), y + res_h);
+    SetRect(&cp->rc_copy_btn, copy_inset, copy_y, copy_inset + copy_sz, copy_y + copy_sz);
+    int res_left = cp->rc_copy_btn.right + mp_os_scale(4, dpi);
+    int res_right = w - mp_os_scale(compact ? 12 : 16, dpi);
+    if (res_right < res_left + 16) res_right = right;
+    SetRect(&cp->rc_result_copy, res_left, y, res_right, y + res_h);
     y += res_h;
 
-    /* 4. Variable chip strip (only when variables exist) */
-    if (has_chips) {
-        y += gap;
-        int chip_bot = y + want_chips_h;
-        if (chip_bot > h - 2) chip_bot = h - 2;
-        if (chip_bot > y + 8) {
+    /* 3. Thin right-aligned error line (#calc-error, collapses to 0-2px when empty) */
+    if (err_h > 0) {
+        int err_pad = mp_os_scale(15, dpi);
+        int er_l = (err_pad < left) ? err_pad : left;
+        int er_r = (w - err_pad > er_l + 16) ? (w - err_pad) : right;
+        SetRect(&cp->rc_error_row, er_l, y, er_r, y + err_h);
+        y += err_h;
+    }
+
+    /* 4. Variable chip strip (#calc-vars, hidden 0px when no vars) */
+    if (has_chips && chip_h > 0) {
+        int chip_bot = y + chip_h;
+        if (chip_bot <= h - ins_total) {
             SetRect(&cp->rc_chips_strip, left, y, right, chip_bot);
             calc_build_chips(cp, dpi);
-            y = chip_bot;
+            y = chip_bot + chip_gap;
         }
     }
 
-    /* 5. 5x4 Keypad: strictly hidden when pane height < mp_os_scale(175, dpi) */
-    int kp_min_pane_h = mp_os_scale(175, dpi);
-    int kp_top = y + gap;
-    int kp_bot = h - pad_y;
+    /* 5. Exact 5x4 Keypad (#calc-keys): visible down to compact 170dp (hidden if < 130dp) */
+    int ins_top = h - pad_bot - ins_h;
+    if (ins_top < y + 2) ins_top = y + 2;
+    int kp_top = y + (has_chips ? 0 : kp_top_g);
+    int kp_bot = ins_top - ins_gap;
     int kp_avail_h = kp_bot - kp_top;
-    int kp_min_grid_h = mp_os_scale(70, dpi);
-    if (h >= kp_min_pane_h && kp_avail_h >= kp_min_grid_h && (right - left) >= mp_os_scale(80, dpi)) {
+    int min_row_h = mp_os_scale(10, dpi);
+    int min_grid_h = min_row_h * MP_CALC_KEY_ROWS + kp_gap * (MP_CALC_KEY_ROWS - 1);
+
+    if (allow_keypad && kp_avail_h >= min_grid_h) {
         cp->keypad_visible = true;
-        int kgap = mp_os_scale(4, dpi);
         int kw_total = right - left;
-        int kh_total = kp_avail_h;
-        int cell_w = (kw_total - kgap * (MP_CALC_KEY_COLS - 1)) / MP_CALC_KEY_COLS;
-        int cell_h = (kh_total - kgap * (MP_CALC_KEY_ROWS - 1)) / MP_CALC_KEY_ROWS;
-        int max_cell_h = mp_os_scale(36, dpi);
-        if (cell_h > max_cell_h) cell_h = max_cell_h;
+        int cell_w = (kw_total - kp_gap * (MP_CALC_KEY_COLS - 1)) / MP_CALC_KEY_COLS;
+        int cell_h = (kp_avail_h - kp_gap * (MP_CALC_KEY_ROWS - 1)) / MP_CALC_KEY_ROWS;
+        int target_row_h = compact ? mp_os_scale(20, dpi)
+                                   : mp_os_scale(has_chips ? 24 : 26, dpi);
+        if (cell_h > target_row_h) cell_h = target_row_h;
         if (cell_w < 12) cell_w = 12;
-        if (cell_h < 12) cell_h = 12;
+        if (cell_h < min_row_h) cell_h = min_row_h;
 
         for (int r = 0; r < MP_CALC_KEY_ROWS; r++) {
-            int ry = kp_top + r * (cell_h + kgap);
+            int ry = kp_top + r * (cell_h + kp_gap);
             for (int c = 0; c < MP_CALC_KEY_COLS; c++) {
-                int cx = left + c * (cell_w + kgap);
+                int cx = left + c * (cell_w + kp_gap);
                 int cr = (c == MP_CALC_KEY_COLS - 1) ? right : (cx + cell_w);
                 SetRect(&cp->rc_keypad[r * MP_CALC_KEY_COLS + c], cx, ry, cr, ry + cell_h);
             }
         }
+        int kp_used_bot = kp_top + MP_CALC_KEY_ROWS * cell_h + (MP_CALC_KEY_ROWS - 1) * kp_gap;
+        /* Anchor bottom Insert button cleanly right under keypad (matching CSS margin: 6dp 12dp 8dp) */
+        int natural_ins_top = kp_used_bot + ins_gap;
+        if (natural_ins_top + ins_h <= h - pad_bot) {
+            ins_top = natural_ins_top;
+        }
+    }
+
+    /* 6. Full-width Bottom Insert Button (#calc-insert) */
+    int ins_bot = ins_top + ins_h;
+    if (ins_bot > h - 2) ins_bot = h - 2;
+    if (ins_bot > ins_top + 10) {
+        SetRect(&cp->rc_insert_btn, left, ins_top, right, ins_bot);
     }
 }
 
@@ -681,16 +846,16 @@ static CalcHit calc_hit_test(const MpCalcPane *cp, POINT pt) {
     CalcHit none = { HIT_NONE, -1 };
     if (!cp) return none;
 
-    if (!IsRectEmpty(&cp->rc_clear_btn) && PtInRect(&cp->rc_clear_btn, pt)) {
-        CalcHit h = { HIT_CLEAR_BTN, 0 };
-        return h;
-    }
-    if (!IsRectEmpty(&cp->rc_insert_btn) && PtInRect(&cp->rc_insert_btn, pt)) {
-        CalcHit h = { HIT_INSERT_BTN, 0 };
+    if (!IsRectEmpty(&cp->rc_copy_btn) && PtInRect(&cp->rc_copy_btn, pt)) {
+        CalcHit h = { HIT_COPY_BTN, 0 };
         return h;
     }
     if (!IsRectEmpty(&cp->rc_result_copy) && PtInRect(&cp->rc_result_copy, pt)) {
         CalcHit h = { HIT_RESULT_COPY, 0 };
+        return h;
+    }
+    if (!IsRectEmpty(&cp->rc_insert_btn) && PtInRect(&cp->rc_insert_btn, pt)) {
+        CalcHit h = { HIT_INSERT_BTN, 0 };
         return h;
     }
     for (int i = 0; i < cp->chip_count; i++) {
@@ -708,6 +873,76 @@ static CalcHit calc_hit_test(const MpCalcPane *cp, POINT pt) {
         }
     }
     return none;
+}
+
+/* ============================================================================
+ * Vector Icon Helpers (Zero Missing-Glyph Tofu on WinXP..Win11, Zero GDI Leaks)
+ * ============================================================================ */
+
+static void calc_draw_copy_icon(HDC hdc, const RECT *btn_rc, COLORREF bg, COLORREF fg, UINT dpi) {
+    int cx = (btn_rc->left + btn_rc->right) / 2;
+    int cy = (btn_rc->top + btn_rc->bottom) / 2;
+    int bw = mp_os_scale(7, dpi);
+    int bh = mp_os_scale(8, dpi);
+    int off = mp_os_scale(3, dpi);
+    if (bw < 5) bw = 5;
+    if (bh < 6) bh = 6;
+    if (off < 2) off = 2;
+
+    int total_w = bw + off;
+    int total_h = bh + off;
+    int x0 = cx - total_w / 2;
+    int y0 = cy - total_h / 2;
+
+    RECT back_rc  = { x0, y0, x0 + bw, y0 + bh };
+    RECT front_rc = { x0 + off, y0 + off, x0 + off + bw, y0 + off + bh };
+    mp_draw_rect_border(hdc, &back_rc, fg);
+    mp_fill_rect(hdc, &front_rc, bg);
+    mp_draw_rect_border(hdc, &front_rc, fg);
+}
+
+static void calc_draw_backspace_icon(HDC hdc, const RECT *key_rc, COLORREF fg, UINT dpi) {
+    int cx = (key_rc->left + key_rc->right) / 2;
+    int cy = (key_rc->top + key_rc->bottom) / 2;
+    int kh = key_rc->bottom - key_rc->top;
+    int kw = key_rc->right - key_rc->left;
+
+    int iw = mp_os_scale(13, dpi);
+    int ih = mp_os_scale(9, dpi);
+    if (ih > kh - 6) ih = kh - 6;
+    if (iw > kw - 8) iw = kw - 8;
+    if (ih < 6) ih = 6;
+    if (iw < 9) iw = 9;
+    int tip = ih / 2;
+
+    int left = cx - iw / 2;
+    int right = left + iw;
+    int top = cy - ih / 2;
+    int bot = top + ih;
+
+    POINT poly[6];
+    poly[0].x = left;       poly[0].y = cy;
+    poly[1].x = left + tip; poly[1].y = top;
+    poly[2].x = right;      poly[2].y = top;
+    poly[3].x = right;      poly[3].y = bot;
+    poly[4].x = left + tip; poly[4].y = bot;
+    poly[5].x = left;       poly[5].y = cy;
+
+    HPEN pen = CreatePen(PS_SOLID, 1, fg);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    Polyline(hdc, poly, 6);
+
+    /* Small 'x' inside the right box portion */
+    int x_cx = (left + tip + right) / 2;
+    int xr = ih / 4;
+    if (xr < 2) xr = 2;
+    MoveToEx(hdc, x_cx - xr, cy - xr, NULL);
+    LineTo(hdc, x_cx + xr + 1, cy + xr + 1);
+    MoveToEx(hdc, x_cx + xr, cy - xr, NULL);
+    LineTo(hdc, x_cx - xr - 1, cy + xr + 1);
+
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
 }
 
 /* ============================================================================
@@ -733,106 +968,74 @@ static void calc_paint(MpCalcPane *cp) {
 
     HDC mem = cp->bb_dc;
     UINT dpi = mp_os_get_dpi(cp->hwnd);
-    int rad = mp_os_scale(5, dpi);
-    int pill_rad = mp_os_scale(4, dpi);
+    int card_rad = mp_os_scale(6, dpi);
+    int ctrl_rad = mp_os_scale(4, dpi);
 
-    /* Background + crisp sidebar borders */
+    /* 1. Floating card chrome: pal.panel fill + crisp 6dp rounded border in pal.line_strong */
     mp_fill_rect(mem, &rc, cp->pal.panel);
-    RECT left_sep = { 0, 0, 1, h };
-    mp_fill_rect(mem, &left_sep, cp->pal.line);
-    RECT bot_sep = { 0, h - 1, w, h };
-    mp_fill_rect(mem, &bot_sep, cp->pal.line);
+    mp_draw_round_rect(mem, &rc, card_rad, cp->pal.panel, cp->pal.line_strong);
 
     SetBkMode(mem, TRANSPARENT);
-    HGDIOBJ orig_font = SelectObject(mem, cp->fonts.ui_bold);
+    HGDIOBJ orig_font = SelectObject(mem, cp->fonts.ui);
 
-    /* 1. Header strip */
-    if (!IsRectEmpty(&cp->rc_header)) {
-        RECT title_rc = cp->rc_header;
-        title_rc.right = cp->rc_clear_btn.left - mp_os_scale(6, dpi);
-        SetTextColor(mem, cp->pal.text);
-        DrawTextW(mem, L"Calculator", -1, &title_rc,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-        /* Clear button */
-        CalcHit clr_id = { HIT_CLEAR_BTN, 0 };
-        bool clr_press = calc_hit_eq(cp->pressed, clr_id);
-        bool clr_hover = calc_hit_eq(cp->hover, clr_id);
-        COLORREF clr_fill = clr_press ? cp->pal.selected : (clr_hover ? cp->pal.hover : cp->pal.surface_subtle);
-        COLORREF clr_bdr  = (clr_press || clr_hover) ? cp->pal.line_strong : cp->pal.line;
-        mp_draw_round_rect(mem, &cp->rc_clear_btn, pill_rad, clr_fill, clr_bdr);
-        SelectObject(mem, cp->fonts.ui_small);
-        SetTextColor(mem, clr_hover ? cp->pal.text : cp->pal.muted);
-        RECT tr = cp->rc_clear_btn;
-        DrawTextW(mem, L"Clear", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
-
-    /* 2. Expression EDIT container box */
+    /* 2. Expression EDIT container box (#calc-expression) */
     if (!IsRectEmpty(&cp->rc_expr_box)) {
         HWND focused = GetFocus();
-        COLORREF bdr = (focused == cp->edit_expr) ? cp->pal.accent : cp->pal.line_strong;
-        mp_draw_round_rect(mem, &cp->rc_expr_box, rad, cp->pal.bg, bdr);
+        COLORREF bdr = (focused == cp->edit_expr) ? cp->pal.accent : cp->pal.line;
+        mp_draw_round_rect(mem, &cp->rc_expr_box, ctrl_rad, cp->pal.bg, bdr);
     }
 
-    /* 3. Result readout card + Insert pill */
-    if (!IsRectEmpty(&cp->rc_result_card)) {
-        CalcHit res_id = { HIT_RESULT_COPY, 0 };
-        bool res_hover = calc_hit_eq(cp->hover, res_id) && (calc_current_display_result(cp) != NULL);
-        COLORREF card_fill = res_hover ? cp->pal.surface_subtle : cp->pal.bg;
-        COLORREF card_bdr  = (cp->preview_has_input && !cp->preview_valid) ? cp->pal.danger : cp->pal.line_strong;
-        mp_draw_round_rect(mem, &cp->rc_result_card, rad, card_fill, card_bdr);
-
-        /* Result or error text */
-        RECT txt_rc = cp->rc_result_copy;
-        txt_rc.left  += mp_os_scale(8, dpi);
-        txt_rc.right -= mp_os_scale(4, dpi);
-        if (txt_rc.right > txt_rc.left) {
-            bool is_err = (cp->preview_has_input && !cp->preview_valid && cp->preview_error[0] != '\0');
-            const char *disp = is_err ? cp->preview_error
-                             : (calc_current_display_result(cp) ? calc_current_display_result(cp) : "0");
-            int avail_h = txt_rc.bottom - txt_rc.top;
-            if (is_err) {
-                SelectObject(mem, cp->fonts.ui_small);
-                SetTextColor(mem, cp->pal.danger);
-            } else {
-                HFONT rf = (avail_h >= mp_os_scale(28, dpi)) ? cp->fonts.calc_result : cp->fonts.ui_bold;
-                SelectObject(mem, rf);
-                SetTextColor(mem, calc_current_display_result(cp) ? cp->pal.accent : cp->pal.muted);
-            }
-            wchar_t *wd = calc_utf8_to_wide(disp);
-            if (wd) {
-                UINT fmt = (is_err ? DT_LEFT : DT_RIGHT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
-                DrawTextW(mem, wd, -1, &txt_rc, fmt);
-                free(wd);
-            }
+    /* 3. Result row (.calc-result-row): copy icon button + big right-aligned result */
+    if (!IsRectEmpty(&cp->rc_copy_btn)) {
+        CalcHit cpy_id = { HIT_COPY_BTN, 0 };
+        bool cpy_press = calc_hit_eq(cp->pressed, cpy_id);
+        bool cpy_hover = calc_hit_eq(cp->hover, cpy_id);
+        COLORREF cpy_bg = cp->pal.panel;
+        if (cpy_press) {
+            cpy_bg = cp->pal.selected;
+            mp_draw_round_rect(mem, &cp->rc_copy_btn, ctrl_rad, cpy_bg, cp->pal.accent);
+        } else if (cpy_hover) {
+            cpy_bg = cp->pal.hover;
+            mp_draw_round_rect(mem, &cp->rc_copy_btn, ctrl_rad, cpy_bg, cp->pal.line);
         }
+        COLORREF icon_fg = (cpy_hover || cpy_press) ? cp->pal.text : cp->pal.muted;
+        calc_draw_copy_icon(mem, &cp->rc_copy_btn, cpy_bg, icon_fg, dpi);
+    }
 
-        /* Insert pill button */
-        if (!IsRectEmpty(&cp->rc_insert_btn)) {
-            CalcHit ins_id = { HIT_INSERT_BTN, 0 };
-            bool can_ins = (calc_current_display_result(cp) != NULL);
-            bool ins_press = calc_hit_eq(cp->pressed, ins_id) && can_ins;
-            bool ins_hover = calc_hit_eq(cp->hover, ins_id) && can_ins;
-            COLORREF fill = !can_ins ? cp->pal.surface_subtle
-                          : ins_press ? cp->pal.selected
-                          : ins_hover ? cp->pal.accent_soft
-                          : cp->pal.panel;
-            COLORREF bdr  = !can_ins ? cp->pal.line : cp->pal.accent;
-            COLORREF txt  = !can_ins ? cp->pal.muted : cp->pal.accent;
-            mp_draw_round_rect(mem, &cp->rc_insert_btn, pill_rad, fill, bdr);
-            SelectObject(mem, cp->fonts.ui_small);
-            SetTextColor(mem, txt);
-            RECT ir = cp->rc_insert_btn;
-            DrawTextW(mem, L"Insert", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (!IsRectEmpty(&cp->rc_result_copy)) {
+        const char *disp = calc_display_result_text(cp);
+        HFONT rf = cp->is_compact ? cp->fonts.calc_result_compact : cp->fonts.calc_result;
+        if (!rf) rf = cp->fonts.ui_bold;
+        SelectObject(mem, rf);
+        SetTextColor(mem, cp->pal.text);
+        wchar_t *wd = calc_utf8_to_wide(disp);
+        if (wd) {
+            RECT rr = cp->rc_result_copy;
+            DrawTextW(mem, wd, -1, &rr,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            free(wd);
         }
     }
 
-    /* 4. Variable chip strip (clipped strictly to strip bounds) */
+    /* 4. Thin right-aligned error line (#calc-error) */
+    if (!IsRectEmpty(&cp->rc_error_row) && calc_has_error(cp)) {
+        SelectObject(mem, cp->fonts.ui_small);
+        SetTextColor(mem, cp->pal.danger);
+        wchar_t *we = calc_utf8_to_wide(cp->preview_error);
+        if (we) {
+            RECT er = cp->rc_error_row;
+            DrawTextW(mem, we, -1, &er,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            free(we);
+        }
+    }
+
+    /* 5. Variable chip strip (#calc-vars, clipped strictly to strip bounds) */
     if (!IsRectEmpty(&cp->rc_chips_strip) && cp->chip_count > 0) {
         int saved = SaveDC(mem);
         IntersectClipRect(mem, cp->rc_chips_strip.left, cp->rc_chips_strip.top,
                           cp->rc_chips_strip.right, cp->rc_chips_strip.bottom);
-        SelectObject(mem, cp->fonts.ui_small);
+        SelectObject(mem, cp->chip_font ? cp->chip_font : cp->fonts.ui_small);
 
         for (int i = 0; i < cp->chip_count; i++) {
             const CalcChip *ch = &cp->chips[i];
@@ -846,35 +1049,36 @@ static void calc_paint(MpCalcPane *cp) {
                 bdr  = cp->pal.accent;
                 txt  = cp->pal.accent;
             } else if (hovered) {
-                fill = cp->pal.hover;
-                bdr  = cp->pal.accent;
-                txt  = cp->pal.text;
-            } else if (ch->is_ans) {
                 fill = cp->pal.accent_soft;
                 bdr  = cp->pal.accent;
                 txt  = cp->pal.accent;
             } else {
-                fill = cp->pal.surface_subtle;
-                bdr  = cp->pal.line_strong;
+                fill = cp->pal.chrome;
+                bdr  = cp->pal.line;
                 txt  = cp->pal.text;
             }
 
-            mp_draw_round_rect(mem, &ch->rc, pill_rad, fill, bdr);
+            mp_draw_round_rect(mem, &ch->rc, ctrl_rad, fill, bdr);
             SetTextColor(mem, txt);
             RECT tr = ch->rc;
             tr.left  += mp_os_scale(4, dpi);
             tr.right -= mp_os_scale(4, dpi);
             wchar_t *wl = calc_utf8_to_wide(ch->label);
             if (wl) {
-                DrawTextW(mem, wl, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(mem, wl, -1, &tr,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 free(wl);
             }
         }
         if (saved) RestoreDC(mem, saved);
     }
 
-    /* 5. 5x4 Keypad */
+    /* 6. Exact Electron 5x4 Keypad (#calc-keys) */
     if (cp->keypad_visible) {
+        HFONT kf_norm = (cp->is_compact && cp->key_font_compact) ? cp->key_font_compact : cp->fonts.ui;
+        HFONT kf_eq   = cp->is_compact ? cp->fonts.ui_small_bold : cp->fonts.ui_bold;
+        if (!kf_eq) kf_eq = cp->fonts.ui_bold;
+
         for (int i = 0; i < MP_CALC_KEY_COUNT; i++) {
             const RECT *kr = &cp->rc_keypad[i];
             if (IsRectEmpty(kr)) continue;
@@ -884,30 +1088,77 @@ static void calc_paint(MpCalcPane *cp) {
             bool hovered = calc_hit_eq(cp->hover, kid);
 
             COLORREF fill, bdr, txt;
-            if (kd->kind == 3) { /* '=' primary button */
+            if (kd->kind == 2) { /* '=' equals primary button */
                 fill = pressed ? cp->pal.selected : cp->pal.accent;
                 bdr  = cp->pal.accent;
-                txt  = pressed ? cp->pal.accent
-                               : (cp->pal.is_dark ? RGB(0x10, 0x18, 0x16) : RGB(0xff, 0xff, 0xff));
-            } else if (kd->kind == 0) { /* digits & decimal */
+                txt  = pressed ? cp->pal.accent : cp->pal.bg;
+            } else if (kd->kind == 1) { /* operator keys */
+                fill = pressed ? cp->pal.selected : (hovered ? cp->pal.hover : cp->pal.chrome);
+                bdr  = pressed ? cp->pal.accent : (hovered ? cp->pal.line_strong : cp->pal.line);
+                txt  = cp->pal.accent;
+            } else { /* digit keys 0-9 and . */
                 fill = pressed ? cp->pal.selected : (hovered ? cp->pal.hover : cp->pal.bg);
-                bdr  = pressed ? cp->pal.accent : cp->pal.line_strong;
+                bdr  = pressed ? cp->pal.accent : (hovered ? cp->pal.line_strong : cp->pal.line);
                 txt  = cp->pal.text;
-            } else if (kd->kind == 1) { /* operators & parens */
-                fill = pressed ? cp->pal.selected : (hovered ? cp->pal.hover : cp->pal.surface_subtle);
-                bdr  = pressed ? cp->pal.accent : cp->pal.line_strong;
-                txt  = cp->pal.text;
-            } else { /* C and Backspace */
-                fill = pressed ? cp->pal.selected : (hovered ? cp->pal.hover : cp->pal.surface_subtle);
-                bdr  = pressed ? cp->pal.accent : cp->pal.line_strong;
-                txt  = (i == KEY_IDX_CLEAR && hovered) ? cp->pal.danger : cp->pal.muted;
             }
 
-            mp_draw_round_rect(mem, kr, pill_rad, fill, bdr);
-            SelectObject(mem, (kd->kind == 0 || kd->kind == 3) ? cp->fonts.ui_bold : cp->fonts.ui);
+            mp_draw_round_rect(mem, kr, ctrl_rad, fill, bdr);
+            if (i == KEY_IDX_BACKSPACE) {
+                calc_draw_backspace_icon(mem, kr, txt, dpi);
+            } else {
+                SelectObject(mem, (kd->kind == 2) ? kf_eq : kf_norm);
+                SetTextColor(mem, txt);
+                RECT tr = *kr;
+                DrawTextW(mem, kd->label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+    }
+
+    /* 7. Full-width Bottom Insert Button (#calc-insert) */
+    if (!IsRectEmpty(&cp->rc_insert_btn)) {
+        CalcHit ins_id = { HIT_INSERT_BTN, 0 };
+        bool disabled  = calc_has_error(cp);
+        bool ins_press = calc_hit_eq(cp->pressed, ins_id) && !disabled;
+        bool ins_hover = calc_hit_eq(cp->hover, ins_id) && !disabled;
+
+        COLORREF subtle_bdr = calc_blend_rgb(cp->pal.accent, cp->pal.panel, 28, 100);
+        COLORREF hover_bdr  = calc_blend_rgb(cp->pal.accent, cp->pal.panel, 55, 100);
+        COLORREF fill = disabled  ? cp->pal.surface_subtle
+                      : ins_press ? cp->pal.selected
+                      : cp->pal.accent_soft;
+        COLORREF bdr  = disabled  ? cp->pal.line
+                      : ins_press ? cp->pal.accent
+                      : ins_hover ? hover_bdr
+                      : subtle_bdr;
+        COLORREF txt  = disabled  ? cp->pal.muted : cp->pal.accent;
+
+        mp_draw_round_rect(mem, &cp->rc_insert_btn, ctrl_rad, fill, bdr);
+
+        SelectObject(mem, cp->fonts.ui_small);
+        int pad_x = mp_os_scale(10, dpi);
+        RECT ir = cp->rc_insert_btn;
+        ir.left  += pad_x;
+        ir.right -= pad_x;
+        if (ir.right > ir.left) {
+            const wchar_t *left_lbl  = L"\x2190 Insert result";
+            const wchar_t *right_lbl = L"Alt+Shift+\x2190";
+            SIZE sz_l = { 0, 0 }, sz_r = { 0, 0 };
+            GetTextExtentPoint32W(mem, left_lbl, (int)wcslen(left_lbl), &sz_l);
+            GetTextExtentPoint32W(mem, right_lbl, (int)wcslen(right_lbl), &sz_r);
+            int avail_w = ir.right - ir.left;
+            bool show_hint = (avail_w >= sz_l.cx + sz_r.cx + mp_os_scale(8, dpi));
+
             SetTextColor(mem, txt);
-            RECT tr = *kr;
-            DrawTextW(mem, kd->label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT lr = ir;
+            if (show_hint) lr.right -= sz_r.cx + mp_os_scale(6, dpi);
+            DrawTextW(mem, left_lbl, -1, &lr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            if (show_hint) {
+                SetTextColor(mem, cp->pal.muted);
+                DrawTextW(mem, right_lbl, -1, &ir,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
     }
 
@@ -920,28 +1171,29 @@ static void calc_paint(MpCalcPane *cp) {
  * Click Actions & Subclassed EDIT Control
  * ============================================================================ */
 
+static void calc_copy_current_result(MpCalcPane *cp) {
+    if (!cp || calc_has_error(cp)) return;
+    const char *res = calc_current_valid_result(cp);
+    if (!res || !res[0]) res = "0";
+    if (calc_copy_utf8_to_clipboard(cp->hwnd, res)) {
+        if (cp->cbs.on_toast) cp->cbs.on_toast(cp->cbs.user_data, "Copied result");
+    }
+}
+
 static void calc_activate_hit(MpCalcPane *cp, CalcHit hit) {
     if (!cp) return;
     switch (hit.kind) {
-        case HIT_CLEAR_BTN:
-            calc_clear_all(cp);
-            break;
-        case HIT_RESULT_COPY: {
-            const char *res = calc_current_display_result(cp);
-            if (res && res[0]) {
-                if (calc_copy_utf8_to_clipboard(cp->hwnd, res)) {
-                    if (cp->cbs.on_toast) cp->cbs.on_toast(cp->cbs.user_data, "Copied result");
-                }
-            }
+        case HIT_COPY_BTN:
+        case HIT_RESULT_COPY:
+            calc_copy_current_result(cp);
             if (cp->edit_expr) SetFocus(cp->edit_expr);
             break;
-        }
         case HIT_INSERT_BTN:
             mp_calc_pane_insert_result(cp);
             break;
         case HIT_CHIP:
             if (hit.index >= 0 && hit.index < cp->chip_count) {
-                calc_insert_into_edit(cp, cp->chips[hit.index].name);
+                calc_insert_var_chip(cp, cp->chips[hit.index].name);
             }
             break;
         case HIT_KEYPAD:
@@ -950,11 +1202,14 @@ static void calc_activate_hit(MpCalcPane *cp, CalcHit hit) {
                     calc_clear_entry(cp);
                 } else if (hit.index == KEY_IDX_BACKSPACE) {
                     calc_backspace_edit(cp);
+                } else if (hit.index == KEY_IDX_NEGATE) {
+                    calc_negate_edit(cp);
                 } else if (hit.index == KEY_IDX_EQUALS) {
                     calc_commit_current(cp);
                     if (cp->edit_expr) SetFocus(cp->edit_expr);
                 } else if (k_keypad[hit.index].insert_text) {
-                    calc_insert_into_edit(cp, k_keypad[hit.index].insert_text);
+                    bool is_digit = (k_keypad[hit.index].kind == 0);
+                    calc_insert_keypad_token(cp, k_keypad[hit.index].insert_text, is_digit);
                 }
             }
             break;
@@ -1018,18 +1273,18 @@ static LRESULT CALLBACK calc_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             cp->edit_expr = CreateWindowExW(
                 0, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL,
                 0, 0, 120, 22, hwnd, (HMENU)(intptr_t)ID_CALC_EXPR_EDIT, cp->hinst, NULL);
             if (cp->edit_expr) {
                 SendMessageW(cp->edit_expr, WM_SETFONT, (WPARAM)cp->fonts.code, FALSE);
                 SendMessageW(cp->edit_expr, EM_SETCUEBANNER,
                              mp_os_caps()->is_vista_plus ? TRUE : FALSE,
-                             (LPARAM)L"Expression (e.g. 100 km to mi)");
+                             (LPARAM)L"Enter a calculation");
                 SetPropW(cp->edit_expr, L"MpCalcPanePtr", (HANDLE)cp);
                 cp->orig_edit_proc = (WNDPROC)SetWindowLongPtrW(
                     cp->edit_expr, GWLP_WNDPROC, (LONG_PTR)calc_edit_subclass_proc);
             }
-            calc_rebuild_brush(cp);
+            calc_rebuild_resources(cp);
             calc_layout(cp);
             return 0;
         }
@@ -1059,6 +1314,7 @@ static LRESULT CALLBACK calc_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 if (!cp->in_history_nav) {
                     mp_calc_history_reset_nav(&cp->calc);
                 }
+                cp->calc_after_equals = false;
                 cp->input_dirty = true;
                 calc_eval_preview(cp);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -1156,10 +1412,8 @@ static LRESULT CALLBACK calc_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 ScreenToClient(hwnd, &pt);
                 CalcHit hit = calc_hit_test(cp, pt);
                 if (hit.kind != HIT_NONE) {
-                    if (hit.kind == HIT_RESULT_COPY && !calc_current_display_result(cp)) {
-                        break;
-                    }
-                    if (hit.kind == HIT_INSERT_BTN && !calc_current_display_result(cp)) {
+                    if ((hit.kind == HIT_COPY_BTN || hit.kind == HIT_RESULT_COPY || hit.kind == HIT_INSERT_BTN) &&
+                        calc_has_error(cp)) {
                         break;
                     }
                     SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
@@ -1171,6 +1425,7 @@ static LRESULT CALLBACK calc_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_NCDESTROY:
             if (cp) {
                 calc_free_backbuffer(cp);
+                calc_free_local_fonts(cp);
                 if (cp->edit_brush) {
                     DeleteObject(cp->edit_brush);
                     cp->edit_brush = NULL;
@@ -1217,9 +1472,10 @@ MpCalcPane *mp_calc_pane_create(HWND parent, HINSTANCE hinst, const MpPalette *p
     cp->hwnd = CreateWindowExW(
         0, MP_CALC_PANE_CLASS, L"",
         WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        0, 0, 260, 260, parent, NULL, hinst, cp);
+        0, 0, 300, 286, parent, NULL, hinst, cp);
     if (!cp->hwnd) {
         calc_free_backbuffer(cp);
+        calc_free_local_fonts(cp);
         if (cp->edit_brush) DeleteObject(cp->edit_brush);
         mp_calc_free(&cp->calc);
         free(cp);
@@ -1232,6 +1488,7 @@ void mp_calc_pane_destroy(MpCalcPane *cp) {
     if (!cp) return;
     if (cp->hwnd) DestroyWindow(cp->hwnd);
     calc_free_backbuffer(cp);
+    calc_free_local_fonts(cp);
     if (cp->edit_brush) {
         DeleteObject(cp->edit_brush);
         cp->edit_brush = NULL;
@@ -1248,7 +1505,7 @@ void mp_calc_pane_set_theme(MpCalcPane *cp, const MpPalette *pal, const MpFonts 
     if (!cp) return;
     if (pal) cp->pal = *pal;
     if (fonts) cp->fonts = *fonts;
-    calc_rebuild_brush(cp);
+    calc_rebuild_resources(cp);
     if (cp->edit_expr) {
         SendMessageW(cp->edit_expr, WM_SETFONT, (WPARAM)cp->fonts.code, TRUE);
     }
@@ -1269,6 +1526,8 @@ void mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8) {
         cp->preview_valid = false;
         cp->preview_has_input = false;
         cp->input_dirty = false;
+        cp->calc_after_equals = false;
+        calc_layout(cp);
         if (cp->hwnd) InvalidateRect(cp->hwnd, NULL, FALSE);
         return;
     }

@@ -238,10 +238,10 @@ static void test_formula_pointing_and_f4(MpSheetPane *sp, MpWorkbook *wb) {
     assert(mp_workbook_set_cell(wb, s2, "A1", "7", NULL));
     mp_sheet_pane_refresh(sp);
 
-    /* Switch back to sheet 1 via clicking first tab (left edge of bottom tab bar) */
+    /* Switch back to sheet 1 via clicking first tab in bottom tab bar (above selection info & insert button) */
     RECT prc;
     GetClientRect(pane, &prc);
-    int tab_y = prc.bottom - mp_os_scale(14, dpi);
+    int tab_y = prc.bottom - mp_os_scale(7 + 29 + 5 + 23 + 16, dpi);
     SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(mp_os_scale(20, dpi), tab_y));
     SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(mp_os_scale(20, dpi), tab_y));
     assert(strcmp(wb->active_sheet_id, s1) == 0);
@@ -259,10 +259,11 @@ static void test_formula_pointing_and_f4(MpSheetPane *sp, MpWorkbook *wb) {
     SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(mp_os_scale(82, dpi), tab_y));
     assert(strcmp(wb->active_sheet_id, s2) == 0);
 
-    /* Click A1 on Sheet 2 */
+    /* Click A1 on Sheet 2 (and verify paint with active pointing info strip!) */
     int ax = rh_w + 10;
     SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ax, y_r0));
     SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(ax, y_r0));
+    force_paint_pane(sp);
 
     char *xref = get_win_utf8(fedit);
     assert(strcmp(xref, "='Sheet 2'!A1") == 0);
@@ -294,7 +295,7 @@ static void test_multitab_add_rename_delete(MpSheetPane *sp, MpWorkbook *wb) {
     UINT dpi = mp_os_get_dpi(pane);
     RECT prc;
     GetClientRect(pane, &prc);
-    int tab_y = prc.bottom - mp_os_scale(14, dpi);
+    int tab_y = prc.bottom - mp_os_scale(7 + 29 + 5 + 23 + 16, dpi);
     SendMessageW(pane, WM_LBUTTONDBLCLK, 0, MAKELPARAM(mp_os_scale(82, dpi), tab_y));
     assert(IsWindowVisible(redit));
 
@@ -472,6 +473,61 @@ static void test_fill_receive_and_clipboard(MpSheetPane *sp, MpWorkbook *wb, She
     printf("  [PASS] Ctrl+D/Ctrl+R fill, CSV/TSV receive_text, NumpadEnter vs Enter\n");
 }
 
+/* 4b. Selection stats (Sum/Avg/Count) & full-width bottom Insert button hit-test */
+static void test_selection_stats_and_bottom_insert(MpSheetPane *sp, MpWorkbook *wb, SheetTestCbs *cbs) {
+    HWND pane = mp_sheet_pane_hwnd(sp);
+    HWND grid = find_grid_hwnd(pane);
+    UINT dpi = mp_os_get_dpi(pane);
+
+    MpWorkbook *swb = mp_workbook_create();
+    const char *sid = swb->sheets[0]->id;
+    assert(mp_workbook_set_cell(swb, sid, "A1", "10", NULL));
+    assert(mp_workbook_set_cell(swb, sid, "A2", "20", NULL));
+    assert(mp_workbook_set_cell(swb, sid, "A3", "30", NULL));
+    assert(mp_workbook_set_cell(swb, sid, "B1", "Label", NULL));
+    mp_sheet_pane_set_workbook(sp, swb);
+
+    MoveWindow(pane, 0, 0, 600, 420, TRUE);
+    force_paint_pane(sp);
+
+    /* Select single cell A1 -> bottom Insert button triggers on_insert_linked ("Linked") */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    force_paint_pane(sp);
+    RECT prc;
+    GetClientRect(pane, &prc);
+    int ins_x = (prc.left + prc.right) / 2;
+    int ins_y = prc.bottom - mp_os_scale(7 + 14, dpi);
+    int prev_ins = cbs->insert_linked_count;
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ins_x, ins_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(ins_x, ins_y));
+    assert(cbs->insert_linked_count == prev_ins + 1);
+
+    /* Multi-cell numeric selection A1:A3 -> live Sum/Avg/Count info strip + bottom Insert ("Table") */
+    send_key_with_mods(grid, VK_DOWN, 0, false, true);
+    send_key_with_mods(grid, VK_DOWN, 0, false, true);
+    force_paint_pane(sp);
+    prev_ins = cbs->insert_linked_count;
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ins_x, ins_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(ins_x, ins_y));
+    assert(cbs->insert_linked_count == prev_ins + 1);
+
+    /* Verify bottom Insert button also commits in-progress inline cell edit before firing callback */
+    send_key_with_mods(grid, VK_HOME, 0, true, false);
+    SendMessageW(grid, WM_KEYDOWN, VK_F2, 0);
+    HWND cedit = find_cell_edit(grid);
+    assert(IsWindowVisible(cedit));
+    SetWindowTextW(cedit, L"42");
+    prev_ins = cbs->insert_linked_count;
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ins_x, ins_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(ins_x, ins_y));
+    assert(cbs->insert_linked_count == prev_ins + 1);
+    assert(strcmp(mp_workbook_get_input(swb, sid, "A1"), "42") == 0);
+
+    mp_sheet_pane_set_workbook(sp, wb);
+    mp_workbook_free(swb);
+    printf("  [PASS] selection stats & full-width bottom Insert button\n");
+}
+
 /* 5. Live cell links (get_selection_spec single + multi-cell table & select_linked_cell) */
 static void test_live_links_and_selection_spec(MpSheetPane *sp, MpWorkbook *wb) {
     HWND pane = mp_sheet_pane_hwnd(sp);
@@ -631,8 +687,12 @@ static void test_compact_layout_and_gdi_leak_gate(HWND host, HINSTANCE hinst,
         assert(mp_workbook_add_sheet(wb, id, nm) != NULL);
     }
 
+    SheetTestCbs compact_cbs_state;
+    memset(&compact_cbs_state, 0, sizeof(compact_cbs_state));
     MpSheetPaneCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
+    cbs.user_data        = &compact_cbs_state;
+    cbs.on_insert_linked = cb_insert_linked;
     MpSheetPane *sp = mp_sheet_pane_create(host, hinst, wb, dark_pal, fonts, &cbs);
     assert(sp != NULL);
     HWND pane = mp_sheet_pane_hwnd(sp);
@@ -640,18 +700,37 @@ static void test_compact_layout_and_gdi_leak_gate(HWND host, HINSTANCE hinst,
     HWND fedit = find_formula_edit(pane);
     assert(pane != NULL && grid != NULL && fedit != NULL);
 
-    /* Verify compact 260x180 layout: formula bar, grid, and tab bar stay non-empty and unclipped */
-    MoveWindow(pane, 0, 0, 260, 180, TRUE);
+    /* Verify compact 260x180 dp layout: formula bar (full width!), grid, tabs, info strip, bottom insert button */
+    UINT dpi = mp_os_get_dpi(pane);
+    int cw = mp_os_scale(260, dpi);
+    int ch = mp_os_scale(180, dpi);
+    MoveWindow(pane, 0, 0, cw, ch, TRUE);
     ShowWindow(pane, SW_SHOW);
     force_paint_pane(sp);
 
     RECT grc, ferc;
     GetWindowRect(grid, &grc);
     GetWindowRect(fedit, &ferc);
-    assert((grc.right - grc.left) >= 200);
-    assert((grc.bottom - grc.top) >= 90);
-    assert((ferc.right - ferc.left) >= 40);
+    assert((grc.right - grc.left) >= mp_os_scale(200, dpi));
+    assert((grc.bottom - grc.top) >= mp_os_scale(60, dpi));
+    assert((ferc.right - ferc.left) >= mp_os_scale(120, dpi));
     assert((ferc.bottom - ferc.top) >= 12);
+
+    /* Clicking compact bottom Insert button fires on_insert_linked */
+    int cins_y = ch - mp_os_scale(4 + 12, dpi);
+    SendMessageW(pane, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cw / 2, cins_y));
+    SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(cw / 2, cins_y));
+    assert(compact_cbs_state.insert_linked_count == 1);
+
+    /* Also verify raw 260x180 px layout doesn't clip or crash even on 150% DPI */
+    MoveWindow(pane, 0, 0, 260, 180, TRUE);
+    force_paint_pane(sp);
+    GetWindowRect(grid, &grc);
+    GetWindowRect(fedit, &ferc);
+    assert((grc.right - grc.left) >= 200);
+    assert((grc.bottom - grc.top) >= 40);
+    assert((ferc.right - ferc.left) >= 80);
+    assert((ferc.bottom - ferc.top) >= 10);
 
     /* Establish steady-state baseline at 420x320 */
     MoveWindow(pane, 0, 0, 420, 320, TRUE);
@@ -734,6 +813,7 @@ int main(void) {
     test_multitab_add_rename_delete(sp, wb);
     test_inline_edit_clear_and_resize(sp, wb);
     test_fill_receive_and_clipboard(sp, wb, &cbs_state);
+    test_selection_stats_and_bottom_insert(sp, wb, &cbs_state);
     test_live_links_and_selection_spec(sp, wb);
     test_structural_edits_autofit_and_undo(sp, wb);
 

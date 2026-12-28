@@ -82,7 +82,7 @@ typedef struct {
 
 typedef enum {
     PANE_BTN_NONE = -1,
-    PANE_BTN_LINK = 0,
+    PANE_BTN_INSERT = 0,
     PANE_BTN_TAB_ADD,
     PANE_BTN_TAB_LEFT,
     PANE_BTN_TAB_RIGHT
@@ -111,6 +111,8 @@ struct MpSheetPane {
     WNDPROC              orig_cell_proc;
     WNDPROC              orig_rename_proc;
     HBRUSH               edit_brush;
+    HFONT                badge_font;
+    HFONT                formula_font;
 
     MpWorkbook          *wb;
     MpWbEval            *eval;
@@ -164,18 +166,24 @@ struct MpSheetPane {
     RECT                 rc_badge;
     RECT                 rc_fx;
     RECT                 rc_formula_box;
-    RECT                 rc_link_btn;
     RECT                 rc_grid;
     RECT                 rc_tab_bar;
     RECT                 rc_tabs_clip;
     RECT                 rc_tab_add;
     RECT                 rc_tab_left;
     RECT                 rc_tab_right;
+    RECT                 rc_selection_info;
+    RECT                 rc_insert_btn;
+    bool                 is_compact;
     bool                 tabs_overflow;
     int                  tab_scroll_x;
     int                  tab_total_w;
     RECT                 tab_rects[MP_WB_MAX_SHEETS];
     size_t               tab_rect_count;
+
+    /* Cached selection info / hint strip text */
+    char                 sel_info_text[160];
+    bool                 sel_info_dirty;
 
     /* Tab inline rename state */
     bool                 renaming_tab;
@@ -2015,10 +2023,11 @@ static void sheet_begin_tab_rename(MpSheetPane *sp, size_t tab_index) {
 
     RECT tr = sp->tab_rects[tab_index];
     /* Clamp inside visible tab clip region */
+    int max_r = sp->tabs_overflow ? (sp->rc_tab_left.left - 2) : (sp->rc_tab_bar.right - 6);
     if (tr.left < sp->rc_tabs_clip.left) tr.left = sp->rc_tabs_clip.left;
-    if (tr.right > sp->rc_tabs_clip.right) tr.right = sp->rc_tabs_clip.right;
+    if (tr.right > max_r) tr.right = max_r;
     if (tr.right - tr.left < 48) tr.right = tr.left + 48;
-    if (tr.right > sp->rc_tab_add.left - 2) tr.right = sp->rc_tab_add.left - 2;
+    if (tr.right > max_r) tr.right = max_r;
 
     snprintf(sp->rename_sheet_id, sizeof(sp->rename_sheet_id), "%s", sh->id);
     sp->renaming_tab = true;
@@ -2049,8 +2058,101 @@ static void sheet_finish_tab_rename(MpSheetPane *sp, bool apply, bool focus_grid
 }
 
 /* ============================================================================
- * Outer Pane Layout (Formula Bar, Grid Child, Multi-Tab Bar)
+ * Outer Pane Layout (Formula Row, Grid, Tab Bar, Selection Info, Insert Button)
  * ============================================================================ */
+
+static COLORREF sheet_blend_rgb(COLORREF a, COLORREF b, int num, int den) {
+    int r  = (GetRValue(a) * num + GetRValue(b) * (den - num)) / den;
+    int g  = (GetGValue(a) * num + GetGValue(b) * (den - num)) / den;
+    int bl = (GetBValue(a) * num + GetBValue(b) * (den - num)) / den;
+    return RGB(r, g, bl);
+}
+
+static void sheet_update_selection_info(MpSheetPane *sp) {
+    if (!sp) return;
+    if (!sp->sel_info_dirty && sp->sel_info_text[0] != '\0') return;
+    sp->sel_info_dirty = false;
+
+    if (sp->editing && sp->point_active) {
+        char eaddr[16], pref[36];
+        mp_format_cell_address(sp->edit_row, sp->edit_col, eaddr);
+        int32_t pr0 = sp->point_base_row < sp->point_cur_row ? sp->point_base_row : sp->point_cur_row;
+        int32_t pr1 = sp->point_base_row > sp->point_cur_row ? sp->point_base_row : sp->point_cur_row;
+        int32_t pc0 = sp->point_base_col < sp->point_cur_col ? sp->point_base_col : sp->point_cur_col;
+        int32_t pc1 = sp->point_base_col > sp->point_cur_col ? sp->point_base_col : sp->point_cur_col;
+        if (pr0 == pr1 && pc0 == pc1) {
+            mp_format_cell_address(pr0, pc0, pref);
+        } else {
+            char a0[16], a1[16];
+            mp_format_cell_address(pr0, pc0, a0);
+            mp_format_cell_address(pr1, pc1, a1);
+            snprintf(pref, sizeof(pref), "%s:%s", a0, a1);
+        }
+        snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
+                 "Point: %s \xC2\xB7 Editing %s \xC2\xB7 F4 locks reference", pref, eaddr);
+        return;
+    }
+
+    int32_t r0, r1, c0, c1;
+    sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+    bool is_multi = (r0 != r1 || c0 != c1);
+    const MpSheet *sh = sheet_active(sp);
+
+    if (is_multi && sh) {
+        MpWbEval *ev = sheet_get_eval(sp);
+        size_t total_count = 0;
+        size_t numeric_count = 0;
+        double sum = 0.0;
+
+        for (size_t i = 0; i < sh->slot_cap; i++) {
+            const MpCellSlot *sl = &sh->slots[i];
+            if (sl->key == SHEET_KEY_EMPTY || sl->key == SHEET_KEY_TOMB) continue;
+            if (!sl->input || sl->input[0] == '\0') continue;
+            if (sl->row < r0 || sl->row > r1 || sl->col < c0 || sl->col > c1) continue;
+            total_count++;
+            if (ev) {
+                char addr[16];
+                if (mp_format_cell_address(sl->row, sl->col, addr)) {
+                    MpVal v = mp_workbook_eval_context(ev, sh->id, addr);
+                    if (v.type == MP_VAL_NUMBER) {
+                        sum += v.u.num;
+                        numeric_count++;
+                    }
+                    mp_val_free(&v);
+                }
+            }
+        }
+
+        if (numeric_count >= 2) {
+            double avg = sum / (double)numeric_count;
+            char s_sum[48], s_avg[48];
+            if (!mp_format_number(sum, s_sum, sizeof(s_sum))) snprintf(s_sum, sizeof(s_sum), "0");
+            if (!mp_format_number(avg, s_avg, sizeof(s_avg))) snprintf(s_avg, sizeof(s_avg), "0");
+            snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
+                     "Sum: %s \xC2\xB7 Avg: %s \xC2\xB7 Count: %u",
+                     s_sum, s_avg, (unsigned)numeric_count);
+            return;
+        }
+
+        char a0[16], a1[16];
+        mp_format_cell_address(r0, c0, a0);
+        mp_format_cell_address(r1, c1, a1);
+        if (numeric_count == 1) {
+            char s_sum[48];
+            if (!mp_format_number(sum, s_sum, sizeof(s_sum))) snprintf(s_sum, sizeof(s_sum), "0");
+            snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
+                     "%s:%s \xC2\xB7 Count: %u \xC2\xB7 Sum: %s",
+                     a0, a1, (unsigned)total_count, s_sum);
+        } else {
+            snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
+                     "%s:%s \xC2\xB7 Count: %u", a0, a1, (unsigned)total_count);
+        }
+        return;
+    }
+
+    snprintf(sp->sel_info_text, sizeof(sp->sel_info_text),
+             "F2 to edit \xC2\xB7 Right-click headers to insert/delete");
+}
 
 static void sheet_layout(MpSheetPane *sp) {
     if (!sp || !sp->hwnd) return;
@@ -2064,25 +2166,33 @@ static void sheet_layout(MpSheetPane *sp) {
     SetRectEmpty(&sp->rc_badge);
     SetRectEmpty(&sp->rc_fx);
     SetRectEmpty(&sp->rc_formula_box);
-    SetRectEmpty(&sp->rc_link_btn);
     SetRectEmpty(&sp->rc_grid);
     SetRectEmpty(&sp->rc_tab_bar);
     SetRectEmpty(&sp->rc_tabs_clip);
     SetRectEmpty(&sp->rc_tab_add);
     SetRectEmpty(&sp->rc_tab_left);
     SetRectEmpty(&sp->rc_tab_right);
+    SetRectEmpty(&sp->rc_selection_info);
+    SetRectEmpty(&sp->rc_insert_btn);
     sp->tab_rect_count = 0;
     sp->tabs_overflow = false;
 
-    if (w <= 0 || h <= 0) return;
+    if (w <= 4 || h <= 4) return;
 
-    int pad   = mp_os_scale(6, dpi);
-    int gap   = mp_os_scale(4, dpi);
-    int font_h = mp_os_scale(16, dpi);
-    if (sp->fonts.sheet_cell) {
+    bool compact = (h < mp_os_scale(240, dpi));
+    sp->is_compact = compact;
+
+    int pad_top = mp_os_scale(compact ? 4 : 8, dpi);
+    int pad_x   = mp_os_scale(compact ? 6 : 8, dpi);
+    int frow_pb = mp_os_scale(compact ? 4 : 8, dpi);
+    int gap     = mp_os_scale(5, dpi);
+
+    HFONT ff = sp->formula_font ? sp->formula_font : sp->fonts.sheet_cell;
+    int font_h = mp_os_scale(15, dpi);
+    if (ff) {
         HDC hdc_m = GetDC(sp->hwnd);
         if (hdc_m) {
-            HGDIOBJ of = SelectObject(hdc_m, sp->fonts.sheet_cell);
+            HGDIOBJ of = SelectObject(hdc_m, ff);
             TEXTMETRICW tm;
             memset(&tm, 0, sizeof(tm));
             if (GetTextMetricsW(hdc_m, &tm) && tm.tmHeight > 0) font_h = tm.tmHeight;
@@ -2090,63 +2200,76 @@ static void sheet_layout(MpSheetPane *sp) {
             ReleaseDC(sp->hwnd, hdc_m);
         }
     }
-    int min_bar_h = font_h + mp_os_scale(8, dpi);
-    int bar_h = mp_os_scale(32, dpi);
-    if (bar_h < min_bar_h) bar_h = min_bar_h;
-    int tab_h = mp_os_scale(28, dpi);
 
-    /* Ensure compact panes (e.g. 260x180) always give the grid generous height without clipping fx */
-    if (bar_h + tab_h + mp_os_scale(60, dpi) > h) {
-        bar_h = mp_os_scale(26, dpi);
-        if (bar_h < min_bar_h && min_bar_h + mp_os_scale(24, dpi) + mp_os_scale(32, dpi) <= h) {
-            bar_h = min_bar_h;
-        }
-        tab_h = mp_os_scale(24, dpi);
-        if (bar_h + tab_h > h - 24) {
-            bar_h = h / 4;
-            tab_h = h / 4;
-        }
+    int ctrl_h = mp_os_scale(compact ? 22 : 26, dpi);
+    if (ctrl_h < font_h + mp_os_scale(4, dpi)) ctrl_h = font_h + mp_os_scale(4, dpi);
+    int fbar_bottom = pad_top + ctrl_h + frow_pb;
+
+    int tab_h  = mp_os_scale(compact ? 26 : 32, dpi);
+    int info_h = mp_os_scale(compact ? 19 : 23, dpi);
+    int ins_h  = mp_os_scale(compact ? 24 : 29, dpi);
+    int ins_mt = mp_os_scale(compact ? 3 : 5, dpi);
+    int ins_mb = mp_os_scale(compact ? 4 : 7, dpi);
+    int ins_mx = mp_os_scale(compact ? 6 : 8, dpi);
+
+    /* Ensure the grid always retains usable vertical height even on extreme tiny panes */
+    int min_grid_h = mp_os_scale(44, dpi);
+    int chrome_h = fbar_bottom + tab_h + info_h + ins_mt + ins_h + ins_mb;
+    if (chrome_h + min_grid_h > h) {
+        int excess = (chrome_h + min_grid_h) - h;
+        while (excess > 0 && tab_h  > mp_os_scale(20, dpi)) { tab_h--;  excess--; }
+        while (excess > 0 && ins_h  > mp_os_scale(18, dpi)) { ins_h--;  excess--; }
+        while (excess > 0 && info_h > mp_os_scale(15, dpi)) { info_h--; excess--; }
+        while (excess > 0 && frow_pb > 2) { frow_pb--; fbar_bottom--; excess--; }
+        while (excess > 0 && ins_mb > 2)  { ins_mb--;  excess--; }
+        while (excess > 0 && ins_mt > 2)  { ins_mt--;  excess--; }
     }
 
-    SetRect(&sp->rc_formula_bar, 0, 0, w, bar_h);
-    SetRect(&sp->rc_tab_bar, 0, h - tab_h, w, h);
-    SetRect(&sp->rc_grid, 1, bar_h, w, h - tab_h);
+    int ins_bot  = h - ins_mb;
+    int ins_top  = ins_bot - ins_h;
+    int info_bot = ins_top - ins_mt;
+    int info_top = info_bot - info_h;
+    int tab_bot  = info_top;
+    int tab_top  = tab_bot - tab_h;
+
+    if (tab_top < fbar_bottom) {
+        tab_top = fbar_bottom;
+    }
+
+    SetRect(&sp->rc_formula_bar,    1, 1, w - 1, fbar_bottom);
+    SetRect(&sp->rc_grid,           1, fbar_bottom, w - 1, tab_top);
+    SetRect(&sp->rc_tab_bar,        1, tab_top, w - 1, tab_bot);
+    SetRect(&sp->rc_selection_info, 1, info_top, w - 1, info_bot);
+    if (ins_bot > ins_top + 8 && w - ins_mx > ins_mx + 16) {
+        SetRect(&sp->rc_insert_btn, ins_mx, ins_top, w - ins_mx, ins_bot);
+    }
+
     if (sp->rc_grid.right < sp->rc_grid.left) sp->rc_grid.right = sp->rc_grid.left;
     if (sp->rc_grid.bottom < sp->rc_grid.top) sp->rc_grid.bottom = sp->rc_grid.top;
 
-    /* Formula bar controls: [Badge] [fx] [Formula EDIT] [Link] */
-    int fy0 = mp_os_scale(3, dpi);
-    int fy1 = bar_h - mp_os_scale(3, dpi);
-    if (fy1 - fy0 < font_h + 2 && bar_h >= font_h + 4) {
-        fy0 = (bar_h - (font_h + 2)) / 2;
-        fy1 = fy0 + font_h + 2;
-    }
-    if (fy1 <= fy0 + 8) { fy0 = 2; fy1 = bar_h - 2; }
+    /* Formula row controls: [D5 badge (48dp)] [fx] [FULL-WIDTH Formula EDIT] */
+    int fy0 = pad_top;
+    int fy1 = pad_top + ctrl_h;
+    int badge_w = mp_os_scale(48, dpi);
+    if (w < mp_os_scale(180, dpi)) badge_w = mp_os_scale(36, dpi);
+    int fx_w = mp_os_scale(16, dpi);
 
-    int badge_w = (w < mp_os_scale(280, dpi)) ? mp_os_scale(42, dpi) : mp_os_scale(56, dpi);
-    int fx_w    = mp_os_scale(16, dpi);
-    int link_w  = (w < mp_os_scale(240, dpi)) ? mp_os_scale(36, dpi) : mp_os_scale(46, dpi);
-
-    int x = pad + 1;
+    int x = pad_x + 1;
     SetRect(&sp->rc_badge, x, fy0, x + badge_w, fy1);
     x += badge_w + gap;
 
     SetRect(&sp->rc_fx, x, fy0, x + fx_w, fy1);
-    x += fx_w + mp_os_scale(2, dpi);
+    x += fx_w + mp_os_scale(3, dpi);
 
-    int link_x = w - pad - link_w;
-    if (link_x < x + mp_os_scale(40, dpi)) {
-        /* Extreme narrow fallback: shrink badge & link slightly so formula box never collapses */
-        link_x = w - pad - mp_os_scale(32, dpi);
-        if (link_x < x + 20) link_x = x + 20;
-    }
-    SetRect(&sp->rc_link_btn, link_x, fy0, w - pad, fy1);
-    SetRect(&sp->rc_formula_box, x, fy0, link_x - gap, fy1);
+    int fbox_right = w - pad_x - 1;
+    if (fbox_right < x + 20) fbox_right = x + 20;
+    if (fbox_right > w - 2) fbox_right = w - 2;
+    SetRect(&sp->rc_formula_box, x, fy0, fbox_right, fy1);
 
     if (sp->edit_formula) {
-        int inset_x = mp_os_scale(5, dpi);
+        int inset_x = mp_os_scale(7, dpi);
         int box_h = sp->rc_formula_box.bottom - sp->rc_formula_box.top;
-        int eh = (box_h - 2 < font_h) ? (box_h - 2) : font_h;
+        int eh = (font_h <= box_h - 2) ? font_h : (box_h - 2);
         if (eh < 10) eh = 10;
         int inset_y = (box_h - eh) / 2;
         if (inset_y < 1) inset_y = 1;
@@ -2162,20 +2285,27 @@ static void sheet_layout(MpSheetPane *sp) {
                    sp->rc_grid.bottom - sp->rc_grid.top, TRUE);
     }
 
-    /* Bottom sheet tab bar: [Tabs...] [<][>] [+] */
-    int ty0 = sp->rc_tab_bar.top + mp_os_scale(3, dpi);
-    int ty1 = sp->rc_tab_bar.bottom - mp_os_scale(3, dpi);
-    if (ty1 <= ty0 + 8) { ty0 = sp->rc_tab_bar.top + 1; ty1 = sp->rc_tab_bar.bottom - 1; }
-    int add_w = mp_os_scale(24, dpi);
-    int nav_w = mp_os_scale(18, dpi);
+    /* Bottom sheet tab bar: [Tabs...][+] immediately adjacent, or [Tabs...][<][>][+] on overflow */
+    int tb_h = sp->rc_tab_bar.bottom - sp->rc_tab_bar.top;
+    int tbtn_h = mp_os_scale(compact ? 22 : 26, dpi);
+    if (tbtn_h > tb_h - 2) tbtn_h = tb_h - 2;
+    if (tbtn_h < 12) tbtn_h = 12;
+    int ty0 = sp->rc_tab_bar.top + (tb_h - tbtn_h) / 2;
+    int ty1 = ty0 + tbtn_h;
 
-    SetRect(&sp->rc_tab_add, w - pad - add_w, ty0, w - pad, ty1);
+    int add_w = mp_os_scale(compact ? 24 : 27, dpi);
+    int add_h = mp_os_scale(compact ? 22 : 25, dpi);
+    if (add_h > tb_h - 2) add_h = tb_h - 2;
+    if (add_h < 12) add_h = 12;
+    int ay0 = sp->rc_tab_bar.top + (tb_h - add_h) / 2;
+    int ay1 = ay0 + add_h;
+    int nav_w = mp_os_scale(18, dpi);
 
     /* Measure all tab widths */
     int widths[MP_WB_MAX_SHEETS];
     size_t scount = (sp->wb && sp->wb->sheet_count <= MP_WB_MAX_SHEETS) ? sp->wb->sheet_count : 0;
     int total_w = 0;
-    int tab_gap = mp_os_scale(3, dpi);
+    int tab_gap = mp_os_scale(1, dpi);
     int min_tw  = mp_os_scale(48, dpi);
     int max_tw  = mp_os_scale(132, dpi);
 
@@ -2189,7 +2319,7 @@ static void sheet_layout(MpSheetPane *sp) {
             if (wn) {
                 SIZE sz = { 0, 0 };
                 GetTextExtentPoint32W(hdc, wn, (int)wcslen(wn), &sz);
-                tw = sz.cx + mp_os_scale(18, dpi);
+                tw = sz.cx + mp_os_scale(20, dpi);
                 free(wn);
             }
         }
@@ -2204,21 +2334,29 @@ static void sheet_layout(MpSheetPane *sp) {
     }
 
     sp->tab_total_w = total_w;
-    int tabs_left = pad + 1;
-    int avail_plain = sp->rc_tab_add.left - gap - tabs_left;
+    int tabs_left = mp_os_scale(5, dpi) + 1;
+    int right_lim = w - mp_os_scale(5, dpi) - 1;
+    int add_gap   = mp_os_scale(2, dpi);
+    int avail_plain = right_lim - add_w - add_gap - tabs_left;
+
     if (total_w > avail_plain && scount > 1 && avail_plain > nav_w * 2 + 24) {
         sp->tabs_overflow = true;
-        int rx = sp->rc_tab_add.left - gap;
-        SetRect(&sp->rc_tab_right, rx - nav_w, ty0, rx, ty1);
+        SetRect(&sp->rc_tab_add, right_lim - add_w, ay0, right_lim, ay1);
+        int rx = sp->rc_tab_add.left - mp_os_scale(3, dpi);
+        SetRect(&sp->rc_tab_right, rx - nav_w, ay0, rx, ay1);
         rx -= nav_w + mp_os_scale(2, dpi);
-        SetRect(&sp->rc_tab_left, rx - nav_w, ty0, rx, ty1);
+        SetRect(&sp->rc_tab_left, rx - nav_w, ay0, rx, ay1);
         SetRect(&sp->rc_tabs_clip, tabs_left, sp->rc_tab_bar.top,
-                sp->rc_tab_left.left - gap, sp->rc_tab_bar.bottom);
+                sp->rc_tab_left.left - mp_os_scale(3, dpi), sp->rc_tab_bar.bottom);
     } else {
         sp->tabs_overflow = false;
         sp->tab_scroll_x = 0;
+        int add_x = tabs_left + total_w + add_gap;
+        if (add_x + add_w > right_lim) add_x = right_lim - add_w;
+        if (add_x < tabs_left) add_x = tabs_left;
+        SetRect(&sp->rc_tab_add, add_x, ay0, add_x + add_w, ay1);
         SetRect(&sp->rc_tabs_clip, tabs_left, sp->rc_tab_bar.top,
-                sp->rc_tab_add.left - gap, sp->rc_tab_bar.bottom);
+                sp->rc_tab_add.left, sp->rc_tab_bar.bottom);
     }
 
     int clip_w = sp->rc_tabs_clip.right - sp->rc_tabs_clip.left;
@@ -2258,6 +2396,7 @@ static void sheet_layout(MpSheetPane *sp) {
 
 static void sheet_repaint_all(MpSheetPane *sp) {
     if (!sp) return;
+    sp->sel_info_dirty = true;
     if (sp->hwnd) InvalidateRect(sp->hwnd, NULL, FALSE);
     if (sp->grid_hwnd) InvalidateRect(sp->grid_hwnd, NULL, FALSE);
 }
@@ -2362,18 +2501,6 @@ static void draw_thick_border(HDC hdc, const RECT *rc, int thick, COLORREF color
     mp_fill_rect(hdc, &rgt, color);
 }
 
-static void draw_dashed_border(HDC hdc, const RECT *rc, COLORREF color) {
-    HPEN pen = CreatePen(PS_DASH, 1, color);
-    HGDIOBJ old_p = SelectObject(hdc, pen);
-    HGDIOBJ old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    int old_bk = SetBkMode(hdc, TRANSPARENT);
-    Rectangle(hdc, rc->left, rc->top, rc->right, rc->bottom);
-    SetBkMode(hdc, old_bk);
-    SelectObject(hdc, old_b);
-    SelectObject(hdc, old_p);
-    DeleteObject(pen);
-}
-
 static void draw_linked_corner(HDC hdc, const RECT *cell_rc, int sz, COLORREF color) {
     POINT pts[3];
     pts[0].x = cell_rc->right - 1 - sz;
@@ -2471,18 +2598,18 @@ static void sheet_grid_paint(MpSheetPane *sp) {
 
         /* Row header */
         RECT rhr = { 0, y, rh_w, y + rh };
-        mp_fill_rect(mem, &rhr, row_sel ? sp->pal.accent_soft : sp->pal.chrome);
+        mp_fill_rect(mem, &rhr, row_sel ? sp->pal.selected : sp->pal.chrome);
         RECT rh_bot = { 0, y + rh - 1, rh_w, y + rh };
         mp_fill_rect(mem, &rh_bot, sp->pal.line);
-        RECT rh_rgt = { rh_w - (row_sel ? 2 : 1), y, rh_w, y + rh };
-        mp_fill_rect(mem, &rh_rgt, row_sel ? sp->pal.accent : sp->pal.line);
+        RECT rh_rgt = { rh_w - 1, y, rh_w, y + rh };
+        mp_fill_rect(mem, &rh_rgt, sp->pal.line);
 
         wchar_t rnum[16];
         swprintf(rnum, 16, L"%d", (int)(r + 1));
         SelectObject(mem, row_sel ? sp->fonts.sheet_bold : sp->fonts.sheet_cell);
         SetTextColor(mem, row_sel ? sp->pal.accent : sp->pal.muted);
-        RECT rht = { 2, y, rh_w - 4, y + rh };
-        DrawTextW(mem, rnum, -1, &rht, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT rht = { 2, y, rh_w - 2, y + rh };
+        DrawTextW(mem, rnum, -1, &rht, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         /* Data cells in this row */
         SelectObject(mem, sp->fonts.sheet_cell);
@@ -2494,7 +2621,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
             bool in_ref = show_ref_hl && (r >= ref_r0 && r <= ref_r1 && c >= ref_c0 && c <= ref_c1);
 
             if (in_ref) {
-                mp_fill_rect(mem, &cr, sp->pal.find_match);
+                mp_fill_rect(mem, &cr, sp->pal.selected);
                 if (!ref_hl_visible) {
                     ref_hl_rc = cr;
                     ref_hl_visible = true;
@@ -2572,7 +2699,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
 
     /* 2. Draw formula reference highlight border, formula origin border, and active cell border */
     if (ref_hl_visible) {
-        draw_dashed_border(mem, &ref_hl_rc, sp->pal.find_current_ring);
+        draw_thick_border(mem, &ref_hl_rc, 2, sp->pal.accent);
     }
     if (sp->editing && origin_cell_visible) {
         draw_thick_border(mem, &origin_cell_rc, 2, sp->pal.accent);
@@ -2585,11 +2712,11 @@ static void sheet_grid_paint(MpSheetPane *sp) {
         int32_t c = vis_cols_start + ci;
         bool col_sel = (c >= sel_c0 && c <= sel_c1);
         RECT chr = { col_x[ci], 0, col_x[ci] + col_w[ci], ch_h };
-        mp_fill_rect(mem, &chr, col_sel ? sp->pal.accent_soft : sp->pal.chrome);
+        mp_fill_rect(mem, &chr, col_sel ? sp->pal.selected : sp->pal.chrome);
         RECT ch_rgt = { chr.right - 1, 0, chr.right, ch_h };
         mp_fill_rect(mem, &ch_rgt, sp->pal.line);
-        RECT ch_bot = { chr.left, ch_h - (col_sel ? 2 : 1), chr.right, ch_h };
-        mp_fill_rect(mem, &ch_bot, col_sel ? sp->pal.accent : sp->pal.line);
+        RECT ch_bot = { chr.left, ch_h - 1, chr.right, ch_h };
+        mp_fill_rect(mem, &ch_bot, sp->pal.line);
 
         char cname[8];
         mp_column_name(c, cname);
@@ -2607,8 +2734,8 @@ static void sheet_grid_paint(MpSheetPane *sp) {
     mp_fill_rect(mem, &corner, sp->pal.chrome);
     RECT cb_r = { rh_w - 1, 0, rh_w, ch_h };
     RECT cb_b = { 0, ch_h - 1, rh_w, ch_h };
-    mp_fill_rect(mem, &cb_r, sp->pal.line_strong);
-    mp_fill_rect(mem, &cb_b, sp->pal.line_strong);
+    mp_fill_rect(mem, &cb_r, sp->pal.line);
+    mp_fill_rect(mem, &cb_b, sp->pal.line);
 
     mp_buf_free(&disp);
     SelectObject(mem, old_font);
@@ -2621,7 +2748,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
 }
 
 /* ============================================================================
- * Outer Pane Painting (Formula Bar & Bottom Multi-Tab Bar)
+ * Outer Pane Painting (Floating Card Chrome, Formula Row, Tabs, Info, Insert)
  * ============================================================================ */
 
 static void sheet_pane_paint(MpSheetPane *sp) {
@@ -2641,39 +2768,34 @@ static void sheet_pane_paint(MpSheetPane *sp) {
     HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
     UINT dpi = mp_os_get_dpi(sp->hwnd);
-    int rad = mp_os_scale(4, dpi);
+    int card_rad = mp_os_scale(6, dpi);
+    int ctrl_rad = mp_os_scale(4, dpi);
+    int sm_rad   = mp_os_scale(3, dpi);
     SetBkMode(mem, TRANSPARENT);
 
+    /* 1. Floating card chrome: pal.panel fill + crisp 6dp rounded border in pal.line_strong */
     mp_fill_rect(mem, &rc, sp->pal.panel);
-    RECT left_sep = { 0, 0, 1, h };
-    mp_fill_rect(mem, &left_sep, sp->pal.line);
-    RECT top_sep = { 0, 0, w, 1 };
-    mp_fill_rect(mem, &top_sep, sp->pal.line);
+    mp_draw_round_rect(mem, &rc, card_rad, sp->pal.panel, sp->pal.line_strong);
 
-    /* --- Top Formula Bar --- */
-    mp_fill_rect(mem, &sp->rc_formula_bar, sp->pal.chrome);
-    RECT fb_bot = { 0, sp->rc_formula_bar.bottom - 1, w, sp->rc_formula_bar.bottom };
-    mp_fill_rect(mem, &fb_bot, sp->pal.line);
+    /* Subtle 1px separator right above grid */
+    if (!IsRectEmpty(&sp->rc_formula_bar)) {
+        RECT fb_bot = { 1, sp->rc_formula_bar.bottom - 1, w - 1, sp->rc_formula_bar.bottom };
+        mp_fill_rect(mem, &fb_bot, sp->pal.line);
+    }
 
-    /* Active cell / range badge */
-    HGDIOBJ old_f = SelectObject(mem, sp->fonts.sheet_bold);
+    /* 2. Top Formula Row: [D5] borderless accent_soft badge + italic fx + full-width formula box */
+    HGDIOBJ old_f = SelectObject(mem, sp->badge_font ? sp->badge_font : sp->fonts.code_bold);
     if (!IsRectEmpty(&sp->rc_badge)) {
-        mp_draw_round_rect(mem, &sp->rc_badge, rad, sp->pal.surface_subtle, sp->pal.line_strong);
-        int32_t r0, r1, c0, c1;
-        sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
-        char a0[16], a1[16], badge[40];
+        mp_draw_round_rect(mem, &sp->rc_badge, sm_rad, sp->pal.accent_soft, sp->pal.accent_soft);
+        char badge[20];
         if (sp->editing) {
             mp_format_cell_address(sp->edit_row, sp->edit_col, badge);
-        } else if (r0 == r1 && c0 == c1) {
-            mp_format_cell_address(r0, c0, badge);
         } else {
-            mp_format_cell_address(r0, c0, a0);
-            mp_format_cell_address(r1, c1, a1);
-            snprintf(badge, sizeof(badge), "%s:%s", a0, a1);
+            mp_format_cell_address(sp->anchor_row, sp->anchor_col, badge);
         }
         wchar_t *wb = sheet_utf8_to_wide(badge);
         if (wb) {
-            SetTextColor(mem, sp->pal.text);
+            SetTextColor(mem, sp->pal.accent);
             RECT br = sp->rc_badge;
             br.left += 2;
             br.right -= 2;
@@ -2682,104 +2804,159 @@ static void sheet_pane_paint(MpSheetPane *sp) {
         }
     }
 
-    /* fx label */
+    /* Italic muted fx label */
     if (!IsRectEmpty(&sp->rc_fx)) {
-        SelectObject(mem, sp->fonts.ui_small);
+        SelectObject(mem, sp->fonts.sheet_italic ? sp->fonts.sheet_italic : sp->fonts.ui_italic);
         SetTextColor(mem, sp->pal.muted);
         DrawTextW(mem, L"fx", -1, &sp->rc_fx, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    /* Formula box frame */
+    /* Full-width formula box frame */
     if (!IsRectEmpty(&sp->rc_formula_box)) {
         bool focused = (GetFocus() == sp->edit_formula) || (sp->editing && sp->edit_in_formula_bar);
-        mp_draw_round_rect(mem, &sp->rc_formula_box, rad, sp->pal.bg,
-                           focused ? sp->pal.accent : sp->pal.line_strong);
+        mp_draw_round_rect(mem, &sp->rc_formula_box, sm_rad, sp->pal.bg,
+                           focused ? sp->pal.accent : sp->pal.line);
     }
 
-    /* Link button */
-    if (!IsRectEmpty(&sp->rc_link_btn)) {
-        COLORREF fill = sp->pal.panel;
-        COLORREF bdr  = sp->pal.line_strong;
-        COLORREF txt  = sp->pal.accent;
-        if (sp->pressed_btn == PANE_BTN_LINK) {
-            fill = sp->pal.selected;
-            bdr  = sp->pal.accent;
-        } else if (sp->hover_btn == PANE_BTN_LINK) {
-            fill = sp->pal.accent_soft;
-            bdr  = sp->pal.accent;
-        }
-        mp_draw_round_rect(mem, &sp->rc_link_btn, rad, fill, bdr);
-        SelectObject(mem, sp->fonts.ui_small);
-        SetTextColor(mem, txt);
-        DrawTextW(mem, L"Link", -1, &sp->rc_link_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
+    /* 3. Bottom Multi-Tab Sheet Bar (.sheet-tabs) */
+    if (!IsRectEmpty(&sp->rc_tab_bar)) {
+        mp_fill_rect(mem, &sp->rc_tab_bar, sp->pal.chrome);
+        RECT tb_top = { 1, sp->rc_tab_bar.top, w - 1, sp->rc_tab_bar.top + 1 };
+        mp_fill_rect(mem, &tb_top, sp->pal.line);
 
-    /* --- Bottom Multi-Tab Sheet Bar --- */
-    mp_fill_rect(mem, &sp->rc_tab_bar, sp->pal.chrome);
-    RECT tb_top = { 0, sp->rc_tab_bar.top, w, sp->rc_tab_bar.top + 1 };
-    mp_fill_rect(mem, &tb_top, sp->pal.line);
+        const MpSheet *active = sheet_active(sp);
+        if (!IsRectEmpty(&sp->rc_tabs_clip) && sp->wb) {
+            int saved = SaveDC(mem);
+            IntersectClipRect(mem, sp->rc_tabs_clip.left, sp->rc_tabs_clip.top,
+                              sp->rc_tabs_clip.right, sp->rc_tabs_clip.bottom);
 
-    const MpSheet *active = sheet_active(sp);
-    if (!IsRectEmpty(&sp->rc_tabs_clip) && sp->wb) {
-        int saved = SaveDC(mem);
-        IntersectClipRect(mem, sp->rc_tabs_clip.left, sp->rc_tabs_clip.top,
-                          sp->rc_tabs_clip.right, sp->rc_tabs_clip.bottom);
+            for (size_t i = 0; i < sp->tab_rect_count && i < sp->wb->sheet_count; i++) {
+                const RECT *tr = &sp->tab_rects[i];
+                if (tr->right < sp->rc_tabs_clip.left || tr->left > sp->rc_tabs_clip.right) continue;
+                bool is_act = (sp->wb->sheets[i] == active);
+                bool is_hov = (sp->hover_tab == (int)i);
 
-        for (size_t i = 0; i < sp->tab_rect_count && i < sp->wb->sheet_count; i++) {
-            const RECT *tr = &sp->tab_rects[i];
-            if (tr->right < sp->rc_tabs_clip.left || tr->left > sp->rc_tabs_clip.right) continue;
-            bool is_act = (sp->wb->sheets[i] == active);
-            bool is_hov = (sp->hover_tab == (int)i);
+                if (is_act) {
+                    mp_fill_rect(mem, tr, sp->pal.bg);
+                    RECT ul = { tr->left, tr->bottom - 2, tr->right, tr->bottom };
+                    mp_fill_rect(mem, &ul, sp->pal.accent);
+                } else {
+                    mp_fill_rect(mem, tr, is_hov ? sp->pal.hover : sp->pal.chrome);
+                }
 
-            COLORREF fill = is_act ? sp->pal.bg : (is_hov ? sp->pal.hover : sp->pal.surface_subtle);
-            COLORREF bdr  = is_act ? sp->pal.accent : sp->pal.line_strong;
-            COLORREF txt  = is_act ? sp->pal.accent : sp->pal.text;
-            mp_draw_round_rect(mem, tr, rad, fill, bdr);
-
-            if (!(sp->renaming_tab && strcmp(sp->wb->sheets[i]->id, sp->rename_sheet_id) == 0)) {
-                SelectObject(mem, is_act ? sp->fonts.sheet_bold : sp->fonts.ui_small);
-                SetTextColor(mem, txt);
-                wchar_t *wn = sheet_utf8_to_wide(sp->wb->sheets[i]->name);
-                if (wn) {
-                    RECT lbl = { tr->left + mp_os_scale(5, dpi), tr->top,
-                                 tr->right - mp_os_scale(5, dpi), tr->bottom };
-                    DrawTextW(mem, wn, -1, &lbl,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    free(wn);
+                if (!(sp->renaming_tab && strcmp(sp->wb->sheets[i]->id, sp->rename_sheet_id) == 0)) {
+                    HFONT tf = is_act ? (sp->fonts.ui_small_bold ? sp->fonts.ui_small_bold : sp->fonts.sheet_bold)
+                                      : sp->fonts.ui_small;
+                    SelectObject(mem, tf);
+                    SetTextColor(mem, is_act ? sp->pal.accent : sp->pal.text);
+                    wchar_t *wn = sheet_utf8_to_wide(sp->wb->sheets[i]->name);
+                    if (wn) {
+                        RECT lbl = { tr->left + mp_os_scale(6, dpi), tr->top,
+                                     tr->right - mp_os_scale(6, dpi), tr->bottom - (is_act ? 2 : 0) };
+                        DrawTextW(mem, wn, -1, &lbl,
+                                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        free(wn);
+                    }
                 }
             }
+            RestoreDC(mem, saved);
         }
-        RestoreDC(mem, saved);
+
+        /* Tab overflow arrows (< and >) only when tabs overflow */
+        if (sp->tabs_overflow) {
+            SelectObject(mem, sp->fonts.ui_small);
+            COLORREF fl = (sp->hover_btn == PANE_BTN_TAB_LEFT) ? sp->pal.hover : sp->pal.chrome;
+            if (sp->hover_btn == PANE_BTN_TAB_LEFT) {
+                mp_draw_round_rect(mem, &sp->rc_tab_left, ctrl_rad, fl, sp->pal.line);
+            }
+            SetTextColor(mem, sp->pal.muted);
+            DrawTextW(mem, L"<", -1, &sp->rc_tab_left, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            COLORREF fr = (sp->hover_btn == PANE_BTN_TAB_RIGHT) ? sp->pal.hover : sp->pal.chrome;
+            if (sp->hover_btn == PANE_BTN_TAB_RIGHT) {
+                mp_draw_round_rect(mem, &sp->rc_tab_right, ctrl_rad, fr, sp->pal.line);
+            }
+            DrawTextW(mem, L">", -1, &sp->rc_tab_right, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        /* '+' Add Sheet button immediately next to last tab */
+        if (!IsRectEmpty(&sp->rc_tab_add)) {
+            bool add_press = (sp->pressed_btn == PANE_BTN_TAB_ADD);
+            bool add_hover = (sp->hover_btn == PANE_BTN_TAB_ADD);
+            if (add_press) {
+                mp_draw_round_rect(mem, &sp->rc_tab_add, ctrl_rad, sp->pal.selected, sp->pal.selected);
+            } else if (add_hover) {
+                mp_draw_round_rect(mem, &sp->rc_tab_add, ctrl_rad, sp->pal.hover, sp->pal.hover);
+            }
+            SelectObject(mem, sp->fonts.ui_bold);
+            SetTextColor(mem, (add_hover || add_press) ? sp->pal.text : sp->pal.muted);
+            DrawTextW(mem, L"+", -1, &sp->rc_tab_add, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
     }
 
-    /* Tab overflow arrows (< and >) */
-    if (sp->tabs_overflow) {
+    /* 4. Selection Info / Hint Strip (.sheet-selection-info) */
+    if (!IsRectEmpty(&sp->rc_selection_info)) {
+        sheet_update_selection_info(sp);
+        mp_fill_rect(mem, &sp->rc_selection_info, sp->pal.panel);
+        RECT si_top = { 1, sp->rc_selection_info.top, w - 1, sp->rc_selection_info.top + 1 };
+        mp_fill_rect(mem, &si_top, sp->pal.line);
+
         SelectObject(mem, sp->fonts.ui_small);
-        COLORREF fl = (sp->hover_btn == PANE_BTN_TAB_LEFT) ? sp->pal.hover : sp->pal.panel;
-        mp_draw_round_rect(mem, &sp->rc_tab_left, rad, fl, sp->pal.line_strong);
-        SetTextColor(mem, sp->pal.text);
-        DrawTextW(mem, L"<", -1, &sp->rc_tab_left, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        COLORREF fr = (sp->hover_btn == PANE_BTN_TAB_RIGHT) ? sp->pal.hover : sp->pal.panel;
-        mp_draw_round_rect(mem, &sp->rc_tab_right, rad, fr, sp->pal.line_strong);
-        DrawTextW(mem, L">", -1, &sp->rc_tab_right, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(mem, sp->pal.muted);
+        RECT ir = sp->rc_selection_info;
+        ir.left  += mp_os_scale(9, dpi);
+        ir.right -= mp_os_scale(9, dpi);
+        ir.top   += 1;
+        if (ir.right > ir.left) {
+            wchar_t *wi = sheet_utf8_to_wide(sp->sel_info_text);
+            if (wi) {
+                DrawTextW(mem, wi, -1, &ir,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                free(wi);
+            }
+        }
     }
 
-    /* '+' Add Sheet button */
-    if (!IsRectEmpty(&sp->rc_tab_add)) {
-        COLORREF fill = sp->pal.panel;
-        COLORREF bdr  = sp->pal.line_strong;
-        if (sp->pressed_btn == PANE_BTN_TAB_ADD) {
-            fill = sp->pal.selected;
-            bdr  = sp->pal.accent;
-        } else if (sp->hover_btn == PANE_BTN_TAB_ADD) {
-            fill = sp->pal.accent_soft;
-            bdr  = sp->pal.accent;
+    /* 5. Full-Width Bottom Insert Button (.sheet-insert) */
+    if (!IsRectEmpty(&sp->rc_insert_btn)) {
+        bool ins_press = (sp->pressed_btn == PANE_BTN_INSERT);
+        bool ins_hover = (sp->hover_btn == PANE_BTN_INSERT);
+        COLORREF subtle_bdr = sheet_blend_rgb(sp->pal.accent, sp->pal.panel, 28, 100);
+        COLORREF hover_bdr  = sheet_blend_rgb(sp->pal.accent, sp->pal.panel, 55, 100);
+        COLORREF fill = ins_press ? sp->pal.selected : sp->pal.accent_soft;
+        COLORREF bdr  = ins_press ? sp->pal.accent : (ins_hover ? hover_bdr : subtle_bdr);
+
+        mp_draw_round_rect(mem, &sp->rc_insert_btn, ctrl_rad, fill, bdr);
+
+        SelectObject(mem, sp->fonts.ui_small);
+        int pad_x = mp_os_scale(10, dpi);
+        RECT br = sp->rc_insert_btn;
+        br.left  += pad_x;
+        br.right -= pad_x;
+        if (br.right > br.left) {
+            int32_t r0, r1, c0, c1;
+            sheet_sel_bounds(sp, &r0, &r1, &c0, &c1);
+            bool is_multi = (r0 != r1 || c0 != c1);
+            const wchar_t *left_lbl  = L"\x2190 Insert cell(s)";
+            const wchar_t *right_lbl = is_multi ? L"Table" : L"Linked";
+
+            SIZE sz_l = { 0, 0 }, sz_r = { 0, 0 };
+            GetTextExtentPoint32W(mem, left_lbl, (int)wcslen(left_lbl), &sz_l);
+            GetTextExtentPoint32W(mem, right_lbl, (int)wcslen(right_lbl), &sz_r);
+            bool show_right = ((br.right - br.left) >= sz_l.cx + sz_r.cx + mp_os_scale(8, dpi));
+
+            SetTextColor(mem, sp->pal.accent);
+            RECT lr = br;
+            if (show_right) lr.right -= sz_r.cx + mp_os_scale(6, dpi);
+            DrawTextW(mem, left_lbl, -1, &lr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            if (show_right) {
+                SetTextColor(mem, sp->pal.muted);
+                DrawTextW(mem, right_lbl, -1, &br,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
-        mp_draw_round_rect(mem, &sp->rc_tab_add, rad, fill, bdr);
-        SelectObject(mem, sp->fonts.ui_bold);
-        SetTextColor(mem, sp->pal.text);
-        DrawTextW(mem, L"+", -1, &sp->rc_tab_add, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     SelectObject(mem, old_f);
@@ -3179,11 +3356,13 @@ static LRESULT CALLBACK sheet_grid_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             WORD code = HIWORD(wParam);
             if (id == ID_SHEET_CELL_EDIT && code == EN_CHANGE && !sp->suppress_edit_sync) {
                 sp->point_active = false;
+                sp->sel_info_dirty = true;
                 char *txt = sheet_get_edit_utf8(sp->edit_cell, NULL);
                 if (txt) {
                     sheet_set_edit_utf8(sp, sp->edit_formula, txt);
                     free(txt);
                 }
+                if (sp->hwnd) InvalidateRect(sp->hwnd, &sp->rc_selection_info, FALSE);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -3643,8 +3822,8 @@ static void sheet_pane_hit_test(const MpSheetPane *sp, POINT pt, int *out_btn, i
     *out_btn = PANE_BTN_NONE;
     *out_tab = -1;
     if (!sp) return;
-    if (!IsRectEmpty(&sp->rc_link_btn) && PtInRect(&sp->rc_link_btn, pt)) {
-        *out_btn = PANE_BTN_LINK;
+    if (!IsRectEmpty(&sp->rc_insert_btn) && PtInRect(&sp->rc_insert_btn, pt)) {
+        *out_btn = PANE_BTN_INSERT;
         return;
     }
     if (!IsRectEmpty(&sp->rc_tab_add) && PtInRect(&sp->rc_tab_add, pt)) {
@@ -3665,13 +3844,38 @@ static void sheet_pane_hit_test(const MpSheetPane *sp, POINT pt, int *out_btn, i
     }
 }
 
-static void sheet_rebuild_brush(MpSheetPane *sp) {
+static void sheet_free_local_fonts(MpSheetPane *sp) {
+    if (!sp) return;
+    if (sp->badge_font) {
+        DeleteObject(sp->badge_font);
+        sp->badge_font = NULL;
+    }
+    if (sp->formula_font) {
+        DeleteObject(sp->formula_font);
+        sp->formula_font = NULL;
+    }
+}
+
+static void sheet_rebuild_resources(MpSheetPane *sp) {
     if (!sp) return;
     if (sp->edit_brush) {
         DeleteObject(sp->edit_brush);
         sp->edit_brush = NULL;
     }
     sp->edit_brush = CreateSolidBrush(sp->pal.bg);
+
+    sheet_free_local_fonts(sp);
+    UINT dpi = sp->fonts.dpi ? sp->fonts.dpi : (sp->hwnd ? mp_os_get_dpi(sp->hwnd) : 96);
+    LOGFONTW lf;
+    if (sp->fonts.code && GetObjectW(sp->fonts.code, sizeof(lf), &lf) == sizeof(lf)) {
+        lf.lfHeight = -mp_os_scale(11, dpi);
+        lf.lfWeight = FW_SEMIBOLD;
+        sp->badge_font = CreateFontIndirectW(&lf);
+
+        lf.lfHeight = -mp_os_scale(12, dpi);
+        lf.lfWeight = FW_NORMAL;
+        sp->formula_font = CreateFontIndirectW(&lf);
+    }
 }
 
 static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -3683,15 +3887,17 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             sp = (MpSheetPane *)cs->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)sp);
             sp->hwnd = hwnd;
+            sp->sel_info_dirty = true;
 
-            sheet_rebuild_brush(sp);
+            sheet_rebuild_resources(sp);
 
             sp->edit_formula = CreateWindowExW(
                 0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 0, 0, 100, 20, hwnd, (HMENU)(intptr_t)ID_SHEET_FORMULA, sp->hinst, NULL);
             if (sp->edit_formula) {
-                SendMessageW(sp->edit_formula, WM_SETFONT, (WPARAM)sp->fonts.sheet_cell, FALSE);
+                HFONT ff = sp->formula_font ? sp->formula_font : sp->fonts.sheet_cell;
+                SendMessageW(sp->edit_formula, WM_SETFONT, (WPARAM)ff, FALSE);
                 SendMessageW(sp->edit_formula, EM_SETCUEBANNER,
                              mp_os_caps()->is_vista_plus ? TRUE : FALSE,
                              (LPARAM)L"Value or =formula");
@@ -3747,6 +3953,8 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (id == ID_SHEET_FORMULA && code == EN_CHANGE && !sp->suppress_edit_sync) {
                 if (!sp->editing) sheet_start_formula_bar_edit(sp);
                 sp->point_active = false;
+                sp->sel_info_dirty = true;
+                InvalidateRect(hwnd, &sp->rc_selection_info, FALSE);
                 if (sp->grid_hwnd) InvalidateRect(sp->grid_hwnd, NULL, FALSE);
                 return 0;
             }
@@ -3835,7 +4043,7 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             int hb = PANE_BTN_NONE, ht = -1;
             sheet_pane_hit_test(sp, pt, &hb, &ht);
             if (was != PANE_BTN_NONE && hb == was) {
-                if (was == PANE_BTN_LINK) {
+                if (was == PANE_BTN_INSERT) {
                     sheet_exec_cmd(sp, IDM_SHEET_INSERT_LINK);
                 } else if (was == PANE_BTN_TAB_ADD) {
                     sheet_add_new_sheet(sp, false);
@@ -3890,6 +4098,7 @@ static LRESULT CALLBACK sheet_pane_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             return 0;
         case WM_NCDESTROY:
             if (sp) {
+                sheet_free_local_fonts(sp);
                 if (sp->edit_brush) {
                     DeleteObject(sp->edit_brush);
                     sp->edit_brush = NULL;
@@ -3960,6 +4169,7 @@ MpSheetPane *mp_sheet_pane_create(HWND parent, HINSTANCE hinst, MpWorkbook *wb,
 void mp_sheet_pane_destroy(MpSheetPane *sp) {
     if (!sp) return;
     if (sp->hwnd) DestroyWindow(sp->hwnd);
+    sheet_free_local_fonts(sp);
     if (sp->edit_brush) {
         DeleteObject(sp->edit_brush);
         sp->edit_brush = NULL;
@@ -3983,9 +4193,10 @@ void mp_sheet_pane_set_theme(MpSheetPane *sp, const MpPalette *pal, const MpFont
     if (!sp) return;
     if (pal) sp->pal = *pal;
     if (fonts) sp->fonts = *fonts;
-    sheet_rebuild_brush(sp);
+    sheet_rebuild_resources(sp);
     if (sp->edit_formula) {
-        SendMessageW(sp->edit_formula, WM_SETFONT, (WPARAM)sp->fonts.sheet_cell, TRUE);
+        HFONT ff = sp->formula_font ? sp->formula_font : sp->fonts.sheet_cell;
+        SendMessageW(sp->edit_formula, WM_SETFONT, (WPARAM)ff, TRUE);
     }
     if (sp->edit_cell) {
         SendMessageW(sp->edit_cell, WM_SETFONT, (WPARAM)sp->fonts.sheet_cell, TRUE);
