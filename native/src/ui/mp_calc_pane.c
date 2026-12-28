@@ -709,7 +709,7 @@ static void calc_layout(MpCalcPane *cp) {
     int chip_gap = has_chips ? mp_os_scale(compact ? 2 : 4, dpi) : 0;
     int ins_h    = mp_os_scale(compact ? 21 : 30, dpi);
     int ins_gap  = mp_os_scale(compact ? 2 : 6, dpi);
-    int kp_gap   = mp_os_scale(compact ? 2 : 3, dpi);
+    int kp_gap   = compact ? 1 : mp_os_scale(3, dpi);
     int top_gap  = mp_os_scale(compact ? 1 : 4, dpi);
     int kp_top_g = mp_os_scale(compact ? 1 : 3, dpi);
 
@@ -800,7 +800,7 @@ static void calc_layout(MpCalcPane *cp) {
     int kp_top = y + (has_chips ? 0 : kp_top_g);
     int kp_bot = ins_top - ins_gap;
     int kp_avail_h = kp_bot - kp_top;
-    int min_row_h = mp_os_scale(10, dpi);
+    int min_row_h = mp_os_scale(8, dpi);
     int min_grid_h = min_row_h * MP_CALC_KEY_ROWS + kp_gap * (MP_CALC_KEY_ROWS - 1);
 
     if (allow_keypad && kp_avail_h >= min_grid_h) {
