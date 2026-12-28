@@ -99,7 +99,11 @@ typedef struct {
     int   zoom_pct; /* 50..250, default 100 */
     HFONT ui;
     HFONT ui_bold;
+    HFONT ui_italic;
+    HFONT ui_underline;
+    HFONT ui_strike;
     HFONT ui_small;
+    HFONT ui_small_bold;
     HFONT body;
     HFONT body_bold;
     HFONT body_italic;
@@ -113,8 +117,10 @@ typedef struct {
     HFONT code;
     HFONT code_bold;
     HFONT calc_result;
+    HFONT calc_result_compact;
     HFONT sheet_cell;
     HFONT sheet_bold;
+    HFONT sheet_italic;
 } MpFonts;
 
 void mp_theme_get_palette(MpThemePref pref, MpPalette *out);
