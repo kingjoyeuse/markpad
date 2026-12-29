@@ -1271,14 +1271,25 @@ static void test_parity_pass3_quotes_headings_lists_tables(MpEditorView *ed, con
     body = mp_editor_get_body(ed, NULL);
     assert(body && strcmp(body, "> First quote line\n> Second") == 0);
     free(body);
-    /* Enter once -> new quote line; Enter again on empty quote line -> exits to Paragraph */
+    /* Enter once -> new quote line; Enter again on empty quote line -> inserts blank separator & exits cleanly! */
     SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
     SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
     body = mp_editor_get_body(ed, NULL);
-    assert(body && strcmp(body, "> First quote line\n> Second\n") == 0);
+    assert(body && strcmp(body, "> First quote line\n> Second\n\n") == 0);
+    free(body);
+    /* Typing immediately after double-Enter MUST stay outside blockquote (no lazy re-capture!) */
+    type_ascii(hwnd, "Outside paragraph");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> First quote line\n> Second\n\nOutside paragraph") == 0);
+    free(body);
+    mp_editor_get_status(ed, &st);
+    assert(st.in_blockquote == false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> First quote line\n> Second\n\nOutside paragraph\n") == 0);
     free(body);
 
-    /* Nested blockquote Enter continues depth 2, empty Enter unwraps one level at a time */
+    /* Nested blockquote Enter continues depth 2, empty Enter unwraps one level at a time, then exits */
     assert(mp_editor_set_body(ed, "> > Deep", 8, MP_MODE_FORMATTED));
     mp_editor_select_range(ed, 8, 8, false);
     SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
@@ -1291,8 +1302,22 @@ static void test_parity_pass3_quotes_headings_lists_tables(MpEditorView *ed, con
     free(body);
     SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
     body = mp_editor_get_body(ed, NULL);
-    assert(body && strcmp(body, "> > Deep\n") == 0);
+    assert(body && strcmp(body, "> > Deep\n\n") == 0);
     free(body);
+    type_ascii(hwnd, "Out");
+    mp_editor_get_status(ed, &st);
+    assert(st.in_blockquote == false);
+
+    /* P2-1: Toolbar Table after single-Enter inside quote replaces empty "> " cleanly (no dangling "> ") */
+    assert(mp_editor_set_body(ed, "> Quote heading", 15, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 15, 15, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    mp_editor_format(ed, MP_FMT_TABLE);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> Quote heading\n| Column 1 | Column 2 |\n| --- | --- |\n|  |  |") == 0);
+    free(body);
+    mp_editor_get_status(ed, &st);
+    assert(st.in_table == true && st.in_blockquote == true);
 
     /* 2. Lazy blockquote continuation: table immediately following > quote stays inside blockquote! */
     const char *q_tbl =
@@ -1334,18 +1359,54 @@ static void test_parity_pass3_quotes_headings_lists_tables(MpEditorView *ed, con
     force_paint(hwnd);
     assert(find_color_x_in_window(hwnd, pal->line, 0, 140) < 0);
 
-    /* 5. Unfocused table hides ghost row/col so clicking below table does NOT materialize a row */
-    const char *tbl = "| A | B |\n| --- | --- |\n| 1 | 2 |";
-    assert(mp_editor_set_body(ed, tbl, strlen(tbl), MP_MODE_FORMATTED));
-    mp_editor_select_range(ed, 2, 2, false);
-    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
-    force_paint(hwnd);
-    /* Paint with unfocused table must not leave any ghost active */
-    SendMessageW(hwnd, WM_CHAR, (WPARAM)'Z', 0);
-    body = mp_editor_get_body(ed, NULL);
-    /* Typing inserts into cell A, NOT into a materialized 4th row */
-    assert(body && strstr(body, "| Z |  |") == NULL);
-    free(body);
+    /* 5. P1-2: Ghost table focus-loss clears ghost_active, and Enter/Back/Del/Tab/Esc NEVER corrupt real cells! */
+    {
+        const char *tbl = "| column1 | Column 2 |\n| --- | --- |\n| con | tents |";
+        UINT dpi = mp_os_get_dpi(hwnd);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int pad_x = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(38, dpi);
+        int pad_y = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(22, dpi);
+        MpFonts tmp_f;
+        mp_fonts_init(&tmp_f, dpi, 100);
+        int body_lh = measure_test_body_lh(hwnd, tmp_f.body, dpi);
+        mp_fonts_free(&tmp_f);
+        int row_h = body_lh + mp_os_scale(10, dpi);
+        int ghost_x = pad_x + mp_os_scale(20, dpi);
+        int ghost_y = pad_y + mp_os_scale(4, dpi) + 2 * row_h + 2 + row_h / 2;
+
+        /* P1-2a: click ghost cell -> WM_KILLFOCUS clears ghost_active so WM_CHAR does NOT materialize */
+        assert(mp_editor_set_body(ed, tbl, strlen(tbl), MP_MODE_FORMATTED));
+        SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        mp_editor_select_range(ed, 42, 42, false); /* after "con" */
+        force_paint(hwnd);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ghost_x, ghost_y));
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(ghost_x, ghost_y));
+        SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+        force_paint(hwnd);
+        SendMessageW(hwnd, WM_CHAR, (WPARAM)'Z', 0);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strstr(body, "| Z |  |") == NULL);
+        free(body);
+
+        /* P1-2b: Backspace, Delete, Escape inside empty ghost cell leave real table untouched; Enter leaves table cleanly! */
+        assert(mp_editor_set_body(ed, tbl, strlen(tbl), MP_MODE_FORMATTED));
+        SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        mp_editor_select_range(ed, 42, 42, false);
+        force_paint(hwnd);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ghost_x, ghost_y));
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(ghost_x, ghost_y));
+        SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, tbl) == 0);
+        free(body);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "| column1 | Column 2 |\n| --- | --- |\n| con | tents |\n") == 0);
+        free(body);
+        SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+    }
 }
 
 static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,

@@ -803,8 +803,8 @@ static COLORREF editor_blend_color(COLORREF fg, COLORREF bg, int alpha_pct) {
 
 static bool table_shows_ghosts(const MpEditorView *ed, size_t bi, const MpVisBlock *b) {
     if (!ed || !b || b->kind != MP_VBLK_TABLE) return false;
-    if (ed->ghost_active && ed->ghost_block_idx == bi) return true;
     if (!ed->focused) return false;
+    if (ed->ghost_active && ed->ghost_block_idx == bi) return true;
     return (ed->caret >= b->src_start && ed->caret <= b->src_end);
 }
 
@@ -4288,7 +4288,21 @@ static void editor_handle_enter(MpEditorView *ed) {
                                           ls + reduced.len, ls + reduced.len, true, false, false);
                         mp_buf_free(&reduced);
                     } else {
-                        editor_apply_edit(ed, ls, le, "", 0, ls, ls, true, false, false);
+                        bool prev_quoted = false;
+                        if (line > 0) {
+                            if (ed->blocks_dirty) editor_rebuild_blocks(ed);
+                            size_t pbi = editor_block_of_line(ed, line - 1);
+                            if (pbi < ed->block_count && ed->blocks[pbi].quote_depth > 0) {
+                                prev_quoted = true;
+                            }
+                        }
+                        if (prev_quoted) {
+                            /* Insert a blank separator line so CommonMark lazy continuation
+                             * cannot re-capture the next typed paragraph or table! */
+                            editor_apply_edit(ed, ls, le, "\n", 1, ls + 1, ls + 1, true, false, false);
+                        } else {
+                            editor_apply_edit(ed, ls, le, "", 0, ls, ls, true, false, false);
+                        }
                     }
                     return;
                 }
@@ -4435,12 +4449,115 @@ static void editor_handle_tab(MpEditorView *ed, bool shift_down) {
     editor_apply_edit(ed, smin, smax, "\t", 1, smin + 1, smin + 1, true, false, true);
 }
 
+static void editor_leave_table_from_ghost(MpEditorView *ed) {
+    size_t bi = ed->ghost_block_idx;
+    ed->ghost_active = false;
+    if (ed->blocks_dirty) editor_rebuild_blocks(ed);
+    if (bi >= ed->block_count || ed->blocks[bi].kind != MP_VBLK_TABLE) {
+        editor_sync_table_ghost_layout(ed);
+        editor_invalidate(ed);
+        return;
+    }
+    const MpVisBlock *b = &ed->blocks[bi];
+    size_t after = b->src_end;
+    if (after < ed->len && ed->text[after] == '\n') {
+        size_t next_line = b->line_end + 1;
+        size_t target = (next_line < ed->line_count)
+                        ? editor_line_content_offset(ed, next_line) : (after + 1);
+        editor_set_selection_internal(ed, target, target, false, true);
+    } else {
+        const char *sep = (b->quote_depth > 0) ? "\n\n" : "\n";
+        size_t sep_len  = (b->quote_depth > 0) ? 2u : 1u;
+        editor_apply_edit(ed, after, after, sep, sep_len,
+                          after + sep_len, after + sep_len, true, false, false);
+    }
+}
+
 static void editor_on_keydown(MpEditorView *ed, WPARAM vk) {
     bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
     if (alt) return; /* Reserve Alt+* for shell/sidebar shortcuts */
+
+    /* While focused in a transient empty ghost table cell, NEVER mutate the stale real cell! */
+    if (ed->ghost_active) {
+        if (ctrl) {
+            if (vk == 'Z') { ed->ghost_active = false; if (shift) mp_editor_redo(ed); else mp_editor_undo(ed); return; }
+            if (vk == 'Y') { ed->ghost_active = false; mp_editor_redo(ed); return; }
+            if (vk == 'V') { mp_editor_paste(ed); return; }
+            if (vk == 'A') { mp_editor_select_all(ed); return; }
+            return;
+        }
+        switch (vk) {
+            case VK_ESCAPE:
+                ed->ghost_active = false;
+                editor_sync_table_ghost_layout(ed);
+                editor_invalidate(ed);
+                return;
+            case VK_BACK:
+            case VK_DELETE:
+                return; /* Empty ghost cell: no-op (never delete chars/pipes in real table) */
+            case VK_RETURN:
+                editor_leave_table_from_ghost(ed);
+                return;
+            case VK_TAB:
+                if (shift) {
+                    ed->ghost_active = false;
+                    editor_sync_table_ghost_layout(ed);
+                    editor_invalidate(ed);
+                } else {
+                    editor_leave_table_from_ghost(ed);
+                }
+                return;
+            case VK_LEFT:
+            case VK_RIGHT:
+            case VK_UP:
+            case VK_DOWN:
+                if (ed->ghost_block_idx < ed->block_count &&
+                    ed->blocks[ed->ghost_block_idx].kind == MP_VBLK_TABLE) {
+                    const MpVisBlock *tb = &ed->blocks[ed->ghost_block_idx];
+                    if (vk == VK_DOWN && !ed->ghost_is_col) {
+                        editor_leave_table_from_ghost(ed);
+                        return;
+                    }
+                    if (vk == VK_RIGHT && !ed->ghost_is_col) {
+                        if (ed->ghost_col + 1 < tb->table_cols) {
+                            ed->ghost_col++;
+                            ed->caret_visible = true;
+                            editor_invalidate(ed);
+                        } else {
+                            editor_leave_table_from_ghost(ed);
+                        }
+                        return;
+                    }
+                    if (vk == VK_LEFT && !ed->ghost_is_col && ed->ghost_col > 0) {
+                        ed->ghost_col--;
+                        ed->caret_visible = true;
+                        editor_invalidate(ed);
+                        return;
+                    }
+                    if (vk == VK_DOWN && ed->ghost_is_col && ed->ghost_row + 1 < tb->table_rows) {
+                        ed->ghost_row++;
+                        ed->caret_visible = true;
+                        editor_invalidate(ed);
+                        return;
+                    }
+                    if (vk == VK_UP && ed->ghost_is_col && ed->ghost_row > 0) {
+                        ed->ghost_row--;
+                        ed->caret_visible = true;
+                        editor_invalidate(ed);
+                        return;
+                    }
+                }
+                ed->ghost_active = false;
+                editor_sync_table_ghost_layout(ed);
+                editor_invalidate(ed);
+                return;
+            default:
+                return;
+        }
+    }
 
     if (ctrl) {
         switch (vk) {
@@ -4717,9 +4834,13 @@ static void editor_on_char(MpEditorView *ed, WPARAM wParam) {
     mp_buf_push_u32_utf8(&u8, cp);
     if (!u8.data || u8.len == 0) { mp_buf_free(&u8); return; }
 
-    /* If caret is in a ghost table cell, materialize it now! */
+    /* If caret is in a focused ghost table cell, materialize it now! */
     if (ed->ghost_active) {
-        editor_materialize_ghost_and_insert(ed, u8.data, u8.len);
+        if (ed->focused) {
+            editor_materialize_ghost_and_insert(ed, u8.data, u8.len);
+        } else {
+            ed->ghost_active = false;
+        }
         mp_buf_free(&u8);
         return;
     }
@@ -4827,6 +4948,7 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_KILLFOCUS:
             ed->focused = false;
             ed->caret_visible = false;
+            ed->ghost_active = false;
             KillTimer(hwnd, MP_CARET_TIMER_ID);
             /* CRITICAL: NEVER clear ed->anchor / ed->caret on focus loss so sidebar inserts land accurately! */
             editor_sync_table_ghost_layout(ed);
@@ -6474,6 +6596,31 @@ static void toggle_line_prefix(MpEditorView *ed, MpFormatCmd cmd) {
     mp_buf_free(&out);
 }
 
+static bool editor_empty_quote_line_at(const MpEditorView *ed, size_t pos,
+                                       size_t *out_ls, size_t *out_le, bool *out_prev_quoted) {
+    if (!ed || ed->line_count == 0) return false;
+    size_t line = editor_line_of_offset(ed, pos);
+    size_t ls = ed->line_starts[line];
+    size_t le = editor_line_end_lf(ed, line);
+    int qd = 0;
+    size_t qp = 0;
+    if (!scan_quote_prefix(ed->text + ls, le - ls, &qd, &qp)) return false;
+    if (!line_is_blank_s(ed->text + ls + qp, (le - ls) - qp)) return false;
+    if (out_ls) *out_ls = ls;
+    if (out_le) *out_le = le;
+    if (out_prev_quoted) {
+        bool pq = false;
+        if (line > 0) {
+            MpEditorView *mut = (MpEditorView *)ed;
+            if (mut->blocks_dirty) editor_rebuild_blocks(mut);
+            size_t pbi = editor_block_of_line(ed, line - 1);
+            if (pbi < ed->block_count && ed->blocks[pbi].quote_depth > 0) pq = true;
+        }
+        *out_prev_quoted = pq;
+    }
+    return true;
+}
+
 void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
     if (!ed) return;
     switch (cmd) {
@@ -6487,9 +6634,18 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
             size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
             size_t flen = mp_code_fence_len(ed->text + smin, smax - smin);
+            size_t qls = 0, qle = 0;
+            bool qprev = false;
+            bool replace_eq = (smin == smax) && editor_empty_quote_line_at(ed, smin, &qls, &qle, &qprev);
+            size_t rep_from = replace_eq ? qls : smin;
+            size_t rep_to   = replace_eq ? qle : smax;
             MpBuf b;
             mp_buf_init(&b);
-            if (smin > 0 && ed->text[smin - 1] != '\n') mp_buf_push_char(&b, '\n');
+            if (replace_eq) {
+                if (qprev) mp_buf_push_char(&b, '\n');
+            } else if (smin > 0 && ed->text[smin - 1] != '\n') {
+                mp_buf_push_char(&b, '\n');
+            }
             for (size_t i = 0; i < flen; i++) mp_buf_push_char(&b, '`');
             mp_buf_push_char(&b, '\n');
             size_t caret_off = b.len;
@@ -6499,10 +6655,10 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
             }
             mp_buf_push_char(&b, '\n');
             for (size_t i = 0; i < flen; i++) mp_buf_push_char(&b, '`');
-            if (smax < ed->len && ed->text[smax] != '\n') mp_buf_push_char(&b, '\n');
+            if (rep_to < ed->len && ed->text[rep_to] != '\n') mp_buf_push_char(&b, '\n');
             if (!b.oom && b.data) {
-                editor_apply_edit(ed, smin, smax, b.data, b.len,
-                                  smin + caret_off, smin + caret_off, true, false, false);
+                editor_apply_edit(ed, rep_from, rep_to, b.data, b.len,
+                                  rep_from + caret_off, rep_from + caret_off, true, false, false);
             }
             mp_buf_free(&b);
             break;
@@ -6511,15 +6667,20 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
         case MP_FMT_TABLE: {
             size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
+            size_t qls = 0, qle = 0;
+            bool replace_eq = (smin == smax) && editor_empty_quote_line_at(ed, smin, &qls, &qle, NULL);
+            size_t rep_from = replace_eq ? qls : smin;
+            size_t rep_to   = replace_eq ? qle : smax;
+            bool lead_nl = !replace_eq && (smin > 0 && ed->text[smin - 1] != '\n');
             MpBuf b;
             mp_buf_init(&b);
-            if (smin > 0 && ed->text[smin - 1] != '\n') mp_buf_push_char(&b, '\n');
+            if (lead_nl) mp_buf_push_char(&b, '\n');
             const char *tpl = "| Column 1 | Column 2 |\n| --- | --- |\n|  |  |";
             mp_buf_push_cstr(&b, tpl);
-            if (smax < ed->len && ed->text[smax] != '\n') mp_buf_push_char(&b, '\n');
+            if (rep_to < ed->len && ed->text[rep_to] != '\n') mp_buf_push_char(&b, '\n');
             if (!b.oom && b.data) {
-                size_t caret_pos = smin + ((smin > 0 && ed->text[smin - 1] != '\n') ? 3u : 2u);
-                editor_apply_edit(ed, smin, smax, b.data, b.len,
+                size_t caret_pos = rep_from + (lead_nl ? 3u : 2u);
+                editor_apply_edit(ed, rep_from, rep_to, b.data, b.len,
                                   caret_pos, caret_pos + 8, true, false, false);
             }
             mp_buf_free(&b);
@@ -6529,13 +6690,22 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
         case MP_FMT_HR: {
             size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
+            size_t qls = 0, qle = 0;
+            bool qprev = false;
+            bool replace_eq = (smin == smax) && editor_empty_quote_line_at(ed, smin, &qls, &qle, &qprev);
+            size_t rep_from = replace_eq ? qls : smin;
+            size_t rep_to   = replace_eq ? qle : smax;
             MpBuf b;
             mp_buf_init(&b);
-            if (smin > 0 && ed->text[smin - 1] != '\n') mp_buf_push_char(&b, '\n');
+            if (replace_eq) {
+                if (qprev) mp_buf_push_char(&b, '\n');
+            } else if (smin > 0 && ed->text[smin - 1] != '\n') {
+                mp_buf_push_char(&b, '\n');
+            }
             mp_buf_push_cstr(&b, "---\n");
             if (!b.oom && b.data) {
-                editor_apply_edit(ed, smin, smax, b.data, b.len,
-                                  smin + b.len, smin + b.len, true, false, false);
+                editor_apply_edit(ed, rep_from, rep_to, b.data, b.len,
+                                  rep_from + b.len, rep_from + b.len, true, false, false);
             }
             mp_buf_free(&b);
             break;
@@ -6544,9 +6714,18 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
         case MP_FMT_HTML_BLOCK: {
             size_t smin = (ed->anchor < ed->caret) ? ed->anchor : ed->caret;
             size_t smax = (ed->anchor > ed->caret) ? ed->anchor : ed->caret;
+            size_t qls = 0, qle = 0;
+            bool qprev = false;
+            bool replace_eq = (smin == smax) && editor_empty_quote_line_at(ed, smin, &qls, &qle, &qprev);
+            size_t rep_from = replace_eq ? qls : smin;
+            size_t rep_to   = replace_eq ? qle : smax;
             MpBuf b;
             mp_buf_init(&b);
-            if (smin > 0 && ed->text[smin - 1] != '\n') mp_buf_push_char(&b, '\n');
+            if (replace_eq) {
+                if (qprev) mp_buf_push_char(&b, '\n');
+            } else if (smin > 0 && ed->text[smin - 1] != '\n') {
+                mp_buf_push_char(&b, '\n');
+            }
             mp_buf_push_cstr(&b, "<div>\n");
             size_t cpos = b.len;
             if (smax > smin) {
@@ -6555,8 +6734,8 @@ void mp_editor_format(MpEditorView *ed, MpFormatCmd cmd) {
             }
             mp_buf_push_cstr(&b, "\n</div>");
             if (!b.oom && b.data) {
-                editor_apply_edit(ed, smin, smax, b.data, b.len,
-                                  smin + cpos, smin + cpos, true, false, false);
+                editor_apply_edit(ed, rep_from, rep_to, b.data, b.len,
+                                  rep_from + cpos, rep_from + cpos, true, false, false);
             }
             mp_buf_free(&b);
             break;
