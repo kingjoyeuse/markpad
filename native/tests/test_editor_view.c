@@ -1348,11 +1348,18 @@ static void test_parity_pass3_quotes_headings_lists_tables(MpEditorView *ed, con
     assert(st.in_table == true);
     assert(st.in_blockquote == false);
 
-    /* 3. Unfocused bullet list MUST NOT paint any green (pal.accent) bullet dots! */
+    /* 3. Unfocused bullet list and blockquote bar MUST NOT paint bright green (pal.accent) pixels! */
     SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
     assert(mp_editor_set_body(ed, "- bullet one\n- bullet two", 25, MP_MODE_FORMATTED));
     force_paint(hwnd);
     assert(find_color_x_in_window(hwnd, pal->accent, 0, 140) < 0);
+
+    {
+        const char *gq = "> grey quote line\n| c1 | c2 |\n| --- | --- |\n| a | b |";
+        assert(mp_editor_set_body(ed, gq, strlen(gq), MP_MODE_FORMATTED));
+        force_paint(hwnd);
+        assert(find_color_x_in_window(hwnd, pal->accent, 0, 220) < 0);
+    }
 
     /* 4. H2 MUST NOT paint a horizontal <hr> hairline (pal.line) below heading! */
     assert(mp_editor_set_body(ed, "## heading 2", 12, MP_MODE_FORMATTED));

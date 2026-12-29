@@ -60,13 +60,13 @@ function Build-Target {
         $SubsysFlag  = "-Wl,--subsystem,windows:5.02"
         $WindresTgt  = "pe-x86-64"
         $PeTarget    = "xp64"
-        $OutExe      = Join-Path $BuildDir "Markpad-x64.exe"
+        $OutExe      = Join-Path $BuildDir "markpad64.exe"
     } else {
         $ArchFlag    = "-m32"
         $SubsysFlag  = "-Wl,--subsystem,windows:5.01"
         $WindresTgt  = "pe-i386"
         $PeTarget    = "xp"
-        $OutExe      = Join-Path $BuildDir "Markpad-x86.exe"
+        $OutExe      = Join-Path $BuildDir "markpad.exe"
     }
 
     $ObjDir = Join-Path $BuildDir ("obj-" + $TargetArch)

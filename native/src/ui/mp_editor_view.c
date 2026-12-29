@@ -801,6 +801,10 @@ static COLORREF editor_blend_color(COLORREF fg, COLORREF bg, int alpha_pct) {
     return RGB(r, g, b);
 }
 
+static COLORREF editor_quote_bar_color(const MpEditorView *ed) {
+    return ed->pal.is_dark ? ed->pal.muted : ed->pal.line_strong;
+}
+
 static bool table_shows_ghosts(const MpEditorView *ed, size_t bi, const MpVisBlock *b) {
     if (!ed || !b || b->kind != MP_VBLK_TABLE) return false;
     if (!ed->focused) return false;
@@ -3070,7 +3074,7 @@ static void paint_table_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisB
                                   : (show_ghosts ? (table_bot_est + row_h + 2) : (table_bot_est + 2));
             if (bar_bot > bar_top) {
                 RECT bar = { bx, bar_top, bx + bar_w, bar_bot };
-                mp_fill_rect(hdc, &bar, ed->pal.accent);
+                mp_fill_rect(hdc, &bar, editor_quote_bar_color(ed));
             }
         }
         tx_left = x_left + depth * step;
@@ -3387,7 +3391,7 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                     int bar_bot = conn_dn ? (y + b->height) : (y + b->height - bot_m);
                     if (bar_bot > bar_top) {
                         RECT bar = { bx, bar_top, bx + bar_w, bar_bot };
-                        mp_fill_rect(hdc, &bar, ed->pal.accent);
+                        mp_fill_rect(hdc, &bar, editor_quote_bar_color(ed));
                     }
                 }
                 int tx = x_left + depth * step;
