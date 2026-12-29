@@ -63,6 +63,10 @@ bool mp_write_utf8_file_atomic(const wchar_t *wpath, const char *text, size_t le
  * stripping workbook comments and cleanly unescaping \_, \*, \[, \], \`. */
 bool mp_recovery_compute_excerpt(const char *markdown, size_t len, MpBuf *out);
 
+/* Computes concise <=42-char first-line temporary title for untitled drafts
+ * from ONLY the first 4 KB of markdown (zero disk-schema overhead). */
+bool mp_recovery_compute_draft_title(const char *markdown, size_t len, MpBuf *out);
+
 typedef struct {
     char              id[40];         /* 36-char UUID + NUL */
     char             *name;
@@ -75,6 +79,7 @@ typedef struct {
     bool              has_fingerprint;
     MpFileFingerprint disk_fingerprint;
     char             *excerpt;
+    char             *draft_title;
     size_t            size;           /* UTF-8 byte length of markdown */
 } MpRecoveryMeta;
 
@@ -111,6 +116,7 @@ typedef struct {
     bool   closed;
     bool   is_draft;       /* dirty || !path */
     char  *excerpt;
+    char  *draft_title;
     size_t size;
 } MpRecoveryListItem;
 

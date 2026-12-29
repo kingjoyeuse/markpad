@@ -106,8 +106,13 @@ typedef struct {
     HFONT ui_italic;
     HFONT ui_underline;
     HFONT ui_strike;
-    HFONT ui_small;
+    HFONT ui_bar;          /* 11.5dp: exact 12px Electron toolbar & menu bar */
+    HFONT ui_bar_bold;
+    HFONT ui_bar_italic;   /* 11.5dp italic: untitled draft temporary names */
+    HFONT ui_small;        /* 10.5dp: exact 11px Electron statusbar & tabs */
     HFONT ui_small_bold;
+    HFONT ui_tiny;         /* 10dp: exact 10px Electron statusbar pills/state/size/dates/Ctrl+Tab */
+    HFONT ui_tiny_italic;
     HFONT body;
     HFONT body_bold;
     HFONT body_italic;
@@ -355,16 +360,7 @@ bool mp_dialog_edit_link(HWND owner, const MpPalette *pal, const MpFonts *fonts,
                          const char *init_label, const char *init_href,
                          bool label_readonly, char **out_label, char **out_href);
 void mp_dialog_show_help(HWND owner, const MpPalette *pal, const MpFonts *fonts);
-
-typedef enum {
-    MP_RECENT_CANCEL = 0,
-    MP_RECENT_OPEN   = 1,
-    MP_RECENT_FORGET = 2
-} MpRecentDialogAction;
-
-MpRecentDialogAction mp_dialog_show_recents(HWND owner, const MpPalette *pal, const MpFonts *fonts,
-                                            const MpRecoveryListItem *items, size_t count,
-                                            const char *current_id, char out_selected_id[40]);
+void mp_dialog_show_about(HWND owner, const MpPalette *pal, const MpFonts *fonts);
 
 typedef enum {
     MP_CONFLICT_CANCEL    = 0,

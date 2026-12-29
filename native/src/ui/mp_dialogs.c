@@ -22,17 +22,6 @@ static void dlg_copy_wstr(wchar_t *dst, size_t cap, const wchar_t *src) {
     dst[i] = L'\0';
 }
 
-static void dlg_copy_cstr(char *dst, size_t cap, const char *src) {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t i = 0;
-    while (i + 1 < cap && src[i] != '\0') {
-        dst[i] = src[i];
-        i++;
-    }
-    dst[i] = '\0';
-}
-
 static wchar_t *dlg_utf8_to_wide(const char *s) {
     if (!s) s = "";
     return (wchar_t *)mp_utf8_to_utf16(s, strlen(s), NULL);
@@ -470,244 +459,55 @@ bool mp_dialog_edit_link(HWND owner, const MpPalette *pal, const MpFonts *fonts,
 }
 
 /* ============================================================================
- * 3. Recent Files & Drafts Modal Picker
+ * 3. About Markpad Modal (Dark/Light Themed)
  * ============================================================================ */
 
-#define ID_REC_LIST    3001
-#define ID_REC_OPEN    3002
-#define ID_REC_FORGET  3003
-
-typedef struct {
-    const MpRecoveryListItem *items;
-    size_t                    count;
-    const char               *current_id;
-    HWND                      list;
-    HWND                      btn_open;
-    HWND                      btn_forget;
-    int                       selected_index;
-} RecentDlgCtx;
-
-static void recent_update_buttons(RecentDlgCtx *rc) {
-    int sel = rc->list ? (int)SendMessageW(rc->list, LB_GETCURSEL, 0, 0) : LB_ERR;
-    BOOL has = (sel != LB_ERR && (size_t)sel < rc->count) ? TRUE : FALSE;
-    if (rc->btn_open) EnableWindow(rc->btn_open, has);
-    if (rc->btn_forget) EnableWindow(rc->btn_forget, has);
-}
-
-static LRESULT recent_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void *ctx_ptr) {
+static LRESULT about_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void *ctx_ptr) {
+    (void)lParam;
     ModalState *st = (ModalState *)ctx_ptr;
-    RecentDlgCtx *rc = (RecentDlgCtx *)st->extra;
-
     switch (msg) {
         case WM_CREATE: {
             UINT dpi = mp_os_get_dpi(hwnd);
             HINSTANCE hi = GetModuleHandleW(NULL);
-            int pad = mp_os_scale(16, dpi);
-            int w   = mp_os_scale(560, dpi) - pad * 2;
+            int pad = mp_os_scale(18, dpi);
+            int w   = mp_os_scale(400, dpi) - pad * 2;
             int y   = pad;
 
-            HWND hdr = CreateWindowExW(0, L"STATIC",
-                L"Choose a recent file or recoverable draft. Forgetting removes only the draft record.",
-                WS_CHILD | WS_VISIBLE, pad, y, w, mp_os_scale(20, dpi), hwnd, NULL, hi, NULL);
-            SendMessageW(hdr, WM_SETFONT, (WPARAM)st->fonts.ui_small, FALSE);
-            y += mp_os_scale(26, dpi);
+            HWND htitle = CreateWindowExW(0, L"STATIC", L"Markpad 0.2.0",
+                WS_CHILD | WS_VISIBLE, pad, y, w, mp_os_scale(22, dpi), hwnd, NULL, hi, NULL);
+            SendMessageW(htitle, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
+            y += mp_os_scale(28, dpi);
 
-            int list_h = mp_os_scale(290, dpi);
-            rc->list = CreateWindowExW(
-                WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP |
-                LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                pad, y, w, list_h, hwnd, (HMENU)(intptr_t)ID_REC_LIST, hi, NULL);
-            SendMessageW(rc->list, LB_SETITEMHEIGHT, 0, (LPARAM)mp_os_scale(46, dpi));
+            HWND hbody = CreateWindowExW(0, L"STATIC",
+                L"A local Markdown notepad with a calculator, spreadsheet, and recoverable drafts.\r\n\r\n"
+                L"Closing a window preserves its document in Recent Files & Drafts. Saving writes a plain Markdown file.",
+                WS_CHILD | WS_VISIBLE, pad, y, w, mp_os_scale(82, dpi), hwnd, NULL, hi, NULL);
+            SendMessageW(hbody, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
+            y += mp_os_scale(92, dpi);
 
-            for (size_t i = 0; i < rc->count; i++) {
-                SendMessageW(rc->list, LB_ADDSTRING, 0, (LPARAM)L"");
-            }
-            if (rc->count > 0) {
-                SendMessageW(rc->list, LB_SETCURSEL, 0, 0);
-            }
-            y += list_h + mp_os_scale(14, dpi);
-
+            int btn_w = mp_os_scale(82, dpi);
             int btn_h = mp_os_scale(28, dpi);
-            int gap   = mp_os_scale(8, dpi);
-
-            rc->btn_forget = CreateWindowExW(0, L"BUTTON", L"Forget Draft",
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                             pad, y, mp_os_scale(110, dpi), btn_h,
-                                             hwnd, (HMENU)(intptr_t)ID_REC_FORGET, hi, NULL);
-            SendMessageW(rc->btn_forget, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
-
-            HWND bclose = CreateWindowExW(0, L"BUTTON", L"Close",
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                          pad + w - mp_os_scale(82, dpi), y, mp_os_scale(82, dpi), btn_h,
-                                          hwnd, (HMENU)(intptr_t)IDCANCEL, hi, NULL);
-            SendMessageW(bclose, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
-
-            rc->btn_open = CreateWindowExW(0, L"BUTTON", L"Open",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                           pad + w - mp_os_scale(82, dpi) * 2 - gap, y, mp_os_scale(82, dpi), btn_h,
-                                           hwnd, (HMENU)(intptr_t)ID_REC_OPEN, hi, NULL);
-            SendMessageW(rc->btn_open, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
-
-            recent_update_buttons(rc);
-            SetFocus(rc->count > 0 ? rc->list : bclose);
+            HWND bok = CreateWindowExW(0, L"BUTTON", L"OK",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                pad + w - btn_w, y, btn_w, btn_h, hwnd, (HMENU)(intptr_t)IDOK, hi, NULL);
+            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
+            SetFocus(bok);
             return 0;
         }
-        case WM_CTLCOLORLISTBOX: {
-            HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, st->pal.text);
-            SetBkColor(hdc, st->pal.bg);
-            return (LRESULT)st->edit_brush;
-        }
-        case WM_DRAWITEM: {
-            DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lParam;
-            if (dis->CtlID != ID_REC_LIST) return (LRESULT)-1;
-            if ((int)dis->itemID < 0 || (size_t)dis->itemID >= rc->count) {
-                mp_fill_rect(dis->hDC, &dis->rcItem, st->pal.bg);
-                return TRUE;
-            }
-            const MpRecoveryListItem *it = &rc->items[dis->itemID];
-            bool selected = (dis->itemState & ODS_SELECTED) != 0;
-            bool is_cur = (rc->current_id && rc->current_id[0] && strcmp(rc->current_id, it->id) == 0);
-            UINT dpi = mp_os_get_dpi(hwnd);
-
-            COLORREF bg = selected ? st->pal.selected : st->pal.bg;
-            mp_fill_rect(dis->hDC, &dis->rcItem, bg);
-            RECT sep = { dis->rcItem.left, dis->rcItem.bottom - 1, dis->rcItem.right, dis->rcItem.bottom };
-            mp_fill_rect(dis->hDC, &sep, st->pal.line);
-
-            int px = dis->rcItem.left + mp_os_scale(10, dpi);
-            int py = dis->rcItem.top + mp_os_scale(5, dpi);
-            int rx = dis->rcItem.right - mp_os_scale(10, dpi);
-
-            SetBkMode(dis->hDC, TRANSPARENT);
-
-            /* Size + date on right of line 1 */
-            char sz_buf[32];
-            mp_format_bytes((uint64_t)it->size, sz_buf, sizeof(sz_buf));
-            char meta_line[96];
-            if (it->updated_at[0]) {
-                snprintf(meta_line, sizeof(meta_line), "%s  |  %.10s", sz_buf, it->updated_at);
-            } else {
-                snprintf(meta_line, sizeof(meta_line), "%s", sz_buf);
-            }
-            wchar_t *wmeta = dlg_utf8_to_wide(meta_line);
-            int meta_w = mp_os_scale(140, dpi);
-            if (wmeta) {
-                HGDIOBJ of = SelectObject(dis->hDC, st->fonts.ui_small);
-                SetTextColor(dis->hDC, st->pal.muted);
-                RECT mr = { rx - meta_w, py, rx, py + mp_os_scale(18, dpi) };
-                DrawTextW(dis->hDC, wmeta, -1, &mr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(dis->hDC, of);
-                free(wmeta);
-            }
-
-            /* Title + draft dot + [Current] badge */
-            char title_line[256];
-            snprintf(title_line, sizeof(title_line), "%s%s%s",
-                     it->is_draft ? "* " : "",
-                     (it->name && it->name[0]) ? it->name : "Untitled",
-                     is_cur ? "  [Current]" : "");
-            wchar_t *wt = dlg_utf8_to_wide(title_line);
-            if (wt) {
-                HGDIOBJ of = SelectObject(dis->hDC, st->fonts.ui_bold);
-                SetTextColor(dis->hDC, is_cur ? st->pal.accent : st->pal.text);
-                RECT tr = { px, py, rx - meta_w - mp_os_scale(8, dpi), py + mp_os_scale(18, dpi) };
-                DrawTextW(dis->hDC, wt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(dis->hDC, of);
-                free(wt);
-            }
-
-            /* Line 2: path or "(unsaved draft)" + excerpt */
-            char sub[320];
-            if (it->path && it->path[0]) {
-                if (it->excerpt && it->excerpt[0]) {
-                    snprintf(sub, sizeof(sub), "%s  --  %s", it->path, it->excerpt);
-                } else {
-                    snprintf(sub, sizeof(sub), "%s", it->path);
-                }
-            } else {
-                if (it->excerpt && it->excerpt[0]) {
-                    snprintf(sub, sizeof(sub), "(unsaved draft)  --  %s", it->excerpt);
-                } else {
-                    snprintf(sub, sizeof(sub), "(unsaved draft)");
-                }
-            }
-            wchar_t *ws = dlg_utf8_to_wide(sub);
-            if (ws) {
-                HGDIOBJ of = SelectObject(dis->hDC, st->fonts.ui_small);
-                SetTextColor(dis->hDC, st->pal.muted);
-                RECT sr = { px, py + mp_os_scale(20, dpi), rx, dis->rcItem.bottom - mp_os_scale(4, dpi) };
-                DrawTextW(dis->hDC, ws, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(dis->hDC, of);
-                free(ws);
-            }
-            return TRUE;
-        }
-        case WM_COMMAND: {
-            WORD id = LOWORD(wParam);
-            WORD code = HIWORD(wParam);
-            if (id == ID_REC_LIST) {
-                if (code == LBN_SELCHANGE) {
-                    recent_update_buttons(rc);
-                } else if (code == LBN_DBLCLK) {
-                    int sel = (int)SendMessageW(rc->list, LB_GETCURSEL, 0, 0);
-                    if (sel != LB_ERR && (size_t)sel < rc->count) {
-                        rc->selected_index = sel;
-                        st->result = MP_RECENT_OPEN;
-                        st->done = true;
-                    }
-                }
-                return 0;
-            }
-            if (id == ID_REC_OPEN || id == IDOK) {
-                int sel = (int)SendMessageW(rc->list, LB_GETCURSEL, 0, 0);
-                if (sel != LB_ERR && (size_t)sel < rc->count) {
-                    rc->selected_index = sel;
-                    st->result = MP_RECENT_OPEN;
-                    st->done = true;
-                }
-                return 0;
-            }
-            if (id == ID_REC_FORGET) {
-                int sel = (int)SendMessageW(rc->list, LB_GETCURSEL, 0, 0);
-                if (sel != LB_ERR && (size_t)sel < rc->count) {
-                    rc->selected_index = sel;
-                    st->result = MP_RECENT_FORGET;
-                    st->done = true;
-                }
-                return 0;
-            }
-            if (id == IDCANCEL) {
-                st->result = MP_RECENT_CANCEL;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
+                st->result = 0;
                 st->done = true;
                 return 0;
             }
             return 0;
-        }
         default:
             return (LRESULT)-1;
     }
 }
 
-MpRecentDialogAction mp_dialog_show_recents(HWND owner, const MpPalette *pal, const MpFonts *fonts,
-                                            const MpRecoveryListItem *items, size_t count,
-                                            const char *current_id, char out_selected_id[40]) {
-    if (out_selected_id) out_selected_id[0] = '\0';
-    RecentDlgCtx rc;
-    memset(&rc, 0, sizeof(rc));
-    rc.items = items;
-    rc.count = count;
-    rc.current_id = current_id;
-    rc.selected_index = -1;
-
-    int res = run_modal_dialog(owner, L"Recent Files & Drafts", 560, 390, pal, fonts, &rc, recent_dlg_handler);
-    if ((res == MP_RECENT_OPEN || res == MP_RECENT_FORGET) &&
-        rc.selected_index >= 0 && (size_t)rc.selected_index < count && out_selected_id) {
-        dlg_copy_cstr(out_selected_id, 40, items[rc.selected_index].id);
-        return (MpRecentDialogAction)res;
-    }
-    return MP_RECENT_CANCEL;
+void mp_dialog_show_about(HWND owner, const MpPalette *pal, const MpFonts *fonts) {
+    run_modal_dialog(owner, L"About Markpad", 400, 198, pal, fonts, NULL, about_dlg_handler);
 }
 
 /* ============================================================================

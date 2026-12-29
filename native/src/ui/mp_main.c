@@ -31,7 +31,6 @@ enum {
     IDM_FILE_NEW = 1001,
     IDM_FILE_NEW_WINDOW,
     IDM_FILE_OPEN,
-    IDM_FILE_RECENTS_DLG,
     IDM_FILE_SAVE,
     IDM_FILE_SAVE_AS,
     IDM_FILE_CLOSE,
@@ -92,7 +91,6 @@ enum {
 
 typedef enum {
     BANNER_NONE = 0,
-    BANNER_CRASHED_DRAFTS,
     BANNER_FAST_RAW,
     BANNER_WORKBOOK_WARN
 } BannerKind;
@@ -517,34 +515,6 @@ static void mp_window_show_banner(MpWindow *w, BannerKind kind, const char *msg,
         mp_window_layout(w);
         InvalidateRect(w->hwnd_banner, NULL, FALSE);
     }
-}
-
-static void mp_window_check_crashed_drafts(MpWindow *w) {
-    if (!w) return;
-    const char **open_ids = NULL;
-    if (g_app.window_count > 0) {
-        open_ids = (const char **)calloc(g_app.window_count, sizeof(*open_ids));
-        if (open_ids) {
-            for (size_t i = 0; i < g_app.window_count; i++) {
-                open_ids[i] = g_app.windows[i]->doc_id;
-            }
-        }
-    }
-    MpCrashedDraft *drafts = NULL;
-    size_t count = 0;
-    if (mp_recovery_crashed_drafts(&g_app.store, open_ids, g_app.window_count, &drafts, &count) && count > 0) {
-        char msg[256];
-        if (count == 1) {
-            snprintf(msg, sizeof(msg), "1 unsaved draft from an earlier session was found (%s).",
-                     (drafts[0].title && drafts[0].title[0]) ? drafts[0].title : "Untitled");
-        } else {
-            snprintf(msg, sizeof(msg), "%lu unsaved drafts from an earlier session were found.",
-                     (unsigned long)count);
-        }
-        mp_window_show_banner(w, BANNER_CRASHED_DRAFTS, msg, drafts[0].id);
-        mp_crashed_drafts_free(drafts, count);
-    }
-    free(open_ids);
 }
 
 /* ============================================================================
@@ -1278,41 +1248,6 @@ static void mp_window_new_document(MpWindow *w) {
     mp_window_update_status(w, true);
 }
 
-static void mp_window_show_recents(MpWindow *w) {
-    HWND self_hwnd = w->hwnd;
-    for (;;) {
-        if (!IsWindow(self_hwnd) || g_app.quitting) return;
-        MpRecoveryListItem *items = NULL;
-        size_t count = 0;
-        if (!mp_recovery_list(&g_app.store, &items, &count)) return;
-        char sel_id[40];
-        MpRecentDialogAction act = mp_dialog_show_recents(self_hwnd, &g_app.pal, &w->fonts,
-                                                          items, count, w->doc_id, sel_id);
-        mp_recovery_list_free(items, count);
-        if (!IsWindow(self_hwnd) || g_app.quitting) return;
-
-        if (act == MP_RECENT_OPEN && sel_id[0]) {
-            mp_window_open_recovery_id(w, sel_id);
-            return;
-        }
-        if (act == MP_RECENT_FORGET && sel_id[0]) {
-            if (strcmp(sel_id, w->doc_id) == 0) {
-                mp_window_show_toast(w, "Close this document before forgetting its draft");
-                continue;
-            }
-            char err[128];
-            if (mp_recovery_forget(&g_app.store, sel_id, err, sizeof(err))) {
-                mp_window_show_toast(w, "Draft removed from recents");
-                if (w->banner_kind == BANNER_CRASHED_DRAFTS && strcmp(w->banner_draft_id, sel_id) == 0) {
-                    mp_window_hide_banner(w);
-                }
-            }
-            continue;
-        }
-        return;
-    }
-}
-
 /* ============================================================================
  * Title, Status & Menu Sync
  * ============================================================================ */
@@ -1383,10 +1318,11 @@ static void mp_window_sync_menus(MpWindow *w) {
                 AppendMenuW(w->menu_recents, MF_STRING, IDM_RECENT_BASE + (UINT_PTR)i, wl ? wl : L"Untitled");
                 free(wl);
             }
-            if (show > 0) AppendMenuW(w->menu_recents, MF_SEPARATOR, 0, NULL);
+            if (show == 0) AppendMenuW(w->menu_recents, MF_STRING | MF_GRAYED, 0, L"No recent files");
             mp_recovery_list_free(items, count);
+        } else {
+            AppendMenuW(w->menu_recents, MF_STRING | MF_GRAYED, 0, L"No recent files");
         }
-        AppendMenuW(w->menu_recents, MF_STRING, IDM_FILE_RECENTS_DLG, L"All Recent Files && Drafts...");
     }
 }
 
@@ -2772,12 +2708,7 @@ static void banner_paint(MpWindow *w) {
     int widths[3] = { 0, 0, 0 };
     w->banner_btn_count = 0;
 
-    if (w->banner_kind == BANNER_CRASHED_DRAFTS) {
-        w->banner_btn_count = 3;
-        labels[0] = L"Restore draft";       widths[0] = mp_os_scale(96, dpi);
-        labels[1] = L"Recent files & drafts"; widths[1] = mp_os_scale(136, dpi);
-        labels[2] = L"Dismiss";             widths[2] = mp_os_scale(64, dpi);
-    } else if (w->banner_kind == BANNER_FAST_RAW) {
+    if (w->banner_kind == BANNER_FAST_RAW) {
         w->banner_btn_count = 2;
         labels[0] = L"Format document (Ctrl+Tab)"; widths[0] = mp_os_scale(174, dpi);
         labels[1] = L"Dismiss";                    widths[1] = mp_os_scale(64, dpi);
@@ -2868,18 +2799,7 @@ static LRESULT CALLBACK banner_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (PtInRect(&w->banner_rc_btn[i], pt)) { hit = i; break; }
             }
             if (hit < 0) return 0;
-            if (w->banner_kind == BANNER_CRASHED_DRAFTS) {
-                char id_copy[40];
-                copy_cstr(id_copy, sizeof(id_copy), w->banner_draft_id);
-                if (hit == 0) {
-                    mp_window_hide_banner(w);
-                    mp_window_open_recovery_id(w, id_copy);
-                } else if (hit == 1) {
-                    mp_window_show_recents(w);
-                } else {
-                    mp_window_hide_banner(w);
-                }
-            } else if (w->banner_kind == BANNER_FAST_RAW) {
+            if (w->banner_kind == BANNER_FAST_RAW) {
                 if (hit == 0) mp_window_toggle_mode(w);
                 else          mp_window_hide_banner(w);
             } else {
@@ -3346,7 +3266,6 @@ static void mp_window_handle_command(MpWindow *w, WORD id) {
         case IDM_FILE_NEW:         mp_window_new_document(w); break;
         case IDM_FILE_NEW_WINDOW:  mp_app_create_window(); break;
         case IDM_FILE_OPEN:        mp_window_open_dialog(w); break;
-        case IDM_FILE_RECENTS_DLG: mp_window_show_recents(w); break;
         case IDM_FILE_SAVE:        mp_window_save(w, false); break;
         case IDM_FILE_SAVE_AS:     mp_window_save(w, true); break;
         case IDM_FILE_CLOSE:       PostMessageW(w->hwnd, WM_CLOSE, 0, 0); break;
@@ -3449,12 +3368,7 @@ static void mp_window_handle_command(MpWindow *w, WORD id) {
             mp_dialog_show_help(w->hwnd, &g_app.pal, &w->fonts);
             break;
         case IDM_HELP_ABOUT:
-            MessageBoxW(w->hwnd,
-                        L"Markpad Native (0.2.0)\n\n"
-                        L"A fast, offline-first Windows Markdown notepad with calculator, "
-                        L"spreadsheet workbook support, and recoverable drafts.\n\n"
-                        L"Closing a window preserves its draft in Recent Files & Drafts.",
-                        L"About Markpad", MB_OK | MB_ICONINFORMATION);
+            mp_dialog_show_about(w->hwnd, &g_app.pal, &w->fonts);
             break;
         default:
             break;
@@ -4023,8 +3937,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (argv) LocalFree(argv);
 
     if (opened_cli == 0) {
-        MpWindow *w = mp_app_create_window();
-        if (w) mp_window_check_crashed_drafts(w);
+        (void)mp_app_create_window();
     }
 
     MSG msg;

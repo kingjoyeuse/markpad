@@ -757,6 +757,124 @@ bool mp_recovery_compute_excerpt(const char *markdown, size_t len, MpBuf *out) {
     return true;
 }
 
+static void truncate_utf8_with_ellipsis(MpBuf *buf, size_t max_cps) {
+    if (!buf || !buf->data || buf->len == 0) return;
+    size_t pos = 0, cp_count = 0, cut_pos = buf->len;
+    bool truncated = false;
+    while (pos < buf->len) {
+        size_t next = pos;
+        (void)mp_utf8_next(buf->data, buf->len, &next);
+        if (cp_count == max_cps) {
+            cut_pos = pos;
+            truncated = true;
+            break;
+        }
+        cp_count++;
+        pos = next;
+    }
+    if (truncated) {
+        while (cut_pos > 0 && buf->data[cut_pos - 1] == ' ') cut_pos--;
+        buf->len = cut_pos;
+        buf->data[cut_pos] = '\0';
+        mp_buf_push_cstr(buf, "\xE2\x80\xA6");
+    }
+}
+
+bool mp_recovery_compute_draft_title(const char *markdown, size_t len, MpBuf *out) {
+    if (!out) return false;
+    mp_buf_clear(out);
+    if (!markdown || len == 0) return true;
+
+    size_t head_len = len > MP_EXCERPT_SCAN_LIMIT ? MP_EXCERPT_SCAN_LIMIT : len;
+    if (head_len < len) {
+        while (head_len > 0 && ((uint8_t)markdown[head_len] & 0xC0) == 0x80) head_len--;
+    }
+    const char *head = markdown;
+    if (head_len >= 3 && (uint8_t)head[0] == 0xEF && (uint8_t)head[1] == 0xBB && (uint8_t)head[2] == 0xBF) {
+        head += 3;
+        head_len -= 3;
+    }
+
+    MpBuf stripped;
+    mp_buf_init(&stripped);
+    if (!strip_comments_buf(head, head_len, true, &stripped)) {
+        mp_buf_free(&stripped);
+        return false;
+    }
+
+    const char *s = stripped.data ? stripped.data : "";
+    size_t n = stripped.len;
+    size_t i = 0;
+    while (i < n) {
+        size_t ls = i;
+        while (i < n && s[i] != '\n' && s[i] != '\r') i++;
+        size_t le = i;
+        if (i < n && s[i] == '\r' && i + 1 < n && s[i + 1] == '\n') i += 2;
+        else if (i < n) i++;
+
+        /* Skip leading whitespace */
+        while (ls < le && (s[ls] == ' ' || s[ls] == '\t')) ls++;
+        while (le > ls && (s[le - 1] == ' ' || s[le - 1] == '\t')) le--;
+        if (ls >= le) continue;
+
+        /* Skip pure code fences (``` or ~~~) and horizontal rules (--- / *** / ___) */
+        if ((le - ls >= 3) && (s[ls] == '`' || s[ls] == '~')) {
+            size_t k = ls;
+            while (k < le && s[k] == s[ls]) k++;
+            if (k - ls >= 3) continue;
+        }
+        {
+            bool only_hr = true;
+            char hc = s[ls];
+            if (hc == '-' || hc == '*' || hc == '_') {
+                size_t cnt = 0;
+                for (size_t k = ls; k < le; k++) {
+                    if (s[k] == hc) cnt++;
+                    else if (s[k] != ' ' && s[k] != '\t') { only_hr = false; break; }
+                }
+                if (only_hr && cnt >= 3) continue;
+            }
+        }
+
+        /* Strip common leading list/task/quote/heading prefixes before cleaning */
+        size_t p = ls;
+        while (p < le && (s[p] == '#' || s[p] == '>' || s[p] == ' ' || s[p] == '\t')) p++;
+        if (p + 1 < le && (s[p] == '-' || s[p] == '*' || s[p] == '+') && (s[p + 1] == ' ' || s[p + 1] == '\t')) {
+            p += 2;
+            while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
+            if (p + 3 <= le && s[p] == '[' && (s[p + 1] == ' ' || s[p + 1] == 'x' || s[p + 1] == 'X') && s[p + 2] == ']') {
+                p += 3;
+                while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
+            }
+        } else {
+            size_t d = p;
+            while (d < le && s[d] >= '0' && s[d] <= '9') d++;
+            if (d > p && d + 1 < le && (s[d] == '.' || s[d] == ')') && (s[d + 1] == ' ' || s[d + 1] == '\t')) {
+                p = d + 2;
+                while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
+            }
+        }
+
+        if (p < le) {
+            if (!clean_excerpt_text(s + p, le - p, out)) {
+                mp_buf_free(&stripped);
+                return false;
+            }
+            if (out->len > 0) {
+                truncate_utf8_with_ellipsis(out, 42);
+                mp_buf_free(&stripped);
+                return !out->oom;
+            }
+        }
+    }
+
+    mp_buf_free(&stripped);
+    /* Fallback to cleaned excerpt capped at 42 codepoints */
+    if (!mp_recovery_compute_excerpt(markdown, len, out)) return false;
+    truncate_utf8_with_ellipsis(out, 42);
+    return !out->oom;
+}
+
 /* ============================================================================
  * Recovery Store Memory Management & Canonical Path Normalization
  * ============================================================================ */
@@ -766,6 +884,7 @@ void mp_recovery_meta_free(MpRecoveryMeta *meta) {
     free(meta->name);
     free(meta->path);
     free(meta->excerpt);
+    free(meta->draft_title);
     memset(meta, 0, sizeof(*meta));
 }
 
@@ -782,6 +901,7 @@ void mp_recovery_list_free(MpRecoveryListItem *items, size_t count) {
         free(items[i].name);
         free(items[i].path);
         free(items[i].excerpt);
+        free(items[i].draft_title);
     }
     free(items);
 }
@@ -833,6 +953,8 @@ static bool clone_meta(const MpRecoveryMeta *src, MpRecoveryMeta *dst) {
     dst->disk_fingerprint = src->disk_fingerprint;
     dst->excerpt = mp_strdup(src->excerpt ? src->excerpt : "");
     if (!dst->excerpt) { mp_recovery_meta_free(dst); return false; }
+    dst->draft_title = mp_strdup(src->draft_title ? src->draft_title : "");
+    if (!dst->draft_title) { mp_recovery_meta_free(dst); return false; }
     dst->size = src->size;
     return true;
 }
@@ -1065,6 +1187,10 @@ static bool parse_and_validate_record(const char *json_text, size_t json_len, co
         mp_buf_init(&ex);
         mp_recovery_compute_excerpt(md->u.str.ptr, md->u.str.len, &ex);
         out_meta->excerpt = mp_buf_detach(&ex, NULL);
+        MpBuf dt;
+        mp_buf_init(&dt);
+        mp_recovery_compute_draft_title(md->u.str.ptr, md->u.str.len, &dt);
+        out_meta->draft_title = mp_buf_detach(&dt, NULL);
         out_meta->size    = md->u.str.len;
     }
 
@@ -1373,6 +1499,10 @@ static bool init_new_slot(MpRecoveryStore *store, const MpRecoveryPatch *initial
     mp_buf_init(&ex);
     mp_recovery_compute_excerpt(md, md_len, &ex);
     meta.excerpt = mp_buf_detach(&ex, NULL);
+    MpBuf dt;
+    mp_buf_init(&dt);
+    mp_recovery_compute_draft_title(md, md_len, &dt);
+    meta.draft_title = mp_buf_detach(&dt, NULL);
     meta.size    = md_len;
 
     if (persist_now) {
@@ -1551,6 +1681,11 @@ bool mp_recovery_update(MpRecoveryStore *store, const char *id,
     mp_recovery_compute_excerpt(next_md, next_md_len, &ex);
     free(next_meta.excerpt);
     next_meta.excerpt = mp_buf_detach(&ex, NULL);
+    MpBuf dt;
+    mp_buf_init(&dt);
+    mp_recovery_compute_draft_title(next_md, next_md_len, &dt);
+    free(next_meta.draft_title);
+    next_meta.draft_title = mp_buf_detach(&dt, NULL);
     next_meta.size    = next_md_len;
 
     /* Backup previous validated in-memory state before atomic replacement */
@@ -1699,8 +1834,9 @@ bool mp_recovery_list(const MpRecoveryStore *store,
         it->dirty    = m->dirty;
         it->closed   = m->closed;
         it->is_draft = m->dirty || (m->path == NULL);
-        it->excerpt  = mp_strdup(m->excerpt ? m->excerpt : "");
-        it->size     = m->size;
+        it->excerpt     = mp_strdup(m->excerpt ? m->excerpt : "");
+        it->draft_title = mp_strdup(m->draft_title ? m->draft_title : "");
+        it->size        = m->size;
     }
 
     for (size_t k = 0; k < seen_count; k++) free(seen_keys[k]);

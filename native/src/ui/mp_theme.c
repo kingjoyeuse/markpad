@@ -119,9 +119,14 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     const wchar_t *mono_face = font_face_exists(L"Consolas") ? L"Consolas" : L"Courier New";
 
     int ui_px    = mp_os_scale(13, dpi);
-    int small_px = mp_os_scale(11, dpi);
+    int bar_px   = (int)((115u * dpi) / 960u);          /* 11px @ 96 DPI, 17px @ 144 DPI (exact 12px DirectWrite) */
+    int small_px = (int)((105u * dpi + 480u) / 960u);   /* 11px @ 96 DPI, 16px @ 144 DPI (exact 11px DirectWrite) */
+    int tiny_px  = mp_os_scale(10, dpi);                /* 10px @ 96 DPI, 15px @ 144 DPI (exact 10px DirectWrite) */
     int body_px  = MulDiv(mp_os_scale(15, dpi), zoom_pct, 100);
     int code_px  = MulDiv(mp_os_scale(13, dpi), zoom_pct, 100);
+    if (bar_px < 9) bar_px = 9;
+    if (small_px < 9) small_px = 9;
+    if (tiny_px < 8) tiny_px = 8;
     if (body_px < 9) body_px = 9;
     if (code_px < 8) code_px = 8;
 
@@ -130,8 +135,13 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     f->ui_italic           = make_font(ui_face,   ui_px,    FW_NORMAL,   true,  false, false, false);
     f->ui_underline        = make_font(ui_face,   ui_px,    FW_NORMAL,   false, true,  false, false);
     f->ui_strike           = make_font(ui_face,   ui_px,    FW_NORMAL,   false, false, true,  false);
+    f->ui_bar              = make_font(ui_face,   bar_px,   FW_NORMAL,   false, false, false, false);
+    f->ui_bar_bold         = make_font(ui_face,   bar_px,   FW_SEMIBOLD, false, false, false, false);
+    f->ui_bar_italic       = make_font(ui_face,   bar_px,   FW_NORMAL,   true,  false, false, false);
     f->ui_small            = make_font(ui_face,   small_px, FW_NORMAL,   false, false, false, false);
     f->ui_small_bold       = make_font(ui_face,   small_px, FW_SEMIBOLD, false, false, false, false);
+    f->ui_tiny             = make_font(ui_face,   tiny_px,  FW_NORMAL,   false, false, false, false);
+    f->ui_tiny_italic      = make_font(ui_face,   tiny_px,  FW_NORMAL,   true,  false, false, false);
     f->body                = make_font(ui_face,   body_px,  FW_NORMAL,   false, false, false, false);
     f->body_bold           = make_font(ui_face,   body_px,  FW_BOLD,     false, false, false, false);
     f->body_italic         = make_font(ui_face,   body_px,  FW_NORMAL,   true,  false, false, false);
@@ -146,16 +156,18 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     f->code_bold           = make_font(mono_face, code_px,  FW_BOLD,     false, false, false, true);
     f->calc_result         = make_font(ui_face,   mp_os_scale(29, dpi), FW_NORMAL,   false, false, false, false);
     f->calc_result_compact = make_font(ui_face,   mp_os_scale(20, dpi), FW_NORMAL,   false, false, false, false);
-    f->sheet_cell          = make_font(ui_face,   mp_os_scale(12, dpi), FW_NORMAL,   false, false, false, false);
-    f->sheet_bold          = make_font(ui_face,   mp_os_scale(12, dpi), FW_SEMIBOLD, false, false, false, false);
-    f->sheet_italic        = make_font(ui_face,   mp_os_scale(12, dpi), FW_NORMAL,   true,  false, false, false);
+    f->sheet_cell          = make_font(ui_face,   bar_px,               FW_NORMAL,   false, false, false, false);
+    f->sheet_bold          = make_font(ui_face,   bar_px,               FW_SEMIBOLD, false, false, false, false);
+    f->sheet_italic        = make_font(ui_face,   bar_px,               FW_NORMAL,   true,  false, false, false);
 }
 
 void mp_fonts_free(MpFonts *f) {
     if (!f) return;
     HFONT *all[] = {
         &f->ui, &f->ui_bold, &f->ui_italic, &f->ui_underline, &f->ui_strike,
-        &f->ui_small, &f->ui_small_bold, &f->body, &f->body_bold, &f->body_italic,
+        &f->ui_bar, &f->ui_bar_bold, &f->ui_bar_italic,
+        &f->ui_small, &f->ui_small_bold, &f->ui_tiny, &f->ui_tiny_italic,
+        &f->body, &f->body_bold, &f->body_italic,
         &f->body_bold_italic, &f->body_underline, &f->body_strike,
         &f->h1, &f->h2, &f->h3, &f->h4, &f->code, &f->code_bold,
         &f->calc_result, &f->calc_result_compact,
