@@ -421,6 +421,30 @@ static void test_theme_and_compact_layout(MpCalcPane *cp, CalcTestCbState *st) {
     mp_calc_pane_set_theme(cp, &dark, &fonts);
     force_paint(pane);
 
+    /* Verify error line (#calc-error) paints cleanly with ui_tiny and clears back to valid result */
+    set_edit_utf8(edit, "1 / (");
+    force_paint(pane);
+    set_edit_utf8(edit, "7 + 8");
+    force_paint(pane);
+
+    /* Verify exact 1:1 MpFonts UI sizes (ui_tiny=10dp, ui_small=10.5dp, ui=13dp) */
+    {
+        LOGFONTW lft, lfs, lfu;
+        memset(&lft, 0, sizeof(lft));
+        memset(&lfs, 0, sizeof(lfs));
+        memset(&lfu, 0, sizeof(lfu));
+        assert(fonts.ui_tiny && GetObjectW(fonts.ui_tiny, sizeof(lft), &lft) == sizeof(lft));
+        assert(fonts.ui_small && GetObjectW(fonts.ui_small, sizeof(lfs), &lfs) == sizeof(lfs));
+        assert(fonts.ui && GetObjectW(fonts.ui, sizeof(lfu), &lfu) == sizeof(lfu));
+        int expected_tiny  = mp_os_scale(10, dpi);
+        int expected_small = (int)((105u * dpi + 480u) / 960u);
+        if (expected_tiny < 8) expected_tiny = 8;
+        if (expected_small < 9) expected_small = 9;
+        assert(abs(lft.lfHeight) == expected_tiny);
+        assert(abs(lfs.lfHeight) == expected_small);
+        assert(abs(lfu.lfHeight) == mp_os_scale(13, dpi));
+    }
+
     /* Compact 280x170 dp card (matching 600x420 @ 150% DPI screenshot 05):
      * Keypad stays readable (>= max(17dp, key_font_h + 4)) and card scrolls vertically via WM_MOUSEWHEEL! */
     assert(mp_calc_pane_receive(cp, "7 + 8"));
