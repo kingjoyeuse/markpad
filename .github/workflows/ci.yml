@@ -13,26 +13,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: msys2/setup-msys2@v2
+      - id: msys2
+        uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: false
           install: mingw-w64-x86_64-gcc mingw-w64-i686-gcc
+          suppress-deprecation-warnings: msystem-mingw64
       - name: Build markpad64.exe and markpad.exe with WinXP PE gates
         shell: powershell
         env:
-          MP_GCC_X64: C:\msys64\mingw64\bin\gcc.exe
-          MP_WINDRES_X64: C:\msys64\mingw64\bin\windres.exe
-          MP_GCC_X86: C:\msys64\mingw32\bin\gcc.exe
-          MP_WINDRES_X86: C:\msys64\mingw32\bin\windres.exe
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $env:PATH = "C:\msys64\mingw64\bin;C:\msys64\mingw32\bin;$env:PATH"
-          powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch all
+          $root = $env:MSYS2_ROOT
+          $env:MP_GCC_X64 = Join-Path $root "mingw64\bin\gcc.exe"
+          $env:MP_WINDRES_X64 = Join-Path $root "mingw64\bin\windres.exe"
+          $env:MP_GCC_X86 = Join-Path $root "mingw32\bin\gcc.exe"
+          $env:MP_WINDRES_X86 = Join-Path $root "mingw32\bin\windres.exe"
+          $origPath = $env:PATH
+          $env:PATH = "$(Join-Path $root 'mingw64\bin');$origPath"
+          powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$(Join-Path $root 'mingw32\bin');$origPath"
+          powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch x86
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run native C11 test suites (x64)
         shell: powershell
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
-          $gcc = "C:\msys64\mingw64\bin\gcc.exe"
+          $bin64 = Join-Path $env:MSYS2_ROOT "mingw64\bin"
+          $env:PATH = "$bin64;$env:PATH"
+          $gcc = Join-Path $bin64 "gcc.exe"
           $flags = @("-std=c11","-m64","-Wall","-Wextra","-Werror","-D_WIN32_WINNT=0x0501","-DWIN32_LEAN_AND_MEAN","-DUNICODE","-D_UNICODE","-Inative\include","-O1","-g")
           $core = @("native\src\core\mp_base.c","native\src\core\mp_code_indent.c","native\src\core\mp_markdown.c","native\src\core\mp_numbers.c","native\src\core\mp_recovery.c","native\src\core\mp_workbook.c")
           $libs = @("-lusp10","-lgdi32","-luser32","-lcomdlg32","-lcomctl32","-lshell32","-lole32","-ladvapi32","-limm32","-lshlwapi","-lmsimg32")
