@@ -8,29 +8,44 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
-      - run: npm run package:win
-      - name: Build installer and portable ZIP
-        run: python scripts/build-releases.py --runtime dist/Markpad-win32-x64
-      - name: Parse Windows setup and publisher scripts
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-i686-gcc
+      - name: Build native markpad64.exe and markpad.exe
+        shell: powershell
+        env:
+          MP_GCC_X64: C:\msys64\mingw64\bin\gcc.exe
+          MP_WINDRES_X64: C:\msys64\mingw64\bin\windres.exe
+          MP_GCC_X86: C:\msys64\mingw32\bin\gcc.exe
+          MP_WINDRES_X86: C:\msys64\mingw32\bin\windres.exe
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;C:\msys64\mingw32\bin;$env:PATH"
+          powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch all
+      - name: Package portable ZIP and SHA256SUMS
         shell: powershell
         run: |
-          $scripts = @('installer/setup.ps1','scripts/Publish-Markpad.ps1')
-          foreach ($file in $scripts) {
-            $text = (Get-Content $file -Raw).Replace('@@VERSION@@','0.1.5').Replace('@@UNINSTALL@@','$false').Replace('@@PAYLOAD_SHA256@@','')
-            $tokens = $null; $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseInput($text,[ref]$tokens,[ref]$errors)
-            if ($errors.Count) { throw ($errors | Out-String) }
+          $rel = "dist\releases"
+          $stage = Join-Path $rel "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "native\build\markpad64.exe" $rel -Force
+          Copy-Item "native\build\markpad.exe" $rel -Force
+          Copy-Item "native\build\markpad64.exe" $stage -Force
+          Copy-Item "native\build\markpad.exe" $stage -Force
+          '{"format": 1, "productId": "com.markpad.editor"}' | Set-Content (Join-Path $stage "markpad-portable.json") -Encoding ascii
+          $zip = Join-Path $rel "Markpad-Portable.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          Remove-Item $stage -Recurse -Force
+          $sums = Get-ChildItem $rel -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
           }
+          $sums | Set-Content (Join-Path $rel "SHA256SUMS.txt") -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: Markpad-Windows-release

@@ -61,12 +61,16 @@ function Build-Target {
         $WindresTgt  = "pe-x86-64"
         $PeTarget    = "xp64"
         $OutExe      = Join-Path $BuildDir "markpad64.exe"
+        $TargetGcc     = if ($env:MP_GCC_X64)     { $env:MP_GCC_X64 }     else { $GccPath }
+        $TargetWindres = if ($env:MP_WINDRES_X64) { $env:MP_WINDRES_X64 } else { $WindresPath }
     } else {
         $ArchFlag    = "-m32"
         $SubsysFlag  = "-Wl,--subsystem,windows:5.01"
         $WindresTgt  = "pe-i386"
         $PeTarget    = "xp"
         $OutExe      = Join-Path $BuildDir "markpad.exe"
+        $TargetGcc     = if ($env:MP_GCC_X86)     { $env:MP_GCC_X86 }     else { $GccPath }
+        $TargetWindres = if ($env:MP_WINDRES_X86) { $env:MP_WINDRES_X86 } else { $WindresPath }
     }
 
     $ObjDir = Join-Path $BuildDir ("obj-" + $TargetArch)
@@ -102,7 +106,7 @@ function Build-Target {
         }
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($rel)
         $objPath  = Join-Path $ObjDir ($baseName + ".o")
-        & $GccPath @CommonFlags -c $srcPath -o $objPath
+        & $TargetGcc @CommonFlags -c $srcPath -o $objPath
         if ($LASTEXITCODE -ne 0) {
             throw "Compilation failed ($TargetArch): $rel"
         }
@@ -112,7 +116,7 @@ function Build-Target {
     $ResObj = Join-Path $ObjDir "markpad.res.o"
     $WindresDefs = @()
     if ($TargetArch -eq "x64") { $WindresDefs += "-DMP_ARCH_X64" }
-    & $WindresPath --target=$WindresTgt @WindresDefs -I (Split-Path $ResRc -Parent) -i $ResRc -o $ResObj
+    & $TargetWindres --target=$WindresTgt @WindresDefs -I (Split-Path $ResRc -Parent) -i $ResRc -o $ResObj
     if ($LASTEXITCODE -ne 0) {
         throw "windres failed ($TargetArch)"
     }
@@ -125,7 +129,7 @@ function Build-Target {
         $LinkFlags += @("-Os", "-s", "-Wl,--gc-sections")
     }
 
-    & $GccPath @LinkFlags @ObjFiles @Libs -o $OutExe
+    & $TargetGcc @LinkFlags @ObjFiles @Libs -o $OutExe
     if ($LASTEXITCODE -ne 0) {
         throw "Link failed ($TargetArch): $OutExe"
     }

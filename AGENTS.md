@@ -2,63 +2,42 @@
 
 ## Project & layout
 
-Markpad (`kingjoyeuse/markpad`, version `0.1.5`) is Joy's Windows-first local Markdown notepad. The primary checkout is `C:\Repos\markpad`, and all scripts must work from any directory, including paths with spaces.
+Markpad (`kingjoyeuse/markpad`, version `0.2.0`) is Joy's Windows-first local Markdown notepad, implemented as a pure C11 Win32 GDI/Uniscribe single-file native application targeting Windows XP SP3 (`x86`, Subsystem `5.01`) through Windows 11 (`x64`, Subsystem `5.02`). The earlier Electron `0.1.5` codebase is archived on the `electron` branch.
 
-Read `README.md`, `docs/PROJECT_DESIGN.md`, `docs/PROJECT_PLAN.md`, and `docs/RELEASING.md` before changing behavior. The user's latest instructions take precedence over design docs; `docs/archive/` is historical material only, and old checkboxes are never proof of verification.
-
-The portable Windows runtime lives under `bin/` (`bin/Markpad.exe`, DLLs, `locales/`, and `resources/app/`). Root `Markpad.lnk` targets `bin/Markpad.exe`. Editing `src/` or `desktop/` does not update `bin/resources/app/` until `npm run build:portable` runs (with Markpad closed).
+The primary checkout is `C:\Repos\markpad`, and all scripts must work from any directory, including paths with spaces.
 
 ## Commands
 
-Use Node.js 24 LTS (or compatible) and npm for source work; `bin/Markpad.exe` needs neither Node nor Python.
+Build with MinGW-w64 GCC (`C:\dev\TDM-GCC-64\bin\gcc.exe`, or `MP_GCC_X64`/`MP_GCC_X86` overrides) and Python 3 (for PE import checks). Built executables require zero external runtimes.
 
-- `npm ci`: install dev dependencies (`electron`, `esbuild`, Tiptap packages).
-- `npm test`: run the 70-test Node suite (`scripts/test.mjs`).
-- `npm run build`: rebuild `app/` (uses `esbuild` if installed, else `scripts/build-offline.mjs` with pinned `vendor/editor-runtime.js`; never copy old `app/` code).
-- `npm run build:portable`: rebuild `app/` and atomically sync `bin/resources/app/`.
-- `npm start` / `npm run package:win`: launch dev Electron or assemble a runtime under `dist/Markpad-win32-x64/`.
-- `npm run release:win`: run `python -B scripts/build-releases.py --runtime bin` (requires LLVM `clang` + `lld-link`) to build `dist/releases/` installer & portable ZIP.
-- `python -B scripts/verify-releases.py`: verify `dist/releases/` ZIP CRCs, embedded payload/file hashes, PE icon/version resources, and `release-manifest.json` source hashes.
-- `Apply-Markpad-Icon.cmd`: run `scripts/Apply-Markpad-Icon.ps1` on Windows to re-embed `assets/markpad.ico` and update root `.lnk` shortcuts.
-- `Publish-Markpad.cmd`: push committed `main` source via `gh` CLI; `-Release` uploads release assets only after explicit user approval. Default new repo visibility is private; never silently change an existing repo's visibility or choose a license.
+- `powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch all`: build both `native/build/markpad64.exe` (`x64`, Subsystem `5.02`) and `native/build/markpad.exe` (`x86`, Subsystem `5.01`) and run `native/scripts/check_pe_imports.py`.
+- `.\native\tests\test_*.c`: 6 native C11 test suites (`test_base`, `test_markdown_recovery`, `test_workbook_calc`, `test_editor_view`, `test_calc_pane`, `test_sheet_pane`), compiled under MinGW GCC (`-std=c11 -Wall -Wextra -Werror`) and MSVC 2022 (`/std:c11 /W4 /WX /fsanitize=address` on both `x64` and `x86`).
+- `python -B native/scripts/check_pe_imports.py native/build/markpad64.exe --target xp64` / `--target xp` for `markpad.exe`: enforce the 10-DLL WinXP import allowlist, Subsystem `5.02`/`5.01`, `usp10.dll` shaping before `gdi32.dll`, and zero static Vista+ (`uxtheme.dll`/`dwmapi.dll`) imports.
 - `.\scripts\backup-push.ps1 -Label <slug>`: push an encrypted `restic` snapshot to `rclone:gdrive:Backups/Markpad/restic-repo` (inspect with `scripts/backup-log.ps1`, restore to a fresh folder with `scripts/backup-restore.ps1`).
 
-Regenerate `vendor/editor-runtime.js` only when upgrading Tiptap/ProseMirror dependencies, and verify worker/editor schema compatibility afterward.
+## Editor, Markdown & UI invariants
 
-## Editor, Markdown & performance invariants
+- Open directly into one editable document in Formatted mode (`MarkpadEditorCanvas`, double-buffered Win32 GDI + Uniscribe `usp10.dll`). `Ctrl+Tab` toggles Formatted/Raw. Theme choices are `Light`, `Dark`, `System` (`System` default). Multi-window launches remain independent.
+- Preserve plain Markdown, embedded HTML, unchanged source bytes (including UTF-8 BOM and CRLF), real `\t` tabs, and code-block auto-indenting. Load clears and closes the undo stack so the first `Ctrl+Z` never wipes a reopened file.
+- Custom themed client-area menu bar (`MarkpadMenuBar`) and popup menus (`MarkpadPopupMenu`) support Light/Dark modes cleanly across Windows XP–11 with styled `Recent Files & Drafts` (italic first-line temporary names for untitled drafts, right-aligned quiet timestamps, zero recovery JSON bloat).
+- Exact visual parity with original Markpad: `#1b1e21`/`#22262a` Dark and `#fdfdfb`/`#f3f4f1` Light palettes, bold H1–H5 (no H2 bottom `<hr>`, full-contrast H5), neutral `pal.text` bullets and tight regular ordered numbers, light-grey blockquote bar with Enter continuation, double-Enter clean exit, and lazy table-in-blockquote rendering, collapsed 1px table borders, and active-only subtle dashed `+` ghost table cells that never serialize on navigation/focus loss.
+- Floating overlay Calculator (upper-right) and Spreadsheet (lower-right, reserving calculator space) with independent `31x34` icon tabs and shortcuts: Calculator **Alt+Shift**, Spreadsheet **Alt+Ctrl**, inline ` = result` **Alt+Ctrl+Shift+Right** (checked first), plus distinct **NumpadEnter**.
 
-- Open directly into one editable document in Formatted mode via Tiptap/ProseMirror (no whole-document `innerHTML` replacement). `Ctrl+Tab` toggles Formatted/Raw. Theme choices are `Light`, `Dark`, `System` (`System` default). Multi-window launches share one main process; never enforce a single-window lock.
-- Preserve plain Markdown, embedded HTML, front matter, unchanged source bytes (including CRLF), and conflicted workbook tables (prefer conservative Raw fallback over lossy conversion). Load and formatted promotion must set `addToHistory=false` and close the history group so the first Undo never clears a reopened file.
-- `src/main.js` owns the cancellable staged formatting worker (`src/format-worker.js` + local `app/editor-runtime.js`): guard results by source generation, terminate workers on completion/cancellation, keep raw text editable while parsing, and preserve concurrent edits, selection, and tool focus on promotion.
-- `getBody()` caches serialization by immutable ProseMirror document identity (do not redo whole-document work on caret-only transactions). Status file size is UTF-8 byte length of the prospective saved document (including workbook metadata) vs last saved bytes.
-- Ghost table widgets live outside the document, never serialize, start as 1-column empty header/body, never create real rows from navigation alone, and contract only formerly nonempty rows/columns after clearing.
+## Safety, portability & compatibility invariants
 
-## Sidebar, calculator & spreadsheet invariants
-
-- Calculator and Spreadsheet ribbon tabs are independent direct children of `#workspace` (never reintroduce a shared `#ribbon`). Calculator is upper-right; Spreadsheet is lower-right and reserves the calculator's vertical space even when hidden.
-- Shortcuts: Calculator uses **Alt+Shift**; Spreadsheet uses **Alt+Ctrl**; inline ` = result` without opening a pane uses **Alt+Ctrl+Shift+Right** (check the 3-modifier combo first). Right sends & focuses the destination tool while keeping the remembered document caret/selection; Left and **NumpadEnter** (distinct from main Enter) insert into the remembered document caret/selection; Up/Down show/hide. All transfers remain undoable.
-- Calculator state is transient and never saved to `.md`. Workbook data saves as readable Markdown tables under named headings plus versioned v2 hidden HTML comment metadata (still import v1). An untouched all-empty workbook adds nothing; custom dimensions or registered live cell links persist even without populated cells.
-- Virtualized grid (`src/ui/spreadsheet.js`): never allocate per-cell DOM for unused rows or all Excel rows. Use sparse `rowHeights`, `columnWidths`, and sheet-wide defaults; compact Ctrl/Shift header spans; shared auto-fit measuring stored/offscreen content and computed results.
-- `=` reference pointing keeps the formula origin distinct from the highlighted reference; `F4` cycles `$A$1` / `A$1` / `$A1` / `A1`; dollar references must lex before currency amounts. Structural edits adjust all affected formulas (including locked and cross-sheet references) and yield `#REF!` on deleted targets; all operations remain undoable.
-- Live cells are registered Markdown anchor links with stable IDs (row/column edits shift coordinates; deletion yields `#REF!`). Direct edits to formula-result labels replace the cell formula (never backsolve). Peer sync must preserve typing marks and isolate insertion's undo group.
-
-## Safety, files, branding & installer invariants
-
-- Keep `contextIsolation: true`, `nodeIntegration: false`, renderer sandboxing, strict local CSP, and zero remote content or telemetry. Keep the bounded expression interpreter (never `eval`, `Function`, shell commands, or arbitrary property access).
-- Decode UTF-8 strictly (reject invalid bytes rather than silently corrupting). Use atomic file replacement, outside-change detection, debounced per-document recovery checkpoints, and a durable final-close checkpoint (failed writes keep the window open; save completion cannot overwrite typing that occurred while pending; never silently overwrite original files). Protect the user's real recovery profile during tests.
-- Portable profile detection (`markpad-portable.json`) runs before the singleton lock and `ready` event to select adjacent `data/`. Installed/dev launches keep the normal recovery profile; never silently migrate or delete notes.
-- Current logo is black-and-white `assets/markpad-source.png`, regenerated via `scripts/make-icons.py` into `assets/markpad.png` and `assets/markpad.ico` (keep tiny 32-bit DIB transparency masks valid). `scripts/windows-resources.py` and `scripts/Apply-Markpad-Icon.ps1` patch PE icon/version resources; these builds are unsigned.
-- `installer/bootstrap.c` + `installer/setup.ps1` provide per-user manifest-scoped install/uninstall preserving user extras, drafts, and unrelated/pre-existing PATH entries. Default Apps uses supported Windows UI only (never patch `UserChoice`).
-- `dist/releases/release-manifest.json` records source hashes checked before release upload. Always cite actual tests/measurements run, distinguish Node/Chromium checks from native Windows execution, and never describe Electron as Notepad-size.
+- Zero remote content, zero network calls, zero telemetry, zero `eval`/shell execution in expressions.
+- Strictly validate UTF-8, use atomic file replacement, outside-change detection, debounced per-document recovery checkpoints, and durable final-close checkpoints (failed writes keep the window open). Never touch `%APPDATA%\Markpad` during automated tests; use isolated portable scratch folders with `markpad-portable.json`.
+- Keep all OS-specific APIs (`SetProcessDpiAwarenessContext`, `GetDpiForWindow`, `DwmSetWindowAttribute`, `SetWindowTheme`) dynamically loaded via `GetProcAddress` in `native/src/ui/mp_os_compat.c` so `markpad.exe` (`5.01`) and `markpad64.exe` (`5.02`) load cleanly on Windows XP through Windows 11 with zero GDI/USER handle leaks (`delta = 0`).
 
 ## File ownership
 
-- `src/`: editor UI, calculator, virtualized grid, expression & Markdown/workbook models.
-- `desktop/`: native windows/menus, preload bridge, file I/O, portable profile, recovery.
-- `scripts/`: build (`build.mjs`, `build-offline.mjs`), portable sync (`sync-portable.mjs`), icon/PE tools, release builder/verifier, GitHub publisher.
-- `installer/`: native x64 launcher (`bootstrap.c`), manifest, Windows Forms setup script (`setup.ps1`).
-- `vendor/`: pinned Tiptap/ProseMirror dependency snapshot (`editor-runtime.js`).
+- `native/include/`: shared headers (`mp_base.h`, `mp_markdown.h`, `mp_workbook.h`, `mp_calc.h`, `mp_recovery.h`, `mp_win32.h`).
+- `native/src/core/`: core Markdown, code-indent, workbook/formula DAG, calculator, numbers, and atomic recovery engines.
+- `native/src/ui/`: Win32 GDI/Uniscribe editor canvas, theme/fonts, OS compat layer, custom menu bar/popups, toolbar, status bar, find bar, dialogs, calculator pane, spreadsheet pane, and `mp_main.c`.
+- `native/res/`: `markpad.rc` and `PerMonitorV2` x64/x86 manifests.
+- `native/scripts/`: `check_pe_imports.py` WinXP PE/manifest verifier.
+- `native/tests/`: 6 native C11 unit & UI regression test suites.
+- `native/build/`: generated `markpad.exe`, `markpad64.exe`, `obj-x64/`, `obj-x86/` (gitignored).
 - `assets/`: `markpad-source.png`, `markpad.ico`, `markpad.png`.
-- `tests/`: Node unit/regression tests (`*.test.mjs`) and Playwright/native smoke suites (`*.py`).
-- `docs/`: current design, plan, acceptance matrix, release notes, and `archive/`.
-- `app/` & `bin/`: generated build output and portable Windows runtime (ignored in Git; regenerate via scripts, do not hand-edit).
+- `scripts/`: Google Drive restic backup helpers and `make-icons.py`.
+- `docs/`: design notes, screenshots, examples, release notes, and archive.

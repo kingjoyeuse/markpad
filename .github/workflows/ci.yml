@@ -1,4 +1,4 @@
-name: Source checks
+name: Native C11 checks
 on:
   push:
     branches: [main]
@@ -6,12 +6,50 @@ on:
 permissions:
   contents: read
 jobs:
-  core:
-    runs-on: ubuntu-latest
+  windows-native:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: '24'
-      - run: node scripts/build-offline.mjs
-      - run: npm test
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-i686-gcc
+      - name: Build markpad64.exe and markpad.exe with WinXP PE gates
+        shell: powershell
+        env:
+          MP_GCC_X64: C:\msys64\mingw64\bin\gcc.exe
+          MP_WINDRES_X64: C:\msys64\mingw64\bin\windres.exe
+          MP_GCC_X86: C:\msys64\mingw32\bin\gcc.exe
+          MP_WINDRES_X86: C:\msys64\mingw32\bin\windres.exe
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;C:\msys64\mingw32\bin;$env:PATH"
+          powershell -ExecutionPolicy Bypass -File .\native\build.ps1 -Arch all
+      - name: Run native C11 test suites (x64)
+        shell: powershell
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          $gcc = "C:\msys64\mingw64\bin\gcc.exe"
+          $flags = @("-std=c11","-m64","-Wall","-Wextra","-Werror","-D_WIN32_WINNT=0x0501","-DWIN32_LEAN_AND_MEAN","-DUNICODE","-D_UNICODE","-Inative\include","-O1","-g")
+          $core = @("native\src\core\mp_base.c","native\src\core\mp_code_indent.c","native\src\core\mp_markdown.c","native\src\core\mp_numbers.c","native\src\core\mp_recovery.c","native\src\core\mp_workbook.c")
+          $libs = @("-lusp10","-lgdi32","-luser32","-lcomdlg32","-lcomctl32","-lshell32","-lole32","-ladvapi32","-limm32","-lshlwapi","-lmsimg32")
+          $out = Join-Path $env:RUNNER_TEMP "markpad-tests"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $suites = @(
+            @{n="test_base"; f="native\tests\test_base.c"; s=@("native\src\core\mp_base.c")},
+            @{n="test_markdown_recovery"; f="native\tests\test_markdown_recovery.c"; s=$core},
+            @{n="test_workbook_calc"; f="native\tests\test_workbook_calc.c"; s=$core},
+            @{n="test_editor_view"; f="native\tests\test_editor_view.c"; s=($core + @("native\src\ui\mp_os_compat.c","native\src\ui\mp_theme.c","native\src\ui\mp_editor_view.c"))},
+            @{n="test_calc_pane"; f="native\tests\test_calc_pane.c"; s=($core + @("native\src\ui\mp_os_compat.c","native\src\ui\mp_theme.c","native\src\ui\mp_calc_pane.c"))},
+            @{n="test_sheet_pane"; f="native\tests\test_sheet_pane.c"; s=($core + @("native\src\ui\mp_os_compat.c","native\src\ui\mp_theme.c","native\src\ui\mp_sheet_pane.c"))}
+          )
+          foreach ($t in $suites) {
+            $exe = Join-Path $out ($t.n + ".exe")
+            & $gcc @flags $t.f @($t.s) @libs -o $exe
+            if ($LASTEXITCODE -ne 0) { throw "Build failed: $($t.n)" }
+            & $exe
+            if ($LASTEXITCODE -ne 0) { throw "Test failed: $($t.n)" }
+          }

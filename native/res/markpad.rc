@@ -25,7 +25,11 @@ BEGIN
       VALUE "FileDescription", "Markpad Native Markdown Notepad"
       VALUE "FileVersion", "0.2.0.0"
       VALUE "InternalName", "Markpad"
-      VALUE "OriginalFilename", "Markpad.exe"
+#ifdef MP_ARCH_X64
+      VALUE "OriginalFilename", "markpad64.exe"
+#else
+      VALUE "OriginalFilename", "markpad.exe"
+#endif
       VALUE "ProductName", "Markpad"
       VALUE "ProductVersion", "0.2.0"
     END
