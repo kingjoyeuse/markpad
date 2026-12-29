@@ -453,7 +453,7 @@ static void calc_insert_keypad_token(MpCalcPane *cp, const char *text, bool is_d
             calc_set_edit_utf8(cp, text, false);
             calc_eval_preview_from_text(cp, text);
         } else {
-            char base[96];
+            char base[128];
             double ans = 0.0;
             if (mp_calc_get_var(&cp->calc, "ans", &ans) && mp_format_number(ans, base, sizeof(base))) {
                 /* use numeric ans value */
@@ -462,8 +462,8 @@ static void calc_insert_keypad_token(MpCalcPane *cp, const char *text, bool is_d
             } else {
                 snprintf(base, sizeof(base), "0");
             }
-            char next[128];
-            snprintf(next, sizeof(next), "%s%s", base, text);
+            char next[160];
+            snprintf(next, sizeof(next), "%.127s%.31s", base, text);
             calc_set_edit_utf8(cp, next, false);
             calc_eval_preview_from_text(cp, next);
         }

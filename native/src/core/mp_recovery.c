@@ -130,9 +130,9 @@ static void format_iso8601_utc(char out[40]) {
     GetSystemTimeAsFileTime(&ft);
     FileTimeToSystemTime(&ft, &st);
     snprintf(out, 40, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
-             (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
-             (unsigned)st.wMilliseconds);
+             (unsigned)st.wYear % 10000u, (unsigned)st.wMonth % 100u, (unsigned)st.wDay % 100u,
+             (unsigned)st.wHour % 100u, (unsigned)st.wMinute % 100u, (unsigned)st.wSecond % 100u,
+             (unsigned)st.wMilliseconds % 1000u);
 }
 
 static void generate_uuid_v4(char out[40]) {

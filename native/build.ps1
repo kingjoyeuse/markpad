@@ -122,7 +122,7 @@ function Build-Target {
     }
     $ObjFiles.Add($ResObj)
 
-    $LinkFlags = @($ArchFlag, "-municode", $SubsysFlag)
+    $LinkFlags = @($ArchFlag, "-municode", "-static-libgcc", $SubsysFlag)
     if ($Debug) {
         $LinkFlags += @("-g")
     } else {

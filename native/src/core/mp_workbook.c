@@ -102,7 +102,7 @@ bool mp_format_cell_address(int32_t row, int32_t col, char out[16]) {
     if (!out || row < 0 || row >= MP_WB_MAX_ROWS || col < 0 || col >= MP_WB_MAX_COLS) return false;
     char cname[8];
     if (!mp_column_name(col, cname)) return false;
-    snprintf(out, 16, "%s%d", cname, (int)(row + 1));
+    snprintf(out, 16, "%.3s%u", cname, (unsigned)(row + 1) % 10000000u);
     return true;
 }
 
@@ -134,9 +134,9 @@ static bool parse_ref_parts(const char *s, size_t len, RefParts *out) {
 static void format_ref_parts(const RefParts *p, char out[20]) {
     char cname[8];
     mp_column_name(p->col, cname);
-    snprintf(out, 20, "%s%s%s%d",
+    snprintf(out, 20, "%s%.3s%s%u",
              p->col_lock ? "$" : "", cname,
-             p->row_lock ? "$" : "", (int)(p->row + 1));
+             p->row_lock ? "$" : "", (unsigned)(p->row + 1) % 10000000u);
 }
 
 bool mp_cycle_reference_locks(const char *ref, char out[20]) {
