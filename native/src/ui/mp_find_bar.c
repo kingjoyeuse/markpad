@@ -161,7 +161,7 @@ static void fb_layout(MpFindBar *fb) {
         if (fb->count_text[0]) {
             HDC hdc = GetDC(fb->hwnd);
             if (hdc) {
-                HGDIOBJ of = SelectObject(hdc, fb->fonts.ui_small);
+                HGDIOBJ of = SelectObject(hdc, fb->fonts.ui_tiny);
                 wchar_t *wc = fb_utf8_to_wide(fb->count_text);
                 if (wc) {
                     SIZE sz = { 0, 0 };
@@ -295,7 +295,7 @@ static void fb_draw_toggle(HDC hdc, const MpFindBar *fb, int id, const wchar_t *
     }
 
     mp_draw_round_rect(hdc, rc, rad, fill, border);
-    HGDIOBJ old_font = SelectObject(hdc, fb->fonts.ui_small_bold);
+    HGDIOBJ old_font = SelectObject(hdc, fb->fonts.ui_bar_bold);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, txt);
     RECT tr = *rc;
@@ -321,7 +321,7 @@ static void fb_draw_flat_button(HDC hdc, const MpFindBar *fb, int id, const wcha
     if (id == FB_BTN_PREV || id == FB_BTN_NEXT || id == FB_BTN_CLOSE) {
         fb_draw_vector_glyph(hdc, rc, id, txt, dpi);
     } else if (label) {
-        HGDIOBJ old_font = SelectObject(hdc, fb->fonts.sheet_cell);
+        HGDIOBJ old_font = SelectObject(hdc, fb->fonts.ui_bar);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, txt);
         RECT tr = *rc;
@@ -380,7 +380,7 @@ static void fb_paint(MpFindBar *fb) {
     if (!IsRectEmpty(&fb->rc_count) && fb->count_text[0]) {
         wchar_t *wc = fb_utf8_to_wide(fb->count_text);
         if (wc) {
-            HGDIOBJ old_font = SelectObject(mem, fb->fonts.ui_small);
+            HGDIOBJ old_font = SelectObject(mem, fb->fonts.ui_tiny);
             SetBkMode(mem, TRANSPARENT);
             SetTextColor(mem, fb->count_is_error ? fb->pal.danger : fb->pal.muted);
             RECT tr = fb->rc_count;
@@ -507,7 +507,7 @@ static LRESULT CALLBACK fb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 0, 0, 100, 20, hwnd, (HMENU)(intptr_t)ID_REPLACE_EDIT, fb->hinst, NULL);
 
             if (fb->edit_find) {
-                SendMessageW(fb->edit_find, WM_SETFONT, (WPARAM)fb->fonts.ui, FALSE);
+                SendMessageW(fb->edit_find, WM_SETFONT, (WPARAM)fb->fonts.ui_bar, FALSE);
                 SendMessageW(fb->edit_find, EM_SETCUEBANNER,
                              mp_os_caps()->is_vista_plus ? TRUE : FALSE, (LPARAM)L"Find in document");
                 SetPropW(fb->edit_find, L"MpFindBarPtr", (HANDLE)fb);
@@ -515,7 +515,7 @@ static LRESULT CALLBACK fb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     fb->edit_find, GWLP_WNDPROC, (LONG_PTR)fb_edit_subclass_proc);
             }
             if (fb->edit_replace) {
-                SendMessageW(fb->edit_replace, WM_SETFONT, (WPARAM)fb->fonts.ui, FALSE);
+                SendMessageW(fb->edit_replace, WM_SETFONT, (WPARAM)fb->fonts.ui_bar, FALSE);
                 SendMessageW(fb->edit_replace, EM_SETCUEBANNER,
                              mp_os_caps()->is_vista_plus ? TRUE : FALSE, (LPARAM)L"Replace with");
                 SetPropW(fb->edit_replace, L"MpFindBarPtr", (HANDLE)fb);
@@ -687,8 +687,8 @@ void mp_find_bar_set_theme(MpFindBar *fb, const MpPalette *pal, const MpFonts *f
     if (pal) fb->pal = *pal;
     if (fonts) fb->fonts = *fonts;
     fb_rebuild_brush(fb);
-    if (fb->edit_find) SendMessageW(fb->edit_find, WM_SETFONT, (WPARAM)fb->fonts.ui, TRUE);
-    if (fb->edit_replace) SendMessageW(fb->edit_replace, WM_SETFONT, (WPARAM)fb->fonts.ui, TRUE);
+    if (fb->edit_find) SendMessageW(fb->edit_find, WM_SETFONT, (WPARAM)fb->fonts.ui_bar, TRUE);
+    if (fb->edit_replace) SendMessageW(fb->edit_replace, WM_SETFONT, (WPARAM)fb->fonts.ui_bar, TRUE);
     if (fb->hwnd) {
         fb_layout(fb);
         InvalidateRect(fb->hwnd, NULL, TRUE);

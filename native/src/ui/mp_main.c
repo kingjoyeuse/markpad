@@ -11,13 +11,22 @@
 #define WM_DPICHANGED 0x02E0
 #endif
 
+#ifndef CS_DROPSHADOW
+#define CS_DROPSHADOW 0x00020000
+#endif
+
 #define MP_MAIN_CLASS     L"MarkpadMainWindow"
+#define MP_MENUBAR_CLASS  L"MarkpadMenuBar"
+#define MP_POPUP_CLASS    L"MarkpadPopupMenu"
 #define MP_TOOLBAR_CLASS  L"MarkpadToolbar"
 #define MP_STATUS_CLASS   L"MarkpadStatusBar"
 #define MP_TAB_CLASS      L"MarkpadRibbonTab"
 #define MP_SPLITTER_CLASS L"MarkpadSplitter"
 #define MP_BANNER_CLASS   L"MarkpadAlertBanner"
 #define MP_TOAST_CLASS    L"MarkpadToast"
+
+#define MP_MENUBAR_COUNT  4
+#define MP_MENU_MAX_ITEMS 24
 
 #define FAST_RAW_THRESHOLD_BYTES (3u * 1024u * 1024u)
 
@@ -144,6 +153,7 @@ static MpApp g_app;
 
 struct MpWindow {
     HWND          hwnd;
+    HWND          hwnd_menubar;
     HWND          hwnd_toolbar;
     HWND          hwnd_status;
     HWND          hwnd_calc_tab;
@@ -151,10 +161,7 @@ struct MpWindow {
     HWND          hwnd_splitter;
     HWND          hwnd_banner;
     HWND          hwnd_toast;
-    HMENU         menu_bar;
-    HMENU         menu_recents;
-    HMENU         menu_view;
-    HMENU         menu_tools;
+    HWND          hwnd_tooltip;
 
     MpEditorView *editor;
     MpFindBar    *find_bar;
@@ -198,8 +205,16 @@ struct MpWindow {
     bool              splitter_hover;
     bool              splitter_tracking;
 
+    /* Custom client-area menu bar interactive state */
+    RECT              mb_rects[MP_MENUBAR_COUNT];
+    int               mb_hover;
+    int               mb_open_idx;
+    bool              mb_tracking;
+    bool              menu_active;
+
     /* Toolbar interactive state */
     RECT              tb_rects[TB_ITEM_COUNT];
+    RECT              tb_tt_rects[TB_ITEM_COUNT];
     bool              tb_visible[TB_ITEM_COUNT];
     int               tb_hover;
     int               tb_pressed;
@@ -209,6 +224,9 @@ struct MpWindow {
     RECT              sb_rc_wrap;
     RECT              sb_rc_zoom;
     RECT              sb_rc_theme;
+    RECT              sb_tt_wrap;
+    RECT              sb_tt_zoom;
+    RECT              sb_tt_theme;
     StatusHit         sb_hover;
     bool              sb_tracking;
 
@@ -336,6 +354,12 @@ static void mp_window_refresh_find(MpWindow *w, bool jump_to_nearest);
 static bool mp_window_save(MpWindow *w, bool save_as);
 static bool mp_window_open_path(MpWindow *w, const wchar_t *wpath, bool allow_create);
 static bool mp_window_open_recovery_id(MpWindow *w, const char *id);
+static void mp_window_handle_command(MpWindow *w, WORD id);
+static void mp_window_open_menubar_menu(MpWindow *w, int top_idx, bool from_keyboard);
+static void mp_window_open_block_popup(MpWindow *w);
+static void mp_window_open_theme_popup(MpWindow *w);
+static void tt_sync_toolbar(MpWindow *w);
+static void tt_sync_statusbar(MpWindow *w);
 static MpWindow *mp_app_create_window(void);
 
 /* ============================================================================
@@ -530,6 +554,7 @@ static void mp_window_apply_visuals(MpWindow *w) {
     if (w->sheet_pane) mp_sheet_pane_set_theme(w->sheet_pane, &g_app.pal, &w->fonts);
     mp_window_layout(w);
     InvalidateRect(w->hwnd, NULL, TRUE);
+    if (w->hwnd_menubar)   InvalidateRect(w->hwnd_menubar, NULL, FALSE);
     if (w->hwnd_toolbar)   InvalidateRect(w->hwnd_toolbar, NULL, FALSE);
     if (w->hwnd_status)    InvalidateRect(w->hwnd_status, NULL, FALSE);
     if (w->hwnd_calc_tab)  InvalidateRect(w->hwnd_calc_tab, NULL, FALSE);
@@ -1234,18 +1259,76 @@ static void mp_window_open_dialog(MpWindow *w) {
 }
 
 static void mp_window_new_document(MpWindow *w) {
-    if (!w) return;
-    /* Preserve current draft checkpoint before resetting or opening fresh doc */
-    if (w->dirty || w->file_path) {
-        MpWindow *nw = mp_app_create_window();
-        if (nw) SetForegroundWindow(nw->hwnd);
+    if (!w || !w->editor) return;
+    if (w->sheet_pane) mp_sheet_pane_commit_editing(w->sheet_pane);
+    if (w->hwnd) {
+        KillTimer(w->hwnd, TIMER_CHECKPOINT);
+        KillTimer(w->hwnd, TIMER_STATS);
+    }
+
+    /* Flush checkpoint & close old recovery record cleanly so drafts are preserved */
+    char cerr[256];
+    cerr[0] = '\0';
+    if (!mp_window_write_checkpoint(w, true, cerr, sizeof(cerr))) {
+        wchar_t *we = utf8_to_wide(cerr[0] ? cerr : "Could not preserve the current document before starting a new one.");
+        MessageBoxW(w->hwnd, we ? we : L"Could not preserve the current document.", L"Markpad", MB_OK | MB_ICONERROR);
+        free(we);
         return;
     }
-    mp_window_replace_workbook(w, mp_workbook_create());
+
+    /* Allocate a new blank deferred recovery record for this window */
+    MpRecoveryPatch init_patch;
+    memset(&init_patch, 0, sizeof(init_patch));
+    init_patch.name = "Untitled";
+    init_patch.set_markdown = true;
+    init_patch.markdown = "";
+    init_patch.markdown_len = 0;
+    init_patch.set_dirty = true;
+    init_patch.dirty = false;
+    init_patch.mode = "formatted";
+
+    MpRecoveryEntry ent;
+    memset(&ent, 0, sizeof(ent));
+    char rerr[128];
+    if (mp_recovery_create_deferred(&g_app.store, &init_patch, &ent, rerr, sizeof(rerr))) {
+        copy_cstr(w->doc_id, sizeof(w->doc_id), ent.meta.id);
+        w->is_deferred = true;
+        mp_recovery_entry_free(&ent);
+    } else {
+        w->doc_id[0] = '\0';
+        w->is_deferred = false;
+    }
+
+    /* Replace THIS window in-place with a blank Untitled document */
+    free(w->file_path);
+    w->file_path = NULL;
+    free(w->doc_name);
+    w->doc_name = mp_strdup("Untitled");
+    w->has_fingerprint = false;
+    memset(&w->disk_fp, 0, sizeof(w->disk_fp));
+    w->dirty = false;
+    w->externally_modified = false;
+    w->checkpoint_needed = false;
     w->saved_bytes = 0;
+    w->prospective_bytes = 0;
+    w->wb_bytes_cache = 0;
+    w->wb_bytes_dirty = false;
+    w->edit_gen++;
+
+    mp_window_hide_banner(w);
+    mp_window_set_calc_open(w, false, false);
+    mp_window_set_sheet_open(w, false, false);
+    mp_editor_set_word_wrap(w->editor, true);
+    mp_window_replace_workbook(w, mp_workbook_create());
     mp_editor_set_body(w->editor, "", 0, MP_MODE_FORMATTED);
+
+    if (mp_find_bar_is_open(w->find_bar)) {
+        mp_window_refresh_find(w, false);
+    }
     mp_window_update_title(w);
     mp_window_update_status(w, true);
+    if (w->hwnd_toolbar) InvalidateRect(w->hwnd_toolbar, NULL, FALSE);
+    SetFocus(mp_editor_hwnd(w->editor));
 }
 
 /* ============================================================================
@@ -1273,150 +1356,1309 @@ static void mp_window_update_status(MpWindow *w, bool recompute_bytes) {
     if (w->hwnd_toolbar) InvalidateRect(w->hwnd_toolbar, NULL, FALSE);
 }
 
-static void mp_window_sync_menus(MpWindow *w) {
-    if (!w || !w->menu_bar) return;
+/* ============================================================================
+ * Lightweight Native Tooltips (TOOLTIPS_CLASSW — ComCtl32, WinXP SP3 Safe)
+ * ============================================================================ */
 
-    /* Word wrap & theme radios */
-    if (w->menu_view) {
-        bool wrap = w->editor ? mp_editor_word_wrap(w->editor) : true;
-        CheckMenuItem(w->menu_view, IDM_VIEW_WORD_WRAP, MF_BYCOMMAND | (wrap ? MF_CHECKED : MF_UNCHECKED));
-        UINT checked_theme = IDM_VIEW_THEME_SYSTEM;
-        if (g_app.theme_pref == MP_THEME_LIGHT) checked_theme = IDM_VIEW_THEME_LIGHT;
-        else if (g_app.theme_pref == MP_THEME_DARK) checked_theme = IDM_VIEW_THEME_DARK;
-        CheckMenuRadioItem(w->menu_view, IDM_VIEW_THEME_SYSTEM, IDM_VIEW_THEME_DARK, checked_theme, MF_BYCOMMAND);
+static const wchar_t *tt_toolbar_text(const MpWindow *w, int idx) {
+    if (!w) return L"";
+    switch (idx) {
+        case TB_ITEM_BLOCK:     return L"Paragraph style";
+        case TB_ITEM_BOLD:      return L"Bold (Ctrl+B)";
+        case TB_ITEM_ITALIC:    return L"Italic (Ctrl+I)";
+        case TB_ITEM_UNDERLINE: return L"Underline (Ctrl+U)";
+        case TB_ITEM_STRIKE:    return L"Strikethrough";
+        case TB_ITEM_BULLET:    return L"Bullet list";
+        case TB_ITEM_ORDERED:   return L"Numbered list";
+        case TB_ITEM_TASK:      return L"Checklist";
+        case TB_ITEM_QUOTE:     return L"Quote";
+        case TB_ITEM_UNLINK:    return L"Break link";
+        case TB_ITEM_LINK:      return w->status.in_link ? L"Edit link (Ctrl+K)" : L"Insert link (Ctrl+K)";
+        case TB_ITEM_CODE:      return L"Inline code";
+        case TB_ITEM_CODEBLOCK: return L"Code block";
+        case TB_ITEM_HTML:      return L"Insert HTML block";
+        case TB_ITEM_TABLE:     return L"Insert Markdown table";
+        case TB_ITEM_HR:        return L"Horizontal rule";
+        case TB_ITEM_MODE:      return L"Switch formatted / raw (Ctrl+Tab)";
+        default:                return L"";
     }
+}
 
-    if (w->menu_tools) {
-        ModifyMenuW(w->menu_tools, IDM_TOOLS_CALC_TOGGLE, MF_BYCOMMAND | MF_STRING,
-                    IDM_TOOLS_CALC_TOGGLE,
-                    w->calc_open ? L"Hide Calculator\tAlt+Shift+Down" : L"Show Calculator\tAlt+Shift+Up");
-        ModifyMenuW(w->menu_tools, IDM_TOOLS_SHEET_TOGGLE, MF_BYCOMMAND | MF_STRING,
-                    IDM_TOOLS_SHEET_TOGGLE,
-                    w->sheet_open ? L"Hide Spreadsheet\tCtrl+Alt+Down" : L"Show Spreadsheet\tCtrl+Alt+Up");
+static const wchar_t *tt_status_text(StatusHit hit) {
+    switch (hit) {
+        case SB_HIT_WRAP: return L"Toggle word wrap (default on)";
+        case SB_HIT_ZOOM: return L"Reset zoom to 100% (Ctrl+mouse wheel to zoom)";
+        case SB_HIT_THEME:
+            if (g_app.theme_pref == MP_THEME_LIGHT) return L"Theme: Light";
+            if (g_app.theme_pref == MP_THEME_DARK)  return L"Theme: Dark";
+            return L"Theme: System";
+        default: return L"";
     }
+}
 
-    /* Rebuild Recent Files & Drafts submenu */
-    if (w->menu_recents) {
-        while (GetMenuItemCount(w->menu_recents) > 0) {
-            DeleteMenu(w->menu_recents, 0, MF_BYPOSITION);
+static void tt_init_window(MpWindow *w) {
+    if (!w || !w->hwnd) return;
+    w->hwnd_tooltip = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        w->hwnd, NULL, g_app.hinst, NULL);
+    if (!w->hwnd_tooltip) return;
+
+    SendMessageW(w->hwnd_tooltip, TTM_SETMAXTIPWIDTH, 0, 320);
+    SendMessageW(w->hwnd_tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 450);
+
+    if (w->hwnd_calc_tab) {
+        TTTOOLINFOW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize   = sizeof(ti);
+        ti.uFlags   = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd     = w->hwnd;
+        ti.uId      = (UINT_PTR)w->hwnd_calc_tab;
+        ti.lpszText = L"Toggle calculator (Alt+Shift+Up / Down)";
+        SendMessageW(w->hwnd_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+    if (w->hwnd_sheet_tab) {
+        TTTOOLINFOW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize   = sizeof(ti);
+        ti.uFlags   = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd     = w->hwnd;
+        ti.uId      = (UINT_PTR)w->hwnd_sheet_tab;
+        ti.lpszText = L"Toggle spreadsheet (Alt+Ctrl+Up / Down)";
+        SendMessageW(w->hwnd_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+    if (w->hwnd_toolbar) {
+        for (int i = 0; i < TB_ITEM_COUNT; i++) {
+            SetRectEmpty(&w->tb_tt_rects[i]);
+            TTTOOLINFOW ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.cbSize   = sizeof(ti);
+            ti.uFlags   = TTF_SUBCLASS;
+            ti.hwnd     = w->hwnd_toolbar;
+            ti.uId      = (UINT_PTR)(100 + i);
+            ti.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(w->hwnd_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
         }
-        w->recent_menu_count = 0;
-
-        MpRecoveryListItem *items = NULL;
-        size_t count = 0;
-        if (mp_recovery_list(&g_app.store, &items, &count)) {
-            size_t show = count > 15 ? 15 : count;
-            for (size_t i = 0; i < show; i++) {
-                copy_cstr(w->recent_menu_ids[i], 40, items[i].id);
-                w->recent_menu_count++;
-                char label[256];
-                snprintf(label, sizeof(label), "%s%s%s",
-                         items[i].is_draft ? "* " : "",
-                         (items[i].name && items[i].name[0]) ? items[i].name : "Untitled",
-                         items[i].path ? "" : "  (draft)");
-                wchar_t *wl = utf8_to_wide(label);
-                AppendMenuW(w->menu_recents, MF_STRING, IDM_RECENT_BASE + (UINT_PTR)i, wl ? wl : L"Untitled");
-                free(wl);
-            }
-            if (show == 0) AppendMenuW(w->menu_recents, MF_STRING | MF_GRAYED, 0, L"No recent files");
-            mp_recovery_list_free(items, count);
-        } else {
-            AppendMenuW(w->menu_recents, MF_STRING | MF_GRAYED, 0, L"No recent files");
+    }
+    if (w->hwnd_status) {
+        SetRectEmpty(&w->sb_tt_wrap);
+        SetRectEmpty(&w->sb_tt_zoom);
+        SetRectEmpty(&w->sb_tt_theme);
+        static const StatusHit HITS[3] = { SB_HIT_WRAP, SB_HIT_ZOOM, SB_HIT_THEME };
+        for (int i = 0; i < 3; i++) {
+            TTTOOLINFOW ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.cbSize   = sizeof(ti);
+            ti.uFlags   = TTF_SUBCLASS;
+            ti.hwnd     = w->hwnd_status;
+            ti.uId      = (UINT_PTR)(200 + (int)HITS[i]);
+            ti.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(w->hwnd_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
         }
     }
 }
 
-static HMENU build_window_menu(MpWindow *w) {
-    HMENU bar = CreateMenu();
+static void tt_sync_toolbar(MpWindow *w) {
+    if (!w || !w->hwnd_tooltip || !w->hwnd_toolbar) return;
+    RECT empty_rc = { 0, 0, 0, 0 };
+    for (int i = 0; i < TB_ITEM_COUNT; i++) {
+        RECT want = w->tb_visible[i] ? w->tb_rects[i] : empty_rc;
+        if (!EqualRect(&want, &w->tb_tt_rects[i])) {
+            w->tb_tt_rects[i] = want;
+            TTTOOLINFOW ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.cbSize = sizeof(ti);
+            ti.hwnd   = w->hwnd_toolbar;
+            ti.uId    = (UINT_PTR)(100 + i);
+            ti.rect   = want;
+            SendMessageW(w->hwnd_tooltip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+        }
+    }
+}
 
-    HMENU m_file = CreatePopupMenu();
-    w->menu_recents = CreatePopupMenu();
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_NEW,        L"&New\tCtrl+N");
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_NEW_WINDOW, L"New &Window\tCtrl+Shift+N");
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN,       L"&Open...\tCtrl+O");
-    AppendMenuW(m_file, MF_POPUP,  (UINT_PTR)w->menu_recents, L"&Recent Files && Drafts");
-    AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE,       L"&Save\tCtrl+S");
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE_AS,    L"Save &As...\tCtrl+Shift+S");
-    AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_CLOSE,      L"&Close Window (keep draft)\tCtrl+W");
-    AppendMenuW(m_file, MF_STRING, IDM_FILE_EXIT,       L"E&xit");
+static void tt_sync_statusbar(MpWindow *w) {
+    if (!w || !w->hwnd_tooltip || !w->hwnd_status) return;
+    struct { StatusHit hit; const RECT *want; RECT *cached; } items[3] = {
+        { SB_HIT_WRAP,  &w->sb_rc_wrap,  &w->sb_tt_wrap  },
+        { SB_HIT_ZOOM,  &w->sb_rc_zoom,  &w->sb_tt_zoom  },
+        { SB_HIT_THEME, &w->sb_rc_theme, &w->sb_tt_theme },
+    };
+    for (int i = 0; i < 3; i++) {
+        if (!EqualRect(items[i].want, items[i].cached)) {
+            *items[i].cached = *items[i].want;
+            TTTOOLINFOW ti;
+            memset(&ti, 0, sizeof(ti));
+            ti.cbSize = sizeof(ti);
+            ti.hwnd   = w->hwnd_status;
+            ti.uId    = (UINT_PTR)(200 + (int)items[i].hit);
+            ti.rect   = *items[i].want;
+            SendMessageW(w->hwnd_tooltip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+        }
+    }
+}
 
-    HMENU m_edit = CreatePopupMenu();
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_UNDO,       L"&Undo\tCtrl+Z");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_REDO,       L"&Redo\tCtrl+Y");
-    AppendMenuW(m_edit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_CUT,        L"Cu&t\tCtrl+X");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_COPY,       L"&Copy\tCtrl+C");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_PASTE,      L"&Paste\tCtrl+V");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_SELECT_ALL, L"Select &All\tCtrl+A");
-    AppendMenuW(m_edit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_FIND,       L"&Find...\tCtrl+F");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_REPLACE,    L"&Replace...\tCtrl+H");
-    AppendMenuW(m_edit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_LINK,       L"Insert / Edit &Link...\tCtrl+K");
-    AppendMenuW(m_edit, MF_STRING, IDM_EDIT_BREAK_LINK, L"&Break Link");
+/* ============================================================================
+ * Recent Files Timestamp Formatting (1:1 Match to src/ui/recent-time.js)
+ * ============================================================================ */
 
-    HMENU m_fmt = CreatePopupMenu();
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_PARAGRAPH,    L"&Paragraph\tCtrl+Alt+0");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H1,           L"Heading &1\tCtrl+Alt+1");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H2,           L"Heading &2\tCtrl+Alt+2");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_H3,           L"Heading &3\tCtrl+Alt+3");
-    AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BOLD,         L"&Bold\tCtrl+B");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_ITALIC,       L"&Italic\tCtrl+I");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_UNDERLINE,    L"&Underline\tCtrl+U");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_STRIKE,       L"&Strikethrough\tCtrl+Shift+X");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_INLINE_CODE,  L"Inline &Code\tCtrl+E");
-    AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BULLET_LIST,  L"Bullet List\tCtrl+Shift+8");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_ORDERED_LIST, L"Numbered List\tCtrl+Shift+7");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_TASK_LIST,    L"Checklist");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_BLOCKQUOTE,   L"Blockquote\tCtrl+Shift+9");
-    AppendMenuW(m_fmt, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_CODE_BLOCK,   L"Code Block\tCtrl+Shift+C");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_TABLE,        L"Table");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_HR,           L"Horizontal Rule");
-    AppendMenuW(m_fmt, MF_STRING, IDM_FMT_HTML_BLOCK,   L"HTML Block");
+static WORD days_in_month_cal(WORD yr, WORD mo) {
+    static const WORD MDAYS[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mo < 1 || mo > 12) return 31;
+    WORD d = MDAYS[mo - 1];
+    if (mo == 2 && ((yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0))) d = 29;
+    return d;
+}
 
-    HMENU m_tools = CreatePopupMenu();
-    w->menu_tools = m_tools;
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CALC_TOGGLE,  L"Show Calculator\tAlt+Shift+Up");
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CALC_SEND,    L"Send Selection to Calculator\tAlt+Shift+Right");
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CALC_INSERT,  L"Insert Calculator Result\tAlt+Shift+Left");
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_EVAL_INLINE,  L"Evaluate Selection Inline\tCtrl+Alt+Shift+Right");
-    AppendMenuW(m_tools, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_SHEET_TOGGLE, L"Show Spreadsheet\tCtrl+Alt+Up");
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_SHEET_SEND,   L"Send Selection to Spreadsheet\tCtrl+Alt+Right");
-    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_SHEET_INSERT, L"Insert Spreadsheet Selection\tCtrl+Alt+Left");
+static uint64_t filetime_to_u64(const FILETIME *ft) {
+    ULARGE_INTEGER uli;
+    uli.LowPart  = ft->dwLowDateTime;
+    uli.HighPart = ft->dwHighDateTime;
+    return (uint64_t)uli.QuadPart;
+}
 
-    HMENU m_view = CreatePopupMenu();
-    w->menu_view = m_view;
-    HMENU m_theme = CreatePopupMenu();
-    AppendMenuW(m_theme, MF_STRING, IDM_VIEW_THEME_SYSTEM, L"&System (default)");
-    AppendMenuW(m_theme, MF_STRING, IDM_VIEW_THEME_LIGHT,  L"&Light");
-    AppendMenuW(m_theme, MF_STRING, IDM_VIEW_THEME_DARK,   L"&Dark");
+static void format_recent_time_wide(const char *iso_utc, wchar_t *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = L'\0';
+    if (!iso_utc || !iso_utc[0]) {
+        wcsncpy(out, L"Unknown date", cap - 1);
+        out[cap - 1] = L'\0';
+        return;
+    }
 
-    AppendMenuW(m_view, MF_STRING, IDM_VIEW_TOGGLE_MODE, L"Formatted / &Raw\tCtrl+Tab");
-    AppendMenuW(m_view, MF_STRING, IDM_VIEW_WORD_WRAP,   L"&Word Wrap");
-    AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_view, MF_POPUP,  (UINT_PTR)m_theme,    L"&Theme");
-    AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_view, MF_STRING, IDM_VIEW_ZOOM_IN,     L"Zoom &In\tCtrl+=");
-    AppendMenuW(m_view, MF_STRING, IDM_VIEW_ZOOM_OUT,    L"Zoom &Out\tCtrl+-");
-    AppendMenuW(m_view, MF_STRING, IDM_VIEW_ZOOM_RESET,  L"&Reset Zoom (100%)\tCtrl+0");
+    int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    if (sscanf(iso_utc, "%4d-%2d-%2dT%2d:%2d:%2d", &yr, &mo, &dy, &hr, &mn, &sc) < 5 ||
+        yr < 1601 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60) {
+        wcsncpy(out, L"Unknown date", cap - 1);
+        out[cap - 1] = L'\0';
+        return;
+    }
+    if (sc > 59) sc = 59;
 
-    HMENU m_help = CreatePopupMenu();
-    AppendMenuW(m_help, MF_STRING, IDM_HELP_SHORTCUTS, L"&Keyboard Shortcuts\tF1");
-    AppendMenuW(m_help, MF_STRING, IDM_HELP_ABOUT,     L"&About Markpad");
+    SYSTEMTIME utc_st;
+    memset(&utc_st, 0, sizeof(utc_st));
+    utc_st.wYear   = (WORD)yr;
+    utc_st.wMonth  = (WORD)mo;
+    utc_st.wDay    = (WORD)dy;
+    utc_st.wHour   = (WORD)hr;
+    utc_st.wMinute = (WORD)mn;
+    utc_st.wSecond = (WORD)sc;
 
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_file,  L"&File");
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_edit,  L"&Edit");
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_fmt,   L"F&ormat");
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_tools, L"&Tools");
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_view,  L"&View");
-    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_help,  L"&Help");
-    return bar;
+    SYSTEMTIME loc_st;
+    memset(&loc_st, 0, sizeof(loc_st));
+    if (!SystemTimeToTzSpecificLocalTime(NULL, &utc_st, &loc_st)) {
+        loc_st = utc_st;
+    }
+
+    /* Compare against 6 months before local now */
+    SYSTEMTIME now_st;
+    GetLocalTime(&now_st);
+    SYSTEMTIME thresh_st = now_st;
+    if (thresh_st.wMonth > 6) {
+        thresh_st.wMonth = (WORD)(thresh_st.wMonth - 6);
+    } else {
+        thresh_st.wYear  = (WORD)(thresh_st.wYear - 1);
+        thresh_st.wMonth = (WORD)(thresh_st.wMonth + 6);
+    }
+    WORD max_day = days_in_month_cal(thresh_st.wYear, thresh_st.wMonth);
+    if (thresh_st.wDay > max_day) thresh_st.wDay = max_day;
+
+    FILETIME loc_ft, thresh_ft;
+    bool older = false;
+    if (SystemTimeToFileTime(&loc_st, &loc_ft) && SystemTimeToFileTime(&thresh_st, &thresh_ft)) {
+        older = (filetime_to_u64(&loc_ft) < filetime_to_u64(&thresh_ft));
+    }
+
+    static const wchar_t *MONTHS[12] = {
+        L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+        L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"
+    };
+    const wchar_t *mstr = (loc_st.wMonth >= 1 && loc_st.wMonth <= 12) ? MONTHS[loc_st.wMonth - 1] : L"Jan";
+    unsigned h12 = (unsigned)(loc_st.wHour % 12);
+    if (h12 == 0) h12 = 12;
+    const wchar_t *ampm = (loc_st.wHour >= 12) ? L"PM" : L"AM";
+
+    if (older) {
+        swprintf(out, cap, L"'%02u %ls %u \x00B7 %u:%02u %ls",
+                 (unsigned)(loc_st.wYear % 100), mstr, (unsigned)loc_st.wDay,
+                 h12, (unsigned)loc_st.wMinute, ampm);
+    } else {
+        swprintf(out, cap, L"%ls %u \x00B7 %u:%02u %ls",
+                 mstr, (unsigned)loc_st.wDay,
+                 h12, (unsigned)loc_st.wMinute, ampm);
+    }
+}
+
+/* ============================================================================
+ * Custom Dark/Light Themed Popup Menu (MarkpadPopupMenu) & Client Menu Bar
+ * ============================================================================ */
+
+typedef enum {
+    MP_MENU_NORMAL = 0,
+    MP_MENU_SEPARATOR,
+    MP_MENU_SUBMENU,
+    MP_MENU_RECENT
+} MpMenuItemKind;
+
+typedef enum {
+    MP_SUB_NONE = 0,
+    MP_SUB_RECENTS,
+    MP_SUB_APPEARANCE
+} MpSubmenuId;
+
+typedef struct {
+    MpMenuItemKind kind;
+    WORD           cmd_id;
+    MpSubmenuId    submenu_id;
+    wchar_t        label[192];
+    wchar_t        shortcut[64];
+    wchar_t        date_text[48];
+    bool           disabled;
+    bool           checked;
+    bool           is_radio;
+    bool           is_italic;
+    bool           is_dirty_dot;
+} MpMenuItem;
+
+typedef struct {
+    HWND        hwnd;
+    MpWindow   *owner;
+    MpMenuItem  items[MP_MENU_MAX_ITEMS];
+    int         item_count;
+    RECT        item_rects[MP_MENU_MAX_ITEMS];
+    int         hover_idx;
+    int         open_sub_idx;
+    int         width;
+    int         height;
+    int         right_col_w;
+    bool        has_submenu;
+    bool        is_submenu;
+    int         min_w96;
+} MpPopupView;
+
+static void copy_wstr_n(wchar_t *dst, size_t cap, const wchar_t *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = L'\0'; return; }
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != L'\0') {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = L'\0';
+}
+
+static void popup_reset(MpPopupView *pv, MpWindow *owner, bool is_submenu, int min_w96) {
+    memset(pv, 0, sizeof(*pv));
+    pv->owner = owner;
+    pv->hover_idx = -1;
+    pv->open_sub_idx = -1;
+    pv->is_submenu = is_submenu;
+    pv->min_w96 = min_w96;
+}
+
+static MpMenuItem *popup_add(MpPopupView *pv, MpMenuItemKind kind, WORD cmd_id,
+                             const wchar_t *label, const wchar_t *shortcut) {
+    if (!pv || pv->item_count >= MP_MENU_MAX_ITEMS) return NULL;
+    MpMenuItem *it = &pv->items[pv->item_count++];
+    memset(it, 0, sizeof(*it));
+    it->kind = kind;
+    it->cmd_id = cmd_id;
+    if (label) copy_wstr_n(it->label, sizeof(it->label) / sizeof(it->label[0]), label);
+    if (shortcut) copy_wstr_n(it->shortcut, sizeof(it->shortcut) / sizeof(it->shortcut[0]), shortcut);
+    return it;
+}
+
+static void popup_add_sep(MpPopupView *pv) {
+    popup_add(pv, MP_MENU_SEPARATOR, 0, NULL, NULL);
+}
+
+static void popup_build_appearance(MpPopupView *pv) {
+    MpMenuItem *it;
+    it = popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_THEME_SYSTEM, L"System (default)", NULL);
+    if (it) { it->is_radio = true; it->checked = (g_app.theme_pref == MP_THEME_SYSTEM); }
+    it = popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_THEME_LIGHT, L"Light", NULL);
+    if (it) { it->is_radio = true; it->checked = (g_app.theme_pref == MP_THEME_LIGHT); }
+    it = popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_THEME_DARK, L"Dark", NULL);
+    if (it) { it->is_radio = true; it->checked = (g_app.theme_pref == MP_THEME_DARK); }
+}
+
+static void popup_build_recents(MpWindow *w, MpPopupView *pv) {
+    w->recent_menu_count = 0;
+    MpRecoveryListItem *items = NULL;
+    size_t count = 0;
+    if (mp_recovery_list(&g_app.store, &items, &count)) {
+        size_t show = count > 15 ? 15 : count;
+        for (size_t i = 0; i < show; i++) {
+            copy_cstr(w->recent_menu_ids[i], 40, items[i].id);
+            w->recent_menu_count++;
+
+            bool is_untitled = (!items[i].path || !items[i].path[0]);
+            const char *title_u8 = "Untitled";
+            if (is_untitled) {
+                if (items[i].draft_title && items[i].draft_title[0]) title_u8 = items[i].draft_title;
+                else if (items[i].excerpt && items[i].excerpt[0])    title_u8 = items[i].excerpt;
+            } else {
+                if (items[i].name && items[i].name[0]) title_u8 = items[i].name;
+            }
+
+            wchar_t *wt = utf8_to_wide(title_u8);
+            MpMenuItem *it = popup_add(pv, MP_MENU_RECENT, (WORD)(IDM_RECENT_BASE + i),
+                                       wt ? wt : L"Untitled", NULL);
+            free(wt);
+            if (it) {
+                it->is_italic    = is_untitled;
+                it->is_dirty_dot = items[i].dirty;
+                format_recent_time_wide(items[i].updated_at, it->date_text,
+                                        sizeof(it->date_text) / sizeof(it->date_text[0]));
+            }
+        }
+        mp_recovery_list_free(items, count);
+    }
+    if (pv->item_count == 0) {
+        MpMenuItem *empty = popup_add(pv, MP_MENU_NORMAL, 0, L"No recent files", NULL);
+        if (empty) empty->disabled = true;
+    }
+}
+
+static void popup_build_top_menu(MpWindow *w, int top_idx, MpPopupView *pv) {
+    popup_reset(pv, w, false, 196);
+    if (top_idx == 0) {
+        /* File */
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_NEW,        L"New Markpad",        L"Ctrl+N");
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_NEW_WINDOW, L"New Markpad Window", L"Ctrl+Shift+N");
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_OPEN,       L"Open\x2026",         L"Ctrl+O");
+        MpMenuItem *rec = popup_add(pv, MP_MENU_SUBMENU, 0, L"Recent Files & Drafts", NULL);
+        if (rec) rec->submenu_id = MP_SUB_RECENTS;
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_SAVE,       L"Save",               L"Ctrl+S");
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_SAVE_AS,    L"Save As\x2026",      L"Ctrl+Shift+S");
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_CLOSE,      L"Close Window (keep draft)", L"Ctrl+W");
+        popup_add(pv, MP_MENU_NORMAL, IDM_FILE_EXIT,       L"Exit",               NULL);
+    } else if (top_idx == 1) {
+        /* Edit */
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_UNDO,       L"Undo",               L"Ctrl+Z");
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_REDO,       L"Redo",               L"Ctrl+Y");
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_CUT,        L"Cut",                L"Ctrl+X");
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_COPY,       L"Copy",               L"Ctrl+C");
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_PASTE,      L"Paste",              L"Ctrl+V");
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_SELECT_ALL, L"Select All",         L"Ctrl+A");
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_FIND,       L"Find\x2026",         L"Ctrl+F");
+        popup_add(pv, MP_MENU_NORMAL, IDM_EDIT_REPLACE,    L"Replace\x2026",      L"Ctrl+H");
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_CALC_SEND,    L"Send Selection to Calculator",  L"Alt+Shift+\x2192");
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_CALC_INSERT,  L"Insert Calculator Result",      L"Alt+Shift+\x2190");
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_EVAL_INLINE,  L"Evaluate Selection Inline",     L"Ctrl+Alt+Shift+\x2192");
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_SHEET_SEND,   L"Send Selection to Spreadsheet", L"Ctrl+Alt+\x2192");
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_SHEET_INSERT, L"Insert Spreadsheet Cell",       L"Ctrl+Alt+\x2190");
+    } else if (top_idx == 2) {
+        /* View */
+        popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_TOGGLE_MODE, L"Formatted / Raw", L"Ctrl+Tab");
+        MpMenuItem *wrap = popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_WORD_WRAP, L"Word Wrap", NULL);
+        if (wrap) wrap->checked = w->editor ? mp_editor_word_wrap(w->editor) : true;
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_CALC_TOGGLE,
+                  w->calc_open ? L"Hide Calculator" : L"Show Calculator",
+                  w->calc_open ? L"Alt+Shift+\x2193" : L"Alt+Shift+\x2191");
+        popup_add(pv, MP_MENU_NORMAL, IDM_TOOLS_SHEET_TOGGLE,
+                  w->sheet_open ? L"Hide Spreadsheet" : L"Show Spreadsheet",
+                  w->sheet_open ? L"Ctrl+Alt+\x2193" : L"Ctrl+Alt+\x2191");
+        popup_add_sep(pv);
+        MpMenuItem *app = popup_add(pv, MP_MENU_SUBMENU, 0, L"Appearance", NULL);
+        if (app) app->submenu_id = MP_SUB_APPEARANCE;
+        popup_add_sep(pv);
+        popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_ZOOM_RESET, L"Reset Zoom (100%)", L"Ctrl+0");
+        popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_ZOOM_IN,    L"Zoom In",           L"Ctrl+=");
+        popup_add(pv, MP_MENU_NORMAL, IDM_VIEW_ZOOM_OUT,   L"Zoom Out",          L"Ctrl+-");
+    } else {
+        /* Help */
+        popup_add(pv, MP_MENU_NORMAL, IDM_HELP_SHORTCUTS, L"Keyboard Shortcuts", L"F1");
+        popup_add(pv, MP_MENU_NORMAL, IDM_HELP_ABOUT,     L"About Markpad",      NULL);
+    }
+}
+
+static void popup_build_submenu(MpWindow *w, MpSubmenuId sub_id, MpPopupView *pv) {
+    if (sub_id == MP_SUB_RECENTS) {
+        popup_reset(pv, w, true, 260);
+        popup_build_recents(w, pv);
+    } else {
+        popup_reset(pv, w, true, 160);
+        popup_build_appearance(pv);
+    }
+}
+
+static void popup_compute_geometry(MpPopupView *pv) {
+    MpWindow *w = pv->owner;
+    UINT dpi = w->dpi;
+    int pad_y     = mp_os_scale(4, dpi);
+    int row_h     = mp_os_scale(28, dpi);
+    int sep_h     = mp_os_scale(9, dpi);
+    int gutter_l  = mp_os_scale(26, dpi);
+    int pad_r     = mp_os_scale(14, dpi);
+    int col_gap   = mp_os_scale(24, dpi);
+    int arrow_w   = mp_os_scale(14, dpi);
+
+    int max_lbl   = 0;
+    int max_right = 0;
+    pv->has_submenu = false;
+
+    HDC hdc = GetDC(w->hwnd);
+    if (hdc) {
+        HGDIOBJ orig_f = SelectObject(hdc, w->fonts.ui_bar);
+        for (int i = 0; i < pv->item_count; i++) {
+            const MpMenuItem *it = &pv->items[i];
+            if (it->kind == MP_MENU_SEPARATOR) continue;
+            if (it->kind == MP_MENU_SUBMENU) pv->has_submenu = true;
+
+            SIZE sz_l = { 0, 0 };
+            SelectObject(hdc, it->is_italic ? w->fonts.ui_bar_italic : w->fonts.ui_bar);
+            GetTextExtentPoint32W(hdc, it->label, (int)wcslen(it->label), &sz_l);
+            if (sz_l.cx > max_lbl) max_lbl = sz_l.cx;
+
+            if (it->kind == MP_MENU_RECENT && it->date_text[0]) {
+                SIZE sz_d = { 0, 0 };
+                SelectObject(hdc, w->fonts.ui_tiny);
+                GetTextExtentPoint32W(hdc, it->date_text, (int)wcslen(it->date_text), &sz_d);
+                if (sz_d.cx > max_right) max_right = sz_d.cx;
+            } else if (it->shortcut[0]) {
+                SIZE sz_s = { 0, 0 };
+                SelectObject(hdc, w->fonts.ui_small);
+                GetTextExtentPoint32W(hdc, it->shortcut, (int)wcslen(it->shortcut), &sz_s);
+                if (sz_s.cx > max_right) max_right = sz_s.cx;
+            }
+        }
+        SelectObject(hdc, orig_f);
+        ReleaseDC(w->hwnd, hdc);
+    }
+
+    int right_total = max_right;
+    if (pv->has_submenu && arrow_w > right_total) right_total = arrow_w;
+    pv->right_col_w = right_total;
+
+    int total_w = gutter_l + max_lbl + (right_total > 0 ? (col_gap + right_total) : 0) + pad_r;
+    int min_w = mp_os_scale(pv->min_w96 > 0 ? pv->min_w96 : 160, dpi);
+    int max_w = mp_os_scale(440, dpi);
+    if (total_w < min_w) total_w = min_w;
+    if (total_w > max_w) total_w = max_w;
+
+    int y = pad_y + 1;
+    for (int i = 0; i < pv->item_count; i++) {
+        int h = (pv->items[i].kind == MP_MENU_SEPARATOR) ? sep_h : row_h;
+        SetRect(&pv->item_rects[i], 1, y, total_w - 1, y + h);
+        y += h;
+    }
+    pv->width  = total_w;
+    pv->height = y + pad_y + 1;
+}
+
+static int popup_hit_test(const MpPopupView *pv, POINT pt_client) {
+    if (!pv) return -1;
+    for (int i = 0; i < pv->item_count; i++) {
+        if (PtInRect(&pv->item_rects[i], pt_client)) return i;
+    }
+    return -1;
+}
+
+static bool popup_item_selectable(const MpMenuItem *it) {
+    return it && it->kind != MP_MENU_SEPARATOR && !it->disabled;
+}
+
+static int popup_next_selectable(const MpPopupView *pv, int start, int dir) {
+    if (!pv || pv->item_count <= 0) return -1;
+    int idx = start;
+    for (int step = 0; step < pv->item_count; step++) {
+        if (idx < 0) idx = (dir > 0) ? 0 : (pv->item_count - 1);
+        else idx = (idx + dir + pv->item_count) % pv->item_count;
+        if (popup_item_selectable(&pv->items[idx])) return idx;
+    }
+    return -1;
+}
+
+static void popup_paint(MpPopupView *pv) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(pv->hwnd, &ps);
+    RECT rc;
+    GetClientRect(pv->hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        EndPaint(pv->hwnd, &ps);
+        return;
+    }
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    MpWindow *win = pv->owner;
+    UINT dpi = win->dpi;
+    int inset_x  = mp_os_scale(4, dpi);
+    int gutter_l = mp_os_scale(26, dpi);
+    int pad_r    = mp_os_scale(14, dpi);
+    int min_gap  = mp_os_scale(20, dpi);
+    int rad      = mp_os_scale(4, dpi);
+    int stroke   = (dpi >= 136) ? 2 : 1;
+
+    mp_fill_rect(mem, &rc, g_app.pal.panel);
+    mp_draw_rect_border(mem, &rc, g_app.pal.line_strong);
+    SetBkMode(mem, TRANSPARENT);
+
+    COLORREF date_col = blend_color(g_app.pal.muted, g_app.pal.panel, 70);
+    COLORREF dis_col  = blend_color(g_app.pal.muted, g_app.pal.panel, 55);
+
+    for (int i = 0; i < pv->item_count; i++) {
+        const MpMenuItem *it = &pv->items[i];
+        const RECT *rr = &pv->item_rects[i];
+
+        if (it->kind == MP_MENU_SEPARATOR) {
+            int sy = (rr->top + rr->bottom) / 2;
+            RECT sr = { mp_os_scale(10, dpi), sy, w - mp_os_scale(10, dpi), sy + 1 };
+            mp_fill_rect(mem, &sr, g_app.pal.line);
+            continue;
+        }
+
+        bool active = (!it->disabled) && (i == pv->hover_idx || i == pv->open_sub_idx);
+        if (active) {
+            RECT pill = { rr->left + inset_x, rr->top + 1, rr->right - inset_x, rr->bottom - 1 };
+            mp_draw_round_rect(mem, &pill, rad, g_app.pal.hover, g_app.pal.hover);
+        }
+
+        /* Left gutter: checkmark, radio bullet, or subtle dirty draft dot */
+        int gx = rr->left + mp_os_scale(14, dpi);
+        int gy = (rr->top + rr->bottom) / 2;
+        if (it->checked && !it->is_radio) {
+            HPEN cpen = CreatePen(PS_SOLID, stroke, g_app.pal.accent);
+            HGDIOBJ op = SelectObject(mem, cpen);
+            int d = mp_os_scale(3, dpi);
+            POINT chk[3] = {
+                { gx - d,             gy },
+                { gx - d / 3,         gy + d },
+                { gx + d + d / 2,     gy - d }
+            };
+            Polyline(mem, chk, 3);
+            SelectObject(mem, op);
+            DeleteObject(cpen);
+        } else if ((it->checked && it->is_radio) || it->is_dirty_dot) {
+            int dr = mp_os_scale(3, dpi);
+            if (dr < 2) dr = 2;
+            HBRUSH dbr = CreateSolidBrush(g_app.pal.accent);
+            HPEN dpen  = CreatePen(PS_SOLID, 1, g_app.pal.accent);
+            HGDIOBJ ob = SelectObject(mem, dbr);
+            HGDIOBJ op = SelectObject(mem, dpen);
+            Ellipse(mem, gx - dr, gy - dr, gx + dr + 1, gy + dr + 1);
+            SelectObject(mem, op);
+            SelectObject(mem, ob);
+            DeleteObject(dpen);
+            DeleteObject(dbr);
+        }
+
+        /* Right column (submenu triangle, recent date, or keyboard shortcut) */
+        int lbl_right = rr->right - pad_r;
+        if (it->kind == MP_MENU_SUBMENU) {
+            int ax = rr->right - mp_os_scale(13, dpi);
+            int ay = (rr->top + rr->bottom) / 2;
+            int ad = mp_os_scale(3, dpi);
+            if (ad < 3) ad = 3;
+            COLORREF acol = active ? g_app.pal.text : g_app.pal.muted;
+            HBRUSH abr = CreateSolidBrush(acol);
+            HPEN apen  = CreatePen(PS_SOLID, 1, acol);
+            HGDIOBJ ob = SelectObject(mem, abr);
+            HGDIOBJ op = SelectObject(mem, apen);
+            POINT tri[3] = {
+                { ax - ad / 2, ay - ad },
+                { ax + ad,     ay      },
+                { ax - ad / 2, ay + ad }
+            };
+            Polygon(mem, tri, 3);
+            SelectObject(mem, op);
+            SelectObject(mem, ob);
+            DeleteObject(apen);
+            DeleteObject(abr);
+            lbl_right = ax - ad - min_gap;
+        } else if (it->kind == MP_MENU_RECENT && it->date_text[0]) {
+            HGDIOBJ of = SelectObject(mem, win->fonts.ui_tiny);
+            SIZE szd = { 0, 0 };
+            GetTextExtentPoint32W(mem, it->date_text, (int)wcslen(it->date_text), &szd);
+            int dx_l = rr->right - pad_r - szd.cx - 2;
+            SetTextColor(mem, date_col);
+            RECT dr = { dx_l, rr->top, rr->right - pad_r, rr->bottom };
+            DrawTextW(mem, it->date_text, -1, &dr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, of);
+            lbl_right = dx_l - min_gap;
+        } else if (it->shortcut[0]) {
+            HGDIOBJ of = SelectObject(mem, win->fonts.ui_small);
+            SIZE szs = { 0, 0 };
+            GetTextExtentPoint32W(mem, it->shortcut, (int)wcslen(it->shortcut), &szs);
+            int sx_l = rr->right - pad_r - szs.cx - 2;
+            SetTextColor(mem, it->disabled ? dis_col : g_app.pal.muted);
+            RECT sr = { sx_l, rr->top, rr->right - pad_r, rr->bottom };
+            DrawTextW(mem, it->shortcut, -1, &sr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, of);
+            lbl_right = sx_l - min_gap;
+        }
+
+        /* Label text */
+        int lbl_left = rr->left + gutter_l;
+        if (lbl_right < lbl_left + mp_os_scale(24, dpi)) lbl_right = lbl_left + mp_os_scale(24, dpi);
+        HGDIOBJ of = SelectObject(mem, it->is_italic ? win->fonts.ui_bar_italic : win->fonts.ui_bar);
+        SetTextColor(mem, it->disabled ? dis_col : g_app.pal.text);
+        RECT lr = { lbl_left, rr->top, lbl_right, rr->bottom };
+        DrawTextW(mem, it->label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(mem, of);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(pv->hwnd, &ps);
+}
+
+static LRESULT CALLBACK popup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MpPopupView *pv = (MpPopupView *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_NCCREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+            return TRUE;
+        }
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            if (pv) popup_paint(pv);
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+                return TRUE;
+            }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void popup_destroy_window(MpPopupView *pv) {
+    if (pv && pv->hwnd) {
+        DestroyWindow(pv->hwnd);
+        pv->hwnd = NULL;
+    }
+}
+
+static bool popup_create_window(MpPopupView *pv, int x, int y, int anchor_top, int anchor_bottom,
+                                bool align_above, const RECT *parent_rc) {
+    popup_compute_geometry(pv);
+    POINT ref_pt = { x, y };
+    HMONITOR mon = MonitorFromPoint(ref_pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    RECT work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+
+    int px = x;
+    int py = y;
+    if (parent_rc) {
+        /* Child submenu: prefer right of parent, flip left if off-screen */
+        int overlap = mp_os_scale(2, pv->owner->dpi);
+        px = parent_rc->right - overlap;
+        if (px + pv->width > work.right) {
+            px = parent_rc->left - pv->width + overlap;
+        }
+    } else if (align_above) {
+        py = anchor_top - pv->height;
+        if (py < work.top) py = anchor_bottom;
+    } else {
+        if (py + pv->height > work.bottom && anchor_top - pv->height >= work.top) {
+            py = anchor_top - pv->height;
+        }
+    }
+
+    if (px + pv->width > work.right)  px = work.right - pv->width;
+    if (px < work.left)               px = work.left;
+    if (py + pv->height > work.bottom) py = work.bottom - pv->height;
+    if (py < work.top)                py = work.top;
+
+    pv->hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        MP_POPUP_CLASS, L"",
+        WS_POPUP | WS_CLIPSIBLINGS,
+        px, py, pv->width, pv->height,
+        pv->owner->hwnd, NULL, g_app.hinst, pv);
+    if (!pv->hwnd) return false;
+    ShowWindow(pv->hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(pv->hwnd);
+    return true;
+}
+
+static int mb_hit_test(const MpWindow *w, POINT pt);
+
+static void popup_open_child_sub(MpWindow *w, MpPopupView *root, MpPopupView *sub, int row_idx, bool select_first) {
+    if (!root || !sub || row_idx < 0 || row_idx >= root->item_count) return;
+    const MpMenuItem *it = &root->items[row_idx];
+    if (it->kind != MP_MENU_SUBMENU) return;
+    if (root->open_sub_idx == row_idx && sub->hwnd) {
+        if (select_first && sub->hover_idx < 0) {
+            sub->hover_idx = popup_next_selectable(sub, -1, 1);
+            InvalidateRect(sub->hwnd, NULL, FALSE);
+        }
+        return;
+    }
+
+    popup_destroy_window(sub);
+    popup_build_submenu(w, it->submenu_id, sub);
+    if (select_first) {
+        sub->hover_idx = popup_next_selectable(sub, -1, 1);
+    }
+
+    RECT rrc;
+    GetWindowRect(root->hwnd, &rrc);
+    int pad_y = mp_os_scale(4, w->dpi);
+    int sy = rrc.top + root->item_rects[row_idx].top - pad_y;
+    if (popup_create_window(sub, rrc.right, sy, sy, sy, false, &rrc)) {
+        root->open_sub_idx = row_idx;
+        InvalidateRect(root->hwnd, NULL, FALSE);
+    }
+}
+
+static void popup_close_child_sub(MpPopupView *root, MpPopupView *sub) {
+    if (sub && sub->hwnd) {
+        popup_destroy_window(sub);
+    }
+    if (root && root->open_sub_idx != -1) {
+        root->open_sub_idx = -1;
+        if (root->hwnd) InvalidateRect(root->hwnd, NULL, FALSE);
+    }
+}
+
+static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
+                                    int x, int y, int anchor_top, int anchor_bottom,
+                                    bool align_above, bool from_menubar, int top_idx,
+                                    bool select_first) {
+    if (!w || !w->hwnd || w->menu_active) return;
+    w->menu_active = true;
+
+    MpPopupView sub;
+    memset(&sub, 0, sizeof(sub));
+
+    if (from_menubar) {
+        w->mb_open_idx = top_idx;
+        if (w->hwnd_menubar) InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+    }
+    if (select_first) {
+        root->hover_idx = popup_next_selectable(root, -1, 1);
+    }
+
+    if (!popup_create_window(root, x, y, anchor_top, anchor_bottom, align_above, NULL)) {
+        w->mb_open_idx = -1;
+        w->menu_active = false;
+        if (w->hwnd_menubar) InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+        return;
+    }
+
+    WORD chosen_cmd = 0;
+    bool done = false;
+    bool sub_kbd_focus = false;
+    bool allow_release_select = (GetKeyState(VK_LBUTTON) < 0);
+
+    MSG msg;
+    while (!done && IsWindow(w->hwnd) && !g_app.quitting) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
+
+        if (GetActiveWindow() != w->hwnd) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            break;
+        }
+
+        if (msg.message == WM_CANCELMODE ||
+            (msg.message == WM_ACTIVATEAPP && msg.wParam == FALSE) ||
+            (msg.message == WM_ACTIVATE && msg.hwnd == w->hwnd && LOWORD(msg.wParam) == WA_INACTIVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            break;
+        }
+
+        if (msg.message == WM_MOUSEMOVE) {
+            POINT pt_scr;
+            GetCursorPos(&pt_scr);
+            RECT r_sub = { 0, 0, 0, 0 }, r_root = { 0, 0, 0, 0 }, r_mb = { 0, 0, 0, 0 };
+            if (sub.hwnd) GetWindowRect(sub.hwnd, &r_sub);
+            if (root->hwnd) GetWindowRect(root->hwnd, &r_root);
+            if (from_menubar && w->hwnd_menubar) GetWindowRect(w->hwnd_menubar, &r_mb);
+
+            if (sub.hwnd && PtInRect(&r_sub, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(sub.hwnd, &pt_c);
+                int hit = popup_hit_test(&sub, pt_c);
+                sub_kbd_focus = true;
+                if (hit != sub.hover_idx) {
+                    sub.hover_idx = hit;
+                    InvalidateRect(sub.hwnd, NULL, FALSE);
+                }
+                continue;
+            }
+            if (root->hwnd && PtInRect(&r_root, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(root->hwnd, &pt_c);
+                int hit = popup_hit_test(root, pt_c);
+                sub_kbd_focus = false;
+                if (hit != root->hover_idx) {
+                    root->hover_idx = hit;
+                    InvalidateRect(root->hwnd, NULL, FALSE);
+                }
+                if (hit >= 0 && root->items[hit].kind == MP_MENU_SUBMENU) {
+                    popup_open_child_sub(w, root, &sub, hit, false);
+                } else if (hit >= 0 && root->open_sub_idx != -1) {
+                    popup_close_child_sub(root, &sub);
+                }
+                continue;
+            }
+            if (from_menubar && w->hwnd_menubar && PtInRect(&r_mb, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(w->hwnd_menubar, &pt_c);
+                int mb_idx = mb_hit_test(w, pt_c);
+                if (mb_idx >= 0 && mb_idx != w->mb_open_idx) {
+                    popup_close_child_sub(root, &sub);
+                    popup_destroy_window(root);
+                    sub_kbd_focus = false;
+                    w->mb_open_idx = mb_idx;
+                    InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+                    popup_build_top_menu(w, mb_idx, root);
+                    POINT anchor = { w->mb_rects[mb_idx].left, w->mb_rects[mb_idx].bottom };
+                    ClientToScreen(w->hwnd_menubar, &anchor);
+                    if (!popup_create_window(root, anchor.x, anchor.y, anchor.y, anchor.y, false, NULL)) {
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            /* Outside popups: clear non-submenu hover cleanly */
+            if (sub.hwnd && sub.hover_idx != -1) {
+                sub.hover_idx = -1;
+                InvalidateRect(sub.hwnd, NULL, FALSE);
+            }
+            if (root->hwnd && root->hover_idx != -1 && root->hover_idx != root->open_sub_idx) {
+                root->hover_idx = -1;
+                InvalidateRect(root->hwnd, NULL, FALSE);
+            }
+            continue;
+        }
+
+        if (msg.message == WM_LBUTTONDOWN) {
+            POINT pt_scr;
+            GetCursorPos(&pt_scr);
+            RECT r_sub = { 0, 0, 0, 0 }, r_root = { 0, 0, 0, 0 }, r_mb = { 0, 0, 0, 0 };
+            if (sub.hwnd) GetWindowRect(sub.hwnd, &r_sub);
+            if (root->hwnd) GetWindowRect(root->hwnd, &r_root);
+            if (from_menubar && w->hwnd_menubar) GetWindowRect(w->hwnd_menubar, &r_mb);
+
+            if (sub.hwnd && PtInRect(&r_sub, pt_scr)) {
+                allow_release_select = true;
+                continue;
+            }
+            if (root->hwnd && PtInRect(&r_root, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(root->hwnd, &pt_c);
+                int hit = popup_hit_test(root, pt_c);
+                if (hit >= 0 && root->items[hit].kind == MP_MENU_SUBMENU) {
+                    popup_open_child_sub(w, root, &sub, hit, false);
+                    allow_release_select = false;
+                } else {
+                    allow_release_select = true;
+                }
+                continue;
+            }
+            if (from_menubar && w->hwnd_menubar && PtInRect(&r_mb, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(w->hwnd_menubar, &pt_c);
+                int mb_idx = mb_hit_test(w, pt_c);
+                if (mb_idx == w->mb_open_idx) {
+                    done = true;
+                } else if (mb_idx >= 0) {
+                    popup_close_child_sub(root, &sub);
+                    popup_destroy_window(root);
+                    sub_kbd_focus = false;
+                    w->mb_open_idx = mb_idx;
+                    InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+                    popup_build_top_menu(w, mb_idx, root);
+                    POINT anchor = { w->mb_rects[mb_idx].left, w->mb_rects[mb_idx].bottom };
+                    ClientToScreen(w->hwnd_menubar, &anchor);
+                    if (!popup_create_window(root, anchor.x, anchor.y, anchor.y, anchor.y, false, NULL)) {
+                        done = true;
+                    }
+                    allow_release_select = true;
+                } else {
+                    done = true;
+                }
+                continue;
+            }
+            done = true;
+            continue;
+        }
+
+        if (msg.message == WM_LBUTTONUP) {
+            if (!allow_release_select) continue;
+            allow_release_select = false;
+            POINT pt_scr;
+            GetCursorPos(&pt_scr);
+            RECT r_sub = { 0, 0, 0, 0 }, r_root = { 0, 0, 0, 0 };
+            if (sub.hwnd) GetWindowRect(sub.hwnd, &r_sub);
+            if (root->hwnd) GetWindowRect(root->hwnd, &r_root);
+
+            if (sub.hwnd && PtInRect(&r_sub, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(sub.hwnd, &pt_c);
+                int hit = popup_hit_test(&sub, pt_c);
+                if (hit >= 0 && popup_item_selectable(&sub.items[hit]) && sub.items[hit].cmd_id) {
+                    chosen_cmd = sub.items[hit].cmd_id;
+                    done = true;
+                }
+                continue;
+            }
+            if (root->hwnd && PtInRect(&r_root, pt_scr)) {
+                POINT pt_c = pt_scr;
+                ScreenToClient(root->hwnd, &pt_c);
+                int hit = popup_hit_test(root, pt_c);
+                if (hit >= 0 && popup_item_selectable(&root->items[hit])) {
+                    if (root->items[hit].kind == MP_MENU_SUBMENU) {
+                        popup_open_child_sub(w, root, &sub, hit, false);
+                    } else if (root->items[hit].cmd_id) {
+                        chosen_cmd = root->items[hit].cmd_id;
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+
+        if (msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN) {
+            done = true;
+            continue;
+        }
+        if (msg.message == WM_NCLBUTTONDOWN || msg.message == WM_NCRBUTTONDOWN) {
+            done = true;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        if (msg.message == WM_MOUSEWHEEL) {
+            continue;
+        }
+
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+            WPARAM vk = msg.wParam;
+            MpPopupView *active_pv = (sub.hwnd && sub_kbd_focus) ? &sub : root;
+            if (vk == VK_ESCAPE) {
+                if (sub.hwnd) {
+                    popup_close_child_sub(root, &sub);
+                    sub_kbd_focus = false;
+                } else {
+                    done = true;
+                }
+                continue;
+            }
+            if (vk == VK_MENU || vk == VK_F10) {
+                done = true;
+                continue;
+            }
+            if (vk == VK_DOWN || vk == VK_UP) {
+                int dir = (vk == VK_DOWN) ? 1 : -1;
+                int nxt = popup_next_selectable(active_pv, active_pv->hover_idx, dir);
+                if (nxt >= 0) {
+                    active_pv->hover_idx = nxt;
+                    InvalidateRect(active_pv->hwnd, NULL, FALSE);
+                }
+                continue;
+            }
+            if (vk == VK_RIGHT) {
+                if (active_pv == root && root->hover_idx >= 0 &&
+                    root->items[root->hover_idx].kind == MP_MENU_SUBMENU) {
+                    popup_open_child_sub(w, root, &sub, root->hover_idx, true);
+                    sub_kbd_focus = true;
+                } else if (from_menubar) {
+                    int next_top = (w->mb_open_idx + 1) % MP_MENUBAR_COUNT;
+                    popup_close_child_sub(root, &sub);
+                    popup_destroy_window(root);
+                    sub_kbd_focus = false;
+                    w->mb_open_idx = next_top;
+                    InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+                    popup_build_top_menu(w, next_top, root);
+                    root->hover_idx = popup_next_selectable(root, -1, 1);
+                    POINT anchor = { w->mb_rects[next_top].left, w->mb_rects[next_top].bottom };
+                    ClientToScreen(w->hwnd_menubar, &anchor);
+                    if (!popup_create_window(root, anchor.x, anchor.y, anchor.y, anchor.y, false, NULL)) {
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            if (vk == VK_LEFT) {
+                if (sub.hwnd) {
+                    popup_close_child_sub(root, &sub);
+                    sub_kbd_focus = false;
+                } else if (from_menubar) {
+                    int prev_top = (w->mb_open_idx + MP_MENUBAR_COUNT - 1) % MP_MENUBAR_COUNT;
+                    popup_destroy_window(root);
+                    w->mb_open_idx = prev_top;
+                    InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+                    popup_build_top_menu(w, prev_top, root);
+                    root->hover_idx = popup_next_selectable(root, -1, 1);
+                    POINT anchor = { w->mb_rects[prev_top].left, w->mb_rects[prev_top].bottom };
+                    ClientToScreen(w->hwnd_menubar, &anchor);
+                    if (!popup_create_window(root, anchor.x, anchor.y, anchor.y, anchor.y, false, NULL)) {
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            if (vk == VK_RETURN || vk == VK_SPACE) {
+                if (active_pv->hover_idx >= 0 && popup_item_selectable(&active_pv->items[active_pv->hover_idx])) {
+                    const MpMenuItem *it = &active_pv->items[active_pv->hover_idx];
+                    if (it->kind == MP_MENU_SUBMENU) {
+                        popup_open_child_sub(w, root, &sub, active_pv->hover_idx, true);
+                        sub_kbd_focus = true;
+                    } else if (it->cmd_id) {
+                        chosen_cmd = it->cmd_id;
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        if (msg.message == WM_CHAR || msg.message == WM_SYSCHAR || msg.message == WM_DEADCHAR) {
+            continue;
+        }
+
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    popup_destroy_window(&sub);
+    popup_destroy_window(root);
+    w->mb_open_idx = -1;
+    w->mb_hover = -1;
+    w->menu_active = false;
+    if (IsWindow(w->hwnd) && w->hwnd_menubar) {
+        InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+    }
+
+    if (chosen_cmd != 0 && IsWindow(w->hwnd) && !g_app.quitting) {
+        mp_window_handle_command(w, chosen_cmd);
+    }
+}
+
+static void mb_compute_layout(MpWindow *w, int height);
+
+static void mp_window_open_menubar_menu(MpWindow *w, int top_idx, bool from_keyboard) {
+    if (!w || !w->hwnd_menubar || top_idx < 0 || top_idx >= MP_MENUBAR_COUNT || w->menu_active) return;
+    if (IsRectEmpty(&w->mb_rects[top_idx])) {
+        RECT mrc;
+        GetClientRect(w->hwnd_menubar, &mrc);
+        mb_compute_layout(w, mrc.bottom - mrc.top > 0 ? (mrc.bottom - mrc.top) : mp_os_scale(24, w->dpi));
+    }
+    MpPopupView root;
+    popup_build_top_menu(w, top_idx, &root);
+    POINT pt = { w->mb_rects[top_idx].left, w->mb_rects[top_idx].bottom };
+    ClientToScreen(w->hwnd_menubar, &pt);
+    mp_popup_track_internal(w, &root, pt.x, pt.y, pt.y, pt.y, false, true, top_idx, from_keyboard);
+}
+
+static void mp_window_open_block_popup(MpWindow *w) {
+    if (!w || !w->hwnd_toolbar || w->menu_active) return;
+    MpPopupView root;
+    popup_reset(&root, w, false, 146);
+    MpMenuItem *it;
+    it = popup_add(&root, MP_MENU_NORMAL, IDM_FMT_PARAGRAPH, L"Paragraph", NULL);
+    if (it) it->checked = (w->status.active_heading == 0);
+    it = popup_add(&root, MP_MENU_NORMAL, IDM_FMT_H1, L"Heading 1", NULL);
+    if (it) it->checked = (w->status.active_heading == 1);
+    it = popup_add(&root, MP_MENU_NORMAL, IDM_FMT_H2, L"Heading 2", NULL);
+    if (it) it->checked = (w->status.active_heading == 2);
+    it = popup_add(&root, MP_MENU_NORMAL, IDM_FMT_H3, L"Heading 3", NULL);
+    if (it) it->checked = (w->status.active_heading == 3);
+
+    POINT pt = { w->tb_rects[TB_ITEM_BLOCK].left, w->tb_rects[TB_ITEM_BLOCK].bottom };
+    POINT pt_top = { w->tb_rects[TB_ITEM_BLOCK].left, w->tb_rects[TB_ITEM_BLOCK].top };
+    ClientToScreen(w->hwnd_toolbar, &pt);
+    ClientToScreen(w->hwnd_toolbar, &pt_top);
+    mp_popup_track_internal(w, &root, pt.x, pt.y, pt_top.y, pt.y, false, false, -1, false);
+}
+
+static void mp_window_open_theme_popup(MpWindow *w) {
+    if (!w || !w->hwnd_status || w->menu_active) return;
+    MpPopupView root;
+    popup_reset(&root, w, false, 162);
+    popup_build_appearance(&root);
+
+    POINT pt_top = { w->sb_rc_theme.left, w->sb_rc_theme.top };
+    POINT pt_bot = { w->sb_rc_theme.left, w->sb_rc_theme.bottom };
+    ClientToScreen(w->hwnd_status, &pt_top);
+    ClientToScreen(w->hwnd_status, &pt_bot);
+    mp_popup_track_internal(w, &root, pt_top.x, pt_top.y, pt_top.y, pt_bot.y, true, false, -1, false);
+}
+
+/* Custom Dark/Light Client-Area Menu Bar (MP_MENUBAR_CLASS) */
+static const wchar_t *const MB_LABELS[MP_MENUBAR_COUNT] = {
+    L"File", L"Edit", L"View", L"Help"
+};
+
+static void mb_compute_layout(MpWindow *w, int height) {
+    UINT dpi = w->dpi;
+    int x = mp_os_scale(4, dpi);
+    int pad_x = mp_os_scale(9, dpi);
+    int inset_y = mp_os_scale(2, dpi);
+    int item_h = height - 1 - inset_y * 2;
+    if (item_h < 10) item_h = height - 1;
+
+    HDC hdc = w->hwnd_menubar ? GetDC(w->hwnd_menubar) : NULL;
+    HGDIOBJ old_f = hdc ? SelectObject(hdc, w->fonts.ui_bar) : NULL;
+
+    for (int i = 0; i < MP_MENUBAR_COUNT; i++) {
+        SIZE sz = { mp_os_scale(28, dpi), 0 };
+        if (hdc) {
+            GetTextExtentPoint32W(hdc, MB_LABELS[i], (int)wcslen(MB_LABELS[i]), &sz);
+        }
+        int iw = sz.cx + pad_x * 2;
+        SetRect(&w->mb_rects[i], x, inset_y, x + iw, inset_y + item_h);
+        x += iw + mp_os_scale(2, dpi);
+    }
+
+    if (hdc) {
+        SelectObject(hdc, old_f);
+        ReleaseDC(w->hwnd_menubar, hdc);
+    }
+}
+
+static int mb_hit_test(const MpWindow *w, POINT pt) {
+    if (!w) return -1;
+    for (int i = 0; i < MP_MENUBAR_COUNT; i++) {
+        if (PtInRect(&w->mb_rects[i], pt)) return i;
+    }
+    return -1;
+}
+
+static void mb_paint(MpWindow *w) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(w->hwnd_menubar, &ps);
+    RECT rc;
+    GetClientRect(w->hwnd_menubar, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) {
+        EndPaint(w->hwnd_menubar, &ps);
+        return;
+    }
+
+    mb_compute_layout(w, height);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    COLORREF bg_col = g_app.pal.is_dark ? g_app.pal.chrome : RGB(0xFF, 0xFF, 0xFF);
+    mp_fill_rect(mem, &rc, bg_col);
+    RECT bot = { 0, height - 1, width, height };
+    mp_fill_rect(mem, &bot, g_app.pal.line);
+
+    UINT dpi = w->dpi;
+    int rad = mp_os_scale(4, dpi);
+    SetBkMode(mem, TRANSPARENT);
+    HGDIOBJ of = SelectObject(mem, w->fonts.ui_bar);
+
+    for (int i = 0; i < MP_MENUBAR_COUNT; i++) {
+        const RECT *ir = &w->mb_rects[i];
+        bool open  = (w->mb_open_idx == i);
+        bool hover = (w->mb_hover == i);
+        if (open || hover) {
+            mp_draw_round_rect(mem, ir, rad, g_app.pal.hover, g_app.pal.hover);
+        }
+        SetTextColor(mem, g_app.pal.text);
+        RECT tr = *ir;
+        DrawTextW(mem, MB_LABELS[i], -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    SelectObject(mem, of);
+    BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(w->hwnd_menubar, &ps);
+}
+
+static LRESULT CALLBACK menubar_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MpWindow *w = (MpWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_SIZE:
+            if (w) {
+                RECT mrc;
+                GetClientRect(hwnd, &mrc);
+                if (mrc.bottom - mrc.top > 0) mb_compute_layout(w, mrc.bottom - mrc.top);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            if (w) mb_paint(w);
+            return 0;
+        case WM_MOUSEMOVE: {
+            if (!w) break;
+            if (!w->mb_tracking) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                w->mb_tracking = true;
+            }
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            int hit = mb_hit_test(w, pt);
+            if (hit != w->mb_hover) {
+                w->mb_hover = hit;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (w) {
+                w->mb_tracking = false;
+                if (w->mb_hover != -1) {
+                    w->mb_hover = -1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            if (!w) break;
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            int hit = mb_hit_test(w, pt);
+            if (hit >= 0) {
+                mp_window_open_menubar_menu(w, hit, false);
+            }
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (w && LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+                return TRUE;
+            }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 /* ============================================================================
@@ -1452,12 +2694,12 @@ static int tb_measure_mode_width(const MpWindow *w, bool show_hint, bool compact
     const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
 
     SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
-    HGDIOBJ of = SelectObject(hdc, w->fonts.ui_bold);
+    HGDIOBJ of = SelectObject(hdc, w->fonts.ui_bar_bold);
     GetTextExtentPoint32W(hdc, icon, (int)wcslen(icon), &s_icon);
-    SelectObject(hdc, w->fonts.sheet_cell);
+    SelectObject(hdc, w->fonts.ui_bar);
     GetTextExtentPoint32W(hdc, lbl, (int)wcslen(lbl), &s_lbl);
     if (show_hint) {
-        SelectObject(hdc, w->fonts.ui_small);
+        SelectObject(hdc, w->fonts.ui_tiny);
         GetTextExtentPoint32W(hdc, L"Ctrl+Tab", 8, &s_key);
     }
     SelectObject(hdc, of);
@@ -1618,33 +2860,38 @@ static void tb_draw_vector_icon(HDC hdc, const RECT *r, int id, COLORREF color,
         MoveToEx(hdc, mp_ib_x(&ib, 11.5), mp_ib_y(&ib, 17.0), NULL);
         LineTo(hdc, mp_ib_x(&ib, 21.0) + 1, mp_ib_y(&ib, 17.0));
     } else if (id == TB_ITEM_TASK) {
-        int rr = mp_os_scale(3, dpi) * 2;
-        RoundRect(hdc, mp_ib_x(&ib, 3.5), mp_ib_y(&ib, 3.5),
-                  mp_ib_x(&ib, 20.5) + 1, mp_ib_y(&ib, 20.5) + 1, rr, rr);
+        /* Crisp sharp-cornered square checkbox + clean checkmark matching Electron 01 */
+        int x0 = mp_ib_x(&ib, 4.0), y0 = mp_ib_y(&ib, 4.0);
+        int x1 = mp_ib_x(&ib, 20.0) + 1, y1 = mp_ib_y(&ib, 20.0) + 1;
+        Rectangle(hdc, x0, y0, x1, y1);
         POINT chk[3] = {
-            { mp_ib_x(&ib, 7.5),  mp_ib_y(&ib, 12.2) },
-            { mp_ib_x(&ib, 10.6), mp_ib_y(&ib, 15.6) },
-            { mp_ib_x(&ib, 16.8), mp_ib_y(&ib, 8.6)  }
+            { mp_ib_x(&ib, 7.6),  mp_ib_y(&ib, 12.2) },
+            { mp_ib_x(&ib, 10.6), mp_ib_y(&ib, 15.4) },
+            { mp_ib_x(&ib, 16.6), mp_ib_y(&ib, 8.6)  }
         };
         Polyline(hdc, chk, 3);
     } else if (id == TB_ITEM_QUOTE) {
+        /* Crisp light closing double-quote glyphs matching Electron ❞ */
         HBRUSH qbr = CreateSolidBrush(color);
         HGDIOBJ prev_b = SelectObject(hdc, qbr);
-        static const double QX[2] = { 5.2, 13.4 };
+        HPEN qpen = CreatePen(PS_SOLID, 1, color);
+        HGDIOBJ prev_p = SelectObject(hdc, qpen);
+        static const double QX[2] = { 6.2, 13.6 };
         for (int k = 0; k < 2; k++) {
             double qx = QX[k];
-            Ellipse(hdc, mp_ib_x(&ib, qx), mp_ib_y(&ib, 6.2),
-                    mp_ib_x(&ib, qx + 5.2), mp_ib_y(&ib, 11.6));
-            POINT tail[5] = {
-                { mp_ib_x(&ib, qx + 4.8), mp_ib_y(&ib, 9.2)  },
-                { mp_ib_x(&ib, qx + 4.8), mp_ib_y(&ib, 12.8) },
-                { mp_ib_x(&ib, qx + 1.8), mp_ib_y(&ib, 17.4) },
-                { mp_ib_x(&ib, qx + 0.4), mp_ib_y(&ib, 16.4) },
-                { mp_ib_x(&ib, qx + 2.6), mp_ib_y(&ib, 11.6) }
+            Ellipse(hdc, mp_ib_x(&ib, qx), mp_ib_y(&ib, 7.2),
+                    mp_ib_x(&ib, qx + 3.8), mp_ib_y(&ib, 11.2));
+            POINT tail[4] = {
+                { mp_ib_x(&ib, qx + 3.4), mp_ib_y(&ib, 10.0) },
+                { mp_ib_x(&ib, qx + 3.2), mp_ib_y(&ib, 13.4) },
+                { mp_ib_x(&ib, qx + 1.0), mp_ib_y(&ib, 16.6) },
+                { mp_ib_x(&ib, qx + 0.4), mp_ib_y(&ib, 15.8) }
             };
-            Polygon(hdc, tail, 5);
+            Polyline(hdc, tail, 4);
         }
+        SelectObject(hdc, prev_p);
         SelectObject(hdc, prev_b);
+        DeleteObject(qpen);
         DeleteObject(qbr);
     } else if (id == TB_ITEM_UNLINK) {
         /* Lower-left broken chain half */
@@ -1699,31 +2946,34 @@ static void tb_draw_vector_icon(HDC hdc, const RECT *r, int id, COLORREF color,
         MoveToEx(hdc, mp_ib_x(&ib, 9.0), mp_ib_y(&ib, 15.0), NULL);
         LineTo(hdc, mp_ib_x(&ib, 15.0) + 1, mp_ib_y(&ib, 9.0) - 1);
     } else if (id == TB_ITEM_TABLE) {
-        int x0 = mp_ib_x(&ib, 3.0), x1 = mp_ib_x(&ib, 9.0), x2 = mp_ib_x(&ib, 15.0), x3 = mp_ib_x(&ib, 21.0);
-        int y0 = mp_ib_y(&ib, 3.0), y1 = mp_ib_y(&ib, 9.0), y2 = mp_ib_y(&ib, 15.0), y3 = mp_ib_y(&ib, 21.0);
+        int x0 = mp_ib_x(&ib, 3.5), x1 = mp_ib_x(&ib, 9.2), x2 = mp_ib_x(&ib, 14.8), x3 = mp_ib_x(&ib, 20.5);
+        int y0 = mp_ib_y(&ib, 3.5), y1 = mp_ib_y(&ib, 9.2), y2 = mp_ib_y(&ib, 14.8), y3 = mp_ib_y(&ib, 20.5);
 
-        /* Distinct light/white header row */
-        COLORREF hdr_fill = g_app.pal.is_dark ? RGB(0xDC, 0xE2, 0xDC) : RGB(0xFF, 0xFF, 0xFF);
+        /* Crisp light header row matching Electron 01 */
+        COLORREF hdr_fill = g_app.pal.is_dark ? RGB(0xD8, 0xDF, 0xDE) : RGB(0xFF, 0xFF, 0xFF);
         if (disabled) hdr_fill = blend_color(hdr_fill, g_app.pal.chrome, 40);
         RECT hrc = { x0, y0, x3, y1 };
         mp_fill_rect(hdc, &hrc, hdr_fill);
 
-        /* Header inner column dividers (#6b7575) */
+        /* Crisp 1px header inner column dividers (#6b7575) */
         COLORREF hdr_div = RGB(0x6B, 0x75, 0x75);
         if (disabled) hdr_div = blend_color(hdr_div, g_app.pal.chrome, 40);
-        HPEN hpen = CreatePen(PS_SOLID, stroke, hdr_div);
+        HPEN hpen = CreatePen(PS_SOLID, 1, hdr_div);
         SelectObject(hdc, hpen);
         MoveToEx(hdc, x1, y0, NULL); LineTo(hdc, x1, y1);
         MoveToEx(hdc, x2, y0, NULL); LineTo(hdc, x2, y1);
-        SelectObject(hdc, pen);
-        DeleteObject(hpen);
 
-        /* Body grid lines & outer 3x3 frame */
+        /* Crisp 1px body grid lines & outer 3x3 frame */
+        HPEN tpen = CreatePen(PS_SOLID, 1, color);
+        SelectObject(hdc, tpen);
         MoveToEx(hdc, x1, y1, NULL); LineTo(hdc, x1, y3);
         MoveToEx(hdc, x2, y1, NULL); LineTo(hdc, x2, y3);
         MoveToEx(hdc, x0, y1, NULL); LineTo(hdc, x3, y1);
         MoveToEx(hdc, x0, y2, NULL); LineTo(hdc, x3, y2);
         Rectangle(hdc, x0, y0, x3 + 1, y3 + 1);
+        SelectObject(hdc, pen);
+        DeleteObject(tpen);
+        DeleteObject(hpen);
     } else if (id == TB_ITEM_HR) {
         int bar_w = mp_os_scale(12, dpi);
         int bar_h = (dpi >= 136) ? mp_os_scale(2, dpi) : 2;
@@ -1758,6 +3008,7 @@ static void tb_paint(MpWindow *w) {
     }
 
     tb_compute_layout(w, width, height);
+    tt_sync_toolbar(w);
 
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
@@ -1821,7 +3072,7 @@ static void tb_paint(MpWindow *w) {
             /* Borderless selector: full text left-aligned + crisp vector chevron ⌄ on right */
             int pad_l = mp_os_scale(compact ? 4 : 9, dpi);
             int chev_space = mp_os_scale(compact ? 14 : 18, dpi);
-            HFONT hf = compact ? w->fonts.ui_small : w->fonts.sheet_cell;
+            HFONT hf = w->fonts.ui_bar;
             HGDIOBJ of = SelectObject(mem, hf);
             SetTextColor(mem, txt);
             RECT tr = { r->left + pad_l, r->top, r->right - chev_space, r->bottom };
@@ -1887,12 +3138,12 @@ static void tb_paint(MpWindow *w) {
         const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
 
         SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
-        HGDIOBJ of = SelectObject(mem, w->fonts.ui_bold);
+        HGDIOBJ of = SelectObject(mem, w->fonts.ui_bar_bold);
         GetTextExtentPoint32W(mem, icon, (int)wcslen(icon), &s_icon);
-        SelectObject(mem, w->fonts.sheet_cell);
+        SelectObject(mem, w->fonts.ui_bar);
         GetTextExtentPoint32W(mem, lbl, (int)wcslen(lbl), &s_lbl);
         if (show_hint) {
-            SelectObject(mem, w->fonts.ui_small);
+            SelectObject(mem, w->fonts.ui_tiny);
             GetTextExtentPoint32W(mem, L"Ctrl+Tab", 8, &s_key);
         }
 
@@ -1903,13 +3154,13 @@ static void tb_paint(MpWindow *w) {
         int cx = r->left + ((r->right - r->left) - content_w) / 2;
         if (cx < r->left + mp_os_scale(6, dpi)) cx = r->left + mp_os_scale(6, dpi);
 
-        SelectObject(mem, w->fonts.ui_bold);
+        SelectObject(mem, w->fonts.ui_bar_bold);
         SetTextColor(mem, g_app.pal.accent);
         RECT ir = { cx, r->top, cx + s_icon.cx + 2, r->bottom };
         DrawTextW(mem, icon, -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         cx += s_icon.cx + gap;
 
-        SelectObject(mem, w->fonts.sheet_cell);
+        SelectObject(mem, w->fonts.ui_bar);
         SetTextColor(mem, g_app.pal.text);
         RECT lr = { cx, r->top, cx + s_lbl.cx + 2, r->bottom };
         DrawTextW(mem, lbl, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1923,7 +3174,7 @@ static void tb_paint(MpWindow *w) {
             mp_fill_rect(mem, &mdiv, g_app.pal.line);
             cx += 1 + div_pad_r;
 
-            SelectObject(mem, w->fonts.ui_small);
+            SelectObject(mem, w->fonts.ui_tiny);
             SetTextColor(mem, g_app.pal.muted);
             RECT kr = { cx, r->top, r->right - mp_os_scale(4, dpi), r->bottom };
             DrawTextW(mem, L"Ctrl+Tab", -1, &kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1947,18 +3198,9 @@ static void tb_activate(MpWindow *w, int id) {
     if (mp_editor_mode(w->editor) == MP_MODE_RAW) return;
 
     switch (id) {
-        case TB_ITEM_BLOCK: {
-            HMENU pop = CreatePopupMenu();
-            AppendMenuW(pop, MF_STRING | (w->status.active_heading == 0 ? MF_CHECKED : 0), IDM_FMT_PARAGRAPH, L"Paragraph");
-            AppendMenuW(pop, MF_STRING | (w->status.active_heading == 1 ? MF_CHECKED : 0), IDM_FMT_H1, L"Heading 1");
-            AppendMenuW(pop, MF_STRING | (w->status.active_heading == 2 ? MF_CHECKED : 0), IDM_FMT_H2, L"Heading 2");
-            AppendMenuW(pop, MF_STRING | (w->status.active_heading == 3 ? MF_CHECKED : 0), IDM_FMT_H3, L"Heading 3");
-            POINT pt = { w->tb_rects[TB_ITEM_BLOCK].left, w->tb_rects[TB_ITEM_BLOCK].bottom };
-            ClientToScreen(w->hwnd_toolbar, &pt);
-            TrackPopupMenu(pop, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, w->hwnd, NULL);
-            DestroyMenu(pop);
+        case TB_ITEM_BLOCK:
+            mp_window_open_block_popup(w);
             break;
-        }
         case TB_ITEM_BOLD:      mp_editor_format(w->editor, MP_FMT_BOLD); break;
         case TB_ITEM_ITALIC:    mp_editor_format(w->editor, MP_FMT_ITALIC); break;
         case TB_ITEM_UNDERLINE: mp_editor_format(w->editor, MP_FMT_UNDERLINE); break;
@@ -2041,6 +3283,15 @@ static LRESULT CALLBACK toolbar_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             return 0;
         }
+        case WM_NOTIFY: {
+            if (w && lParam && ((const NMHDR *)lParam)->code == TTN_GETDISPINFOW) {
+                NMTTDISPINFOW *di = (NMTTDISPINFOW *)lParam;
+                int idx = (int)di->hdr.idFrom - 100;
+                di->lpszText = (LPWSTR)tt_toolbar_text(w, idx);
+                return 0;
+            }
+            break;
+        }
         case WM_SETCURSOR: {
             if (w && LOWORD(lParam) == HTCLIENT) {
                 POINT pt;
@@ -2068,7 +3319,7 @@ static StatusHit sb_hit_test(const MpWindow *w, POINT pt) {
     return SB_HIT_NONE;
 }
 
-static void sb_draw_theme_icon(HDC hdc, int cx, int cy, bool is_light, COLORREF color, UINT dpi) {
+static void sb_draw_theme_icon(HDC hdc, int cx, int cy, COLORREF color, UINT dpi) {
     int r = mp_os_scale(4, dpi);
     if (r < 3) r = 3;
     int stroke = mp_icon_stroke(dpi);
@@ -2076,24 +3327,13 @@ static void sb_draw_theme_icon(HDC hdc, int cx, int cy, bool is_light, COLORREF 
     HGDIOBJ old_pen = SelectObject(hdc, pen);
     HGDIOBJ old_br  = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 
-    if (is_light) {
-        /* Crisp sun ☀ icon */
-        int cr = (r > 3) ? (r - 1) : 2;
-        Ellipse(hdc, cx - cr, cy - cr, cx + cr + 1, cy + cr + 1);
-        int ray = r + mp_os_scale(1, dpi);
-        MoveToEx(hdc, cx, cy - ray, NULL); LineTo(hdc, cx, cy - cr);
-        MoveToEx(hdc, cx, cy + cr + 1, NULL); LineTo(hdc, cx, cy + ray + 1);
-        MoveToEx(hdc, cx - ray, cy, NULL); LineTo(hdc, cx - cr, cy);
-        MoveToEx(hdc, cx + cr + 1, cy, NULL); LineTo(hdc, cx + ray + 1, cy);
-    } else {
-        /* Crisp half-circle ◐ icon */
-        HBRUSH br = CreateSolidBrush(color);
-        Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-        HGDIOBJ pb = SelectObject(hdc, br);
-        Pie(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx, cy - r, cx, cy + r + 1);
-        SelectObject(hdc, pb);
-        DeleteObject(br);
-    }
+    /* Always draw sleek small half-circle ◐ matching Electron src/main.js */
+    HBRUSH br = CreateSolidBrush(color);
+    Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    HGDIOBJ pb = SelectObject(hdc, br);
+    Pie(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx, cy - r, cx, cy + r + 1);
+    SelectObject(hdc, pb);
+    DeleteObject(br);
 
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
@@ -2131,7 +3371,8 @@ static void sb_paint(MpWindow *w) {
     int rad      = mp_os_scale(4, dpi);
 
     SetBkMode(mem, TRANSPARENT);
-    HGDIOBJ of = SelectObject(mem, w->fonts.ui_small);
+    /* Right interactive buttons ALL use ui_tiny (10dp = exact 10px Electron match) */
+    HGDIOBJ of = SelectObject(mem, w->fonts.ui_tiny);
 
     /* Right-to-left interactive buttons: [Theme (borderless)] [Zoom (1px line)] [Wrap (pill)] */
     int rx = width - pad_x;
@@ -2164,6 +3405,8 @@ static void sb_paint(MpWindow *w) {
     SetRect(&w->sb_rc_wrap, rx - wrap_w, pill_y, rx, pill_y + pill_h);
     rx -= wrap_w + btn_gap;
 
+    tt_sync_statusbar(w);
+
     /* Draw Wrap pill button */
     {
         bool hov = (w->sb_hover == SB_HIT_WRAP);
@@ -2188,7 +3431,7 @@ static void sb_paint(MpWindow *w) {
         DrawTextW(mem, zoom_lbl, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    /* Draw Theme button (borderless hover button with vector ◐ / ☀ icon) */
+    /* Draw Theme button (borderless hover button with sleek half-circle ◐ icon) */
     {
         bool hov = (w->sb_hover == SB_HIT_THEME);
         COLORREF txt = hov ? g_app.pal.text : g_app.pal.muted;
@@ -2197,21 +3440,21 @@ static void sb_paint(MpWindow *w) {
         }
         int icx = w->sb_rc_theme.left + mp_os_scale(6, dpi) + mp_os_scale(4, dpi);
         int icy = (w->sb_rc_theme.top + w->sb_rc_theme.bottom) / 2;
-        sb_draw_theme_icon(mem, icx, icy, g_app.theme_pref == MP_THEME_LIGHT, txt, dpi);
+        sb_draw_theme_icon(mem, icx, icy, txt, dpi);
         SetTextColor(mem, txt);
         RECT tr = { w->sb_rc_theme.left + icon_slot + mp_os_scale(5, dpi), w->sb_rc_theme.top,
                     w->sb_rc_theme.right - mp_os_scale(5, dpi), w->sb_rc_theme.bottom };
         DrawTextW(mem, theme_lbl, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    /* Left side (NO | separators): bold filename, gap 10dp, muted state, gap 10dp, muted Size */
+    /* Left side (NO | separators): normal-weight filename, gap 10dp, tiny muted state, gap 10dp, tiny muted Size */
     int lx = pad_x;
     int left_cap = rx - mp_os_scale(10, dpi);
 
-    /* 1. Filename in ui_small_bold + pal.text */
+    /* 1. Filename in ui_small (FW_NORMAL) + pal.text */
     wchar_t *wname = utf8_to_wide((w->doc_name && w->doc_name[0]) ? w->doc_name : "Untitled");
     if (wname && lx < left_cap) {
-        SelectObject(mem, w->fonts.ui_small_bold);
+        SelectObject(mem, w->fonts.ui_small);
         SIZE szn = { 0, 0 };
         GetTextExtentPoint32W(mem, wname, (int)wcslen(wname), &szn);
         int max_nw = (width * (narrow ? 12 : 18)) / 100;
@@ -2228,7 +3471,8 @@ static void sb_paint(MpWindow *w) {
         free(wname);
     }
 
-    SelectObject(mem, w->fonts.ui_small);
+    /* 2 & 3. State and File Size in ui_tiny (10dp) */
+    SelectObject(mem, w->fonts.ui_tiny);
 
     /* 2. Muted state: New note / Saved / Draft preserved / Changed on disk */
     const char *state_str = "New note";
@@ -2280,6 +3524,7 @@ static void sb_paint(MpWindow *w) {
 
     /* Right metrics separated by crisp 1px pal.line vertical dividers:
      * | Ln X, Col Y | N chars · M words · K lines | [Sel A chars · B words · C lines] */
+    SelectObject(mem, narrow ? w->fonts.ui_tiny : w->fonts.ui_small);
     char seg_caret[64];
     char seg_totals[128];
     char seg_sel[128];
@@ -2391,12 +3636,18 @@ static LRESULT CALLBACK status_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             } else if (hit == SB_HIT_ZOOM) {
                 mp_window_set_zoom(w, 100);
             } else if (hit == SB_HIT_THEME) {
-                MpThemePref next = MP_THEME_SYSTEM;
-                if (g_app.theme_pref == MP_THEME_SYSTEM) next = MP_THEME_LIGHT;
-                else if (g_app.theme_pref == MP_THEME_LIGHT) next = MP_THEME_DARK;
-                mp_app_set_theme(next);
+                mp_window_open_theme_popup(w);
             }
             return 0;
+        }
+        case WM_NOTIFY: {
+            if (w && lParam && ((const NMHDR *)lParam)->code == TTN_GETDISPINFOW) {
+                NMTTDISPINFOW *di = (NMTTDISPINFOW *)lParam;
+                StatusHit hit = (StatusHit)((int)di->hdr.idFrom - 200);
+                di->lpszText = (LPWSTR)tt_status_text(hit);
+                return 0;
+            }
+            break;
         }
         case WM_SETCURSOR: {
             if (w && LOWORD(lParam) == HTCLIENT) {
@@ -2884,17 +4135,19 @@ static void mp_window_layout(MpWindow *w) {
     if (cw <= 0 || ch <= 0) return;
 
     UINT dpi = w->dpi;
+    int mb_h = mp_os_scale(24, dpi);
     int tb_h = (cw <= mp_os_scale(680, dpi)) ? mp_os_scale(36, dpi) : mp_os_scale(43, dpi);
     int fb_h = w->find_bar ? mp_find_bar_height(w->find_bar, dpi) : 0;
     int sb_h = mp_os_scale(28, dpi);
-    int ws_top = tb_h + fb_h;
+    int ws_top = mb_h + tb_h + fb_h;
     int ws_bot = ch - sb_h;
     if (ws_bot < ws_top) ws_bot = ws_top;
     int ws_h = ws_bot - ws_top;
 
-    if (w->hwnd_toolbar) MoveWindow(w->hwnd_toolbar, 0, 0, cw, tb_h, TRUE);
+    if (w->hwnd_menubar) MoveWindow(w->hwnd_menubar, 0, 0, cw, mb_h, TRUE);
+    if (w->hwnd_toolbar) MoveWindow(w->hwnd_toolbar, 0, mb_h, cw, tb_h, TRUE);
     if (w->find_bar && mp_find_bar_hwnd(w->find_bar)) {
-        MoveWindow(mp_find_bar_hwnd(w->find_bar), 0, tb_h, cw, fb_h, TRUE);
+        MoveWindow(mp_find_bar_hwnd(w->find_bar), 0, mb_h + tb_h, cw, fb_h, TRUE);
     }
     if (w->hwnd_status) MoveWindow(w->hwnd_status, 0, ws_bot, cw, sb_h, TRUE);
 
@@ -3389,6 +4642,14 @@ static bool mp_window_pretranslate_msg(MpWindow *w, const MSG *msg) {
     bool editor_has_focus = (w->editor && foc == mp_editor_hwnd(w->editor));
     bool sheet_has_focus  = (w->sheet_pane && mp_sheet_pane_has_focus(w->sheet_pane));
 
+    /* 0. Alt+F / Alt+E / Alt+V / Alt+H open our custom dark/light menu bar cleanly (no beep!) */
+    if (msg->message == WM_SYSKEYDOWN && alt && !ctrl && !shift) {
+        if (vk == 'F') { mp_window_open_menubar_menu(w, 0, true); return true; }
+        if (vk == 'E') { mp_window_open_menubar_menu(w, 1, true); return true; }
+        if (vk == 'V') { mp_window_open_menubar_menu(w, 2, true); return true; }
+        if (vk == 'H') { mp_window_open_menubar_menu(w, 3, true); return true; }
+    }
+
     /* 1. ALWAYS check 3-modifier Alt+Ctrl+Shift+Right FIRST */
     if (ctrl && alt && shift && vk == VK_RIGHT) {
         mp_window_eval_inline(w);
@@ -3521,6 +4782,8 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             w->dpi = mp_os_get_dpi(hwnd);
             w->zoom_pct = 100;
             w->sidebar_w96 = 330;
+            w->mb_hover = -1;
+            w->mb_open_idx = -1;
             w->tb_hover = TB_ITEM_NONE;
             w->tb_pressed = TB_ITEM_NONE;
             w->banner_hover = -1;
@@ -3530,8 +4793,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             w->workbook = mp_workbook_create();
             w->doc_name = mp_strdup("Untitled");
 
-            w->menu_bar = build_window_menu(w);
-            SetMenu(hwnd, w->menu_bar);
+            /* Custom dark/light client-area menu bar (zero system HMENU!) */
+            w->hwnd_menubar = CreateWindowExW(
+                0, MP_MENUBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0, 0, 100, mp_os_scale(24, w->dpi), hwnd, NULL, g_app.hinst, w);
 
             w->hwnd_toolbar = CreateWindowExW(
                 0, MP_TOOLBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
@@ -3603,6 +4868,8 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 0, MP_TOAST_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS,
                 0, 0, 240, 28, hwnd, NULL, g_app.hinst, w);
 
+            tt_init_window(w);
+
             DragAcceptFiles(hwnd, TRUE);
             mp_os_apply_dark_titlebar(hwnd, g_app.pal.is_dark);
 
@@ -3636,11 +4903,12 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             MINMAXINFO *mmi = (MINMAXINFO *)lParam;
             if (mmi) {
                 UINT dpi = mp_os_get_dpi(hwnd);
-                RECT r = { 0, 0, mp_os_scale(600, dpi), mp_os_scale(420, dpi) };
+                int mb_h = mp_os_scale(24, dpi);
+                RECT r = { 0, 0, mp_os_scale(600, dpi), mp_os_scale(420, dpi) + mb_h };
                 DWORD style   = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
                 DWORD exstyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 if (style == 0) style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-                AdjustWindowRectEx(&r, style, TRUE, exstyle);
+                AdjustWindowRectEx(&r, style, FALSE, exstyle);
                 mmi->ptMinTrackSize.x = r.right - r.left;
                 mmi->ptMinTrackSize.y = r.bottom - r.top;
                 return 0;
@@ -3668,9 +4936,12 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_SETFOCUS:
             if (w && w->editor) SetFocus(mp_editor_hwnd(w->editor));
             return 0;
-        case WM_INITMENUPOPUP:
-            if (w) mp_window_sync_menus(w);
-            return 0;
+        case WM_SYSCHAR:
+            /* Suppress default Windows system-menu beep on Alt+key when no HMENU exists (keep Alt+Space) */
+            if (wParam != VK_SPACE && (lParam & (1L << 29)) != 0) {
+                return 0;
+            }
+            break;
         case WM_COMMAND:
             if (w) mp_window_handle_command(w, LOWORD(wParam));
             return 0;
@@ -3783,6 +5054,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 KillTimer(hwnd, TIMER_CHECKPOINT);
                 KillTimer(hwnd, TIMER_TOAST);
                 KillTimer(hwnd, TIMER_STATS);
+                if (w->hwnd_tooltip) {
+                    DestroyWindow(w->hwnd_tooltip);
+                    w->hwnd_tooltip = NULL;
+                }
                 app_unregister_window(w);
                 if (w->editor)     mp_editor_destroy(w->editor);
                 if (w->find_bar)   mp_find_bar_destroy(w->find_bar);
@@ -3813,8 +5088,8 @@ static MpWindow *mp_app_create_window(void) {
     if (!w) return NULL;
 
     UINT dpi = mp_os_get_dpi(NULL);
-    int ww = mp_os_scale(1060, dpi);
-    int wh = mp_os_scale(720, dpi);
+    int ww = mp_os_scale(1120, dpi);
+    int wh = mp_os_scale(790, dpi);
 
     HWND hwnd = CreateWindowExW(
         0, MP_MAIN_CLASS, L"Untitled \x2014 Markpad",
@@ -3846,19 +5121,21 @@ static bool register_all_classes(HINSTANCE hinst) {
     wc.lpszClassName = MP_MAIN_CLASS;
     if (!RegisterClassExW(&wc)) return false;
 
-    static const struct { const wchar_t *name; WNDPROC proc; LPCWSTR cursor; } SUBS[] = {
-        { MP_TOOLBAR_CLASS,  toolbar_wndproc,    (LPCWSTR)IDC_ARROW  },
-        { MP_STATUS_CLASS,   status_wndproc,     (LPCWSTR)IDC_ARROW  },
-        { MP_TAB_CLASS,      ribbon_tab_wndproc, (LPCWSTR)IDC_HAND   },
-        { MP_SPLITTER_CLASS, splitter_wndproc,   (LPCWSTR)IDC_SIZEWE },
-        { MP_BANNER_CLASS,   banner_wndproc,     (LPCWSTR)IDC_ARROW  },
-        { MP_TOAST_CLASS,    toast_wndproc,      (LPCWSTR)IDC_ARROW  },
+    static const struct { const wchar_t *name; WNDPROC proc; LPCWSTR cursor; UINT style; } SUBS[] = {
+        { MP_MENUBAR_CLASS,  menubar_wndproc,    (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW },
+        { MP_POPUP_CLASS,    popup_wndproc,      (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW },
+        { MP_TOOLBAR_CLASS,  toolbar_wndproc,    (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW },
+        { MP_STATUS_CLASS,   status_wndproc,     (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW },
+        { MP_TAB_CLASS,      ribbon_tab_wndproc, (LPCWSTR)IDC_HAND,   CS_HREDRAW | CS_VREDRAW },
+        { MP_SPLITTER_CLASS, splitter_wndproc,   (LPCWSTR)IDC_SIZEWE, CS_HREDRAW | CS_VREDRAW },
+        { MP_BANNER_CLASS,   banner_wndproc,     (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW },
+        { MP_TOAST_CLASS,    toast_wndproc,      (LPCWSTR)IDC_ARROW,  CS_HREDRAW | CS_VREDRAW },
     };
     for (size_t i = 0; i < sizeof(SUBS) / sizeof(SUBS[0]); i++) {
         WNDCLASSEXW sc;
         memset(&sc, 0, sizeof(sc));
         sc.cbSize        = sizeof(sc);
-        sc.style         = CS_HREDRAW | CS_VREDRAW;
+        sc.style         = SUBS[i].style;
         sc.lpfnWndProc   = SUBS[i].proc;
         sc.hInstance     = hinst;
         sc.hCursor       = LoadCursorW(NULL, SUBS[i].cursor);

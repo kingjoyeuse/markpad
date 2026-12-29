@@ -75,6 +75,45 @@ typedef struct {
     LRESULT (*handler)(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void *ctx);
 } ModalState;
 
+static void dlg_draw_themed_button(const ModalState *st, const DRAWITEMSTRUCT *dis) {
+    if (!st || !dis || dis->CtlType != ODT_BUTTON) return;
+    UINT dpi = mp_os_get_dpi(dis->hwndItem);
+    int rad = mp_os_scale(4, dpi);
+    bool is_primary = (dis->CtlID == IDOK || dis->CtlID == 4002);
+    bool pressed    = (dis->itemState & ODS_SELECTED) != 0;
+    bool focused    = (dis->itemState & ODS_FOCUS) != 0;
+    bool disabled   = (dis->itemState & ODS_DISABLED) != 0;
+
+    COLORREF fill   = is_primary ? st->pal.accent : st->pal.chrome;
+    COLORREF border = is_primary ? st->pal.accent : st->pal.line_strong;
+    COLORREF txt    = is_primary ? st->pal.bg     : st->pal.text;
+
+    if (disabled) {
+        fill   = st->pal.chrome;
+        border = st->pal.line;
+        txt    = st->pal.muted;
+    } else if (pressed) {
+        fill   = st->pal.selected;
+        border = st->pal.accent;
+        txt    = st->pal.text;
+    } else if (focused) {
+        border = st->pal.accent;
+    }
+
+    mp_fill_rect(dis->hDC, &dis->rcItem, st->pal.panel);
+    mp_draw_round_rect(dis->hDC, &dis->rcItem, rad, fill, border);
+
+    wchar_t text[128];
+    text[0] = L'\0';
+    GetWindowTextW(dis->hwndItem, text, 128);
+    HGDIOBJ old_font = SelectObject(dis->hDC, is_primary ? st->fonts.ui_bar_bold : st->fonts.ui_bar);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, txt);
+    RECT tr = dis->rcItem;
+    DrawTextW(dis->hDC, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dis->hDC, old_font);
+}
+
 static LRESULT CALLBACK modal_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     ModalState *st = (ModalState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (msg == WM_NCCREATE) {
@@ -94,6 +133,16 @@ static LRESULT CALLBACK modal_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             GetClientRect(hwnd, &rc);
             mp_fill_rect((HDC)wParam, &rc, st->pal.panel);
             return 1;
+        }
+        case WM_DRAWITEM: {
+            if (st && lParam) {
+                const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+                if (dis->CtlType == ODT_BUTTON) {
+                    dlg_draw_themed_button(st, dis);
+                    return TRUE;
+                }
+            }
+            break;
         }
         case WM_CTLCOLORSTATIC: {
             if (!st) break;
@@ -214,6 +263,17 @@ static int run_modal_dialog(HWND owner, const wchar_t *title, int w96, int h96,
             st.done = true;
             st.result = 0;
             break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            (msg.hwnd == dlg || IsChild(dlg, msg.hwnd))) {
+            wchar_t cls[32];
+            cls[0] = L'\0';
+            if (GetClassNameW(msg.hwnd, cls, 32) > 0 && _wcsicmp(cls, L"Button") == 0) {
+                SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            } else {
+                SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+            }
+            continue;
         }
         if (IsWindow(dlg) && IsDialogMessageW(dlg, &msg)) {
             continue;
@@ -356,23 +416,23 @@ static LRESULT link_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             if (lc->init_href && lc->init_href[0]) {
                 HWND brem = CreateWindowExW(0, L"BUTTON", L"Remove Link",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                             pad, y, mp_os_scale(104, dpi), btn_h,
                                             hwnd, (HMENU)(intptr_t)ID_LINK_REMOVE, hi, NULL);
-                SendMessageW(brem, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
+                SendMessageW(brem, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
             }
 
             HWND bcancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                            pad + w - btn_w, y, btn_w, btn_h,
                                            hwnd, (HMENU)(intptr_t)IDCANCEL, hi, NULL);
-            SendMessageW(bcancel, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
+            SendMessageW(bcancel, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
 
             HWND bok = CreateWindowExW(0, L"BUTTON", L"Save Link",
-                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                        pad + w - btn_w * 2 - gap, y, btn_w, btn_h,
                                        hwnd, (HMENU)(intptr_t)IDOK, hi, NULL);
-            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
+            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bar_bold, FALSE);
 
             if (lc->label_readonly || (lc->init_label && lc->init_label[0])) {
                 SetFocus(lc->edit_url);
@@ -462,36 +522,77 @@ bool mp_dialog_edit_link(HWND owner, const MpPalette *pal, const MpFonts *fonts,
  * 3. About Markpad Modal (Dark/Light Themed)
  * ============================================================================ */
 
+typedef struct {
+    HICON hicon;
+} AboutDlgCtx;
+
 static LRESULT about_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void *ctx_ptr) {
     (void)lParam;
     ModalState *st = (ModalState *)ctx_ptr;
+    AboutDlgCtx *ac = (AboutDlgCtx *)st->extra;
     switch (msg) {
         case WM_CREATE: {
             UINT dpi = mp_os_get_dpi(hwnd);
             HINSTANCE hi = GetModuleHandleW(NULL);
-            int pad = mp_os_scale(18, dpi);
-            int w   = mp_os_scale(400, dpi) - pad * 2;
-            int y   = pad;
-
-            HWND htitle = CreateWindowExW(0, L"STATIC", L"Markpad 0.2.0",
-                WS_CHILD | WS_VISIBLE, pad, y, w, mp_os_scale(22, dpi), hwnd, NULL, hi, NULL);
-            SendMessageW(htitle, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
-            y += mp_os_scale(28, dpi);
-
-            HWND hbody = CreateWindowExW(0, L"STATIC",
-                L"A local Markdown notepad with a calculator, spreadsheet, and recoverable drafts.\r\n\r\n"
-                L"Closing a window preserves its document in Recent Files & Drafts. Saving writes a plain Markdown file.",
-                WS_CHILD | WS_VISIBLE, pad, y, w, mp_os_scale(82, dpi), hwnd, NULL, hi, NULL);
-            SendMessageW(hbody, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
-            y += mp_os_scale(92, dpi);
-
+            int pad = mp_os_scale(20, dpi);
+            int cw  = mp_os_scale(420, dpi);
+            int ch  = mp_os_scale(216, dpi);
+            int ico = mp_os_scale(32, dpi);
+            if (ac) {
+                ac->hicon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_MARKPAD_APP), IMAGE_ICON, ico, ico, 0);
+            }
             int btn_w = mp_os_scale(82, dpi);
             int btn_h = mp_os_scale(28, dpi);
             HWND bok = CreateWindowExW(0, L"BUTTON", L"OK",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                pad + w - btn_w, y, btn_w, btn_h, hwnd, (HMENU)(intptr_t)IDOK, hi, NULL);
-            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                cw - pad - btn_w, ch - pad - btn_h, btn_w, btn_h,
+                hwnd, (HMENU)(intptr_t)IDOK, hi, NULL);
+            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bar_bold, FALSE);
             SetFocus(bok);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            mp_fill_rect(hdc, &rc, st->pal.panel);
+
+            UINT dpi = mp_os_get_dpi(hwnd);
+            int pad = mp_os_scale(20, dpi);
+            int ico = mp_os_scale(32, dpi);
+            int tx  = pad + ico + mp_os_scale(14, dpi);
+            int rw  = rc.right - pad;
+
+            if (ac && ac->hicon) {
+                DrawIconEx(hdc, pad, pad, ac->hicon, ico, ico, 0, NULL, DI_NORMAL);
+            }
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ of = SelectObject(hdc, st->fonts.h3);
+            SetTextColor(hdc, st->pal.text);
+            RECT tr = { tx, pad - mp_os_scale(2, dpi), rw, pad + mp_os_scale(22, dpi) };
+            DrawTextW(hdc, L"Markpad 0.2.0", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            SelectObject(hdc, st->fonts.ui_small);
+            SetTextColor(hdc, st->pal.muted);
+            RECT sr = { tx, pad + mp_os_scale(20, dpi), rw, pad + mp_os_scale(38, dpi) };
+            DrawTextW(hdc, L"Local Markdown notepad", -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            int div_y = pad + ico + mp_os_scale(16, dpi);
+            RECT div_rc = { pad, div_y, rw, div_y + 1 };
+            mp_fill_rect(hdc, &div_rc, st->pal.line);
+
+            SelectObject(hdc, st->fonts.ui_bar);
+            SetTextColor(hdc, st->pal.text);
+            RECT br = { pad, div_y + mp_os_scale(12, dpi), rw, rc.bottom - pad - mp_os_scale(38, dpi) };
+            DrawTextW(hdc,
+                L"A local Markdown notepad with a calculator, spreadsheet, and recoverable drafts.\r\n\r\n"
+                L"Closing a window preserves its document in Recent Files & Drafts. Saving writes a plain Markdown file.",
+                -1, &br, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+
+            SelectObject(hdc, of);
+            EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_COMMAND:
@@ -501,13 +602,22 @@ static LRESULT about_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return 0;
             }
             return 0;
+        case WM_DESTROY:
+            if (ac && ac->hicon) {
+                DestroyIcon(ac->hicon);
+                ac->hicon = NULL;
+            }
+            return (LRESULT)-1;
         default:
             return (LRESULT)-1;
     }
 }
 
 void mp_dialog_show_about(HWND owner, const MpPalette *pal, const MpFonts *fonts) {
-    run_modal_dialog(owner, L"About Markpad", 400, 198, pal, fonts, NULL, about_dlg_handler);
+    AboutDlgCtx ac;
+    memset(&ac, 0, sizeof(ac));
+    run_modal_dialog(owner, L"About Markpad", 420, 216, pal, fonts, &ac, about_dlg_handler);
+    if (ac.hicon) DestroyIcon(ac.hicon);
 }
 
 /* ============================================================================
@@ -515,61 +625,90 @@ void mp_dialog_show_about(HWND owner, const MpPalette *pal, const MpFonts *fonts
  * ============================================================================ */
 
 static const wchar_t *HELP_TEXT =
-    L"FILES & WINDOWS\r\n"
-    L"  Ctrl+N                  New document\r\n"
-    L"  Ctrl+Shift+N            New Markpad window\r\n"
-    L"  Ctrl+O                  Open file\r\n"
-    L"  Ctrl+S / Ctrl+Shift+S   Save / Save As\r\n"
-    L"  Ctrl+W                  Close window (keeps recoverable draft)\r\n"
-    L"  Ctrl+Tab                Toggle Formatted / Raw Markdown\r\n"
-    L"  Ctrl+= / Ctrl+- / Ctrl+0  Zoom in / out / reset to 100%\r\n"
+    L"EDITOR\r\n"
+    L"  Ctrl+Tab                       Switch formatted / raw\r\n"
+    L"  Ctrl+N                         New Markpad in this window\r\n"
+    L"  Ctrl+Shift+N                   New Markpad Window\r\n"
+    L"  Ctrl+O                         Open file\r\n"
+    L"  Ctrl+S / Ctrl+Shift+S          Save / Save As\r\n"
+    L"  Ctrl+W                         Close window (keeps recoverable draft)\r\n"
+    L"  Ctrl+B / I / U / K             Bold / Italic / Underline / Link\r\n"
+    L"  Ctrl+E / Ctrl+Shift+C          Inline code / Code block\r\n"
+    L"  Ctrl+Shift+7 / 8 / 9           Numbered list / Bulleted list (or Ctrl+Shift+L) / Quote\r\n"
+    L"  Ctrl+Alt+0 / 1 / 2 / 3         Paragraph / Heading 1 / 2 / 3\r\n"
+    L"  Ctrl+Shift+X                   Strikethrough\r\n"
+    L"  Ctrl+= / - / 0 / Ctrl+wheel    Zoom in / out / reset to 100%\r\n"
+    L"  Ctrl+F / H                     Find / Replace\r\n"
     L"\r\n"
-    L"EDITING & FORMATTING\r\n"
-    L"  Ctrl+Z / Ctrl+Y         Undo / Redo\r\n"
-    L"  Ctrl+B / Ctrl+I / Ctrl+U  Bold / Italic / Underline\r\n"
-    L"  Ctrl+K                  Insert or edit link\r\n"
-    L"  Ctrl+F / Ctrl+H         Find / Find & Replace\r\n"
+    L"CALCULATOR \x00B7 ALT+SHIFT\r\n"
+    L"  Alt+Shift+Right                Send selected number or equation to calculator\r\n"
+    L"  Alt+Shift+Left / keypad Enter  Insert calculator result in document\r\n"
+    L"  Alt+Shift+Up / Down            Show / Hide calculator\r\n"
     L"\r\n"
-    L"CALCULATOR & INLINE EVAL\r\n"
-    L"  Alt+Shift+Up / Down     Show / hide Calculator\r\n"
-    L"  Alt+Shift+Right         Send selection to Calculator\r\n"
-    L"  Alt+Shift+Left          Insert Calculator result into document\r\n"
-    L"  Alt+Shift+NumpadEnter   Insert Calculator result into document\r\n"
-    L"  Ctrl+Alt+Shift+Right    Evaluate selection inline (= result)\r\n"
+    L"SPREADSHEET \x00B7 ALT+CTRL\r\n"
+    L"  Alt+Ctrl+Right                 Send selection to active cell\r\n"
+    L"  Alt+Ctrl+Left / keypad Enter   Insert selected cells as linked text / a linked table\r\n"
+    L"  Alt+Ctrl+Up / Down             Show / Hide spreadsheet\r\n"
+    L"  F2 / Escape                    Edit cell / Cancel edit\r\n"
+    L"  Ctrl+D / R                     Fill down / right\r\n"
+    L"  Ctrl+PageUp / PageDown         Switch worksheet\r\n"
+    L"  Ctrl / Shift + header click    Toggle individual / select consecutive rows or columns\r\n"
+    L"  Double-click a header edge     Auto-fit that row/column or the selected headers\r\n"
+    L"  Drag left of A / above 1       Set all column widths / all row heights\r\n"
     L"\r\n"
-    L"SPREADSHEET\r\n"
-    L"  Ctrl+Alt+Up / Down      Show / hide Spreadsheet\r\n"
-    L"  Ctrl+Alt+Right          Send selection to Spreadsheet\r\n"
-    L"  Ctrl+Alt+Left           Insert Spreadsheet cell/range into document\r\n"
-    L"  Ctrl+Alt+NumpadEnter    Insert Spreadsheet cell/range into document\r\n";
+    L"INLINE CALCULATION\r\n"
+    L"  Alt+Ctrl+Shift+Right           Append \" = result\" after selected equation\r\n"
+    L"\r\n"
+    L"Use the Alt modifier with every calculator or spreadsheet transfer. The Enter\r\n"
+    L"shortcuts use the numeric keypad. Calculator state is temporary. Worksheets are\r\n"
+    L"saved as readable Markdown tables, with hidden formula metadata. Percent is\r\n"
+    L"arithmetic: 10% = 0.1. Currency symbols are ignored; amounts are not converted.\r\n";
+
+typedef struct {
+    HWND edit;
+} HelpDlgCtx;
 
 static LRESULT help_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void *ctx_ptr) {
     ModalState *st = (ModalState *)ctx_ptr;
-    (void)lParam;
+    HelpDlgCtx *hc = (HelpDlgCtx *)st->extra;
 
     switch (msg) {
         case WM_CREATE: {
             UINT dpi = mp_os_get_dpi(hwnd);
             HINSTANCE hi = GetModuleHandleW(NULL);
             int pad = mp_os_scale(16, dpi);
-            int w   = mp_os_scale(520, dpi) - pad * 2;
+            int w   = mp_os_scale(620, dpi) - pad * 2;
             int y   = pad;
+            int eh  = mp_os_scale(404, dpi);
 
             HWND edit = CreateWindowExW(
-                WS_EX_CLIENTEDGE, L"EDIT", HELP_TEXT,
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                pad, y, w, mp_os_scale(320, dpi), hwnd, NULL, hi, NULL);
+                0, L"EDIT", HELP_TEXT,
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                pad, y, w, eh, hwnd, NULL, hi, NULL);
+            if (hc) hc->edit = edit;
             SendMessageW(edit, WM_SETFONT, (WPARAM)st->fonts.code, FALSE);
-            y += mp_os_scale(334, dpi);
+            SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                         MAKELPARAM(mp_os_scale(8, dpi), mp_os_scale(8, dpi)));
+            mp_os_apply_dark_scrollbars(edit, st->pal.is_dark);
+            y += eh + mp_os_scale(14, dpi);
 
             HWND bok = CreateWindowExW(
                 0, L"BUTTON", L"Close",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 pad + w - mp_os_scale(84, dpi), y, mp_os_scale(84, dpi), mp_os_scale(28, dpi),
                 hwnd, (HMENU)(intptr_t)IDOK, hi, NULL);
-            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
+            SendMessageW(bok, WM_SETFONT, (WPARAM)st->fonts.ui_bar_bold, FALSE);
             SetFocus(bok);
             return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            if (hc && (HWND)lParam == hc->edit) {
+                HDC hdc = (HDC)wParam;
+                SetTextColor(hdc, st->pal.text);
+                SetBkColor(hdc, st->pal.bg);
+                return (LRESULT)st->edit_brush;
+            }
+            return (LRESULT)-1;
         }
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
@@ -586,7 +725,9 @@ static LRESULT help_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 void mp_dialog_show_help(HWND owner, const MpPalette *pal, const MpFonts *fonts) {
-    run_modal_dialog(owner, L"Keyboard Shortcuts — Markpad", 520, 396, pal, fonts, NULL, help_dlg_handler);
+    HelpDlgCtx hc;
+    memset(&hc, 0, sizeof(hc));
+    run_modal_dialog(owner, L"Keyboard Shortcuts \x2014 Markpad", 620, 476, pal, fonts, &hc, help_dlg_handler);
 }
 
 /* ============================================================================
@@ -634,22 +775,22 @@ static LRESULT conflict_dlg_handler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int w_ovr = mp_os_scale(92, dpi);
 
             HWND bcan = CreateWindowExW(0, L"BUTTON", L"Cancel",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         pad + w - w_can, y, w_can, btn_h,
                                         hwnd, (HMENU)(intptr_t)IDCANCEL, hi, NULL);
-            SendMessageW(bcan, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
+            SendMessageW(bcan, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
 
             HWND bcpy = CreateWindowExW(0, L"BUTTON", L"Save as copy",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         pad + w - w_can - gap - w_cpy, y, w_cpy, btn_h,
                                         hwnd, (HMENU)(intptr_t)ID_CONF_SAVECOPY, hi, NULL);
-            SendMessageW(bcpy, WM_SETFONT, (WPARAM)st->fonts.ui_bold, FALSE);
+            SendMessageW(bcpy, WM_SETFONT, (WPARAM)st->fonts.ui_bar_bold, FALSE);
 
             HWND bovr = CreateWindowExW(0, L"BUTTON", L"Overwrite",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         pad + w - w_can - gap - w_cpy - gap - w_ovr, y, w_ovr, btn_h,
                                         hwnd, (HMENU)(intptr_t)ID_CONF_OVERWRITE, hi, NULL);
-            SendMessageW(bovr, WM_SETFONT, (WPARAM)st->fonts.ui, FALSE);
+            SendMessageW(bovr, WM_SETFONT, (WPARAM)st->fonts.ui_bar, FALSE);
 
             SetFocus(bcpy);
             return 0;
