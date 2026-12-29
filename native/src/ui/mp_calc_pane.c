@@ -1683,6 +1683,31 @@ bool mp_calc_pane_eval_inline(MpCalcPane *cp, const char *expr_utf8, char *out_a
     return n > 0 && (size_t)n < cap;
 }
 
+void mp_calc_pane_reset(MpCalcPane *cp) {
+    if (!cp) return;
+    mp_calc_free(&cp->calc);
+    mp_calc_init(&cp->calc);
+    cp->preview_result[0] = '\0';
+    cp->preview_error[0] = '\0';
+    cp->preview_valid = false;
+    cp->preview_has_input = false;
+    snprintf(cp->committed_result, sizeof(cp->committed_result), "0");
+    cp->has_committed = true;
+    cp->input_dirty = false;
+    cp->calc_after_equals = false;
+    cp->scroll_y = 0;
+    cp->chip_count = 0;
+    cp->hover.kind = HIT_NONE;
+    cp->hover.index = -1;
+    cp->pressed.kind = HIT_NONE;
+    cp->pressed.index = -1;
+    calc_set_edit_utf8(cp, "", false);
+    if (cp->hwnd) {
+        calc_layout(cp);
+        InvalidateRect(cp->hwnd, NULL, FALSE);
+    }
+}
+
 void mp_calc_pane_focus(MpCalcPane *cp) {
     if (!cp || !cp->hwnd) return;
     if (cp->edit_expr) {

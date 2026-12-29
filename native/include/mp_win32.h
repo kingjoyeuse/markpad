@@ -112,7 +112,6 @@ typedef struct {
     HFONT ui_small;        /* 10.5dp: exact 11px Electron statusbar & tabs */
     HFONT ui_small_bold;
     HFONT ui_tiny;         /* 10dp: exact 10px Electron statusbar pills/state/size/dates/Ctrl+Tab */
-    HFONT ui_tiny_italic;
     HFONT body;
     HFONT body_bold;
     HFONT body_italic;
@@ -325,6 +324,7 @@ void         mp_calc_pane_set_theme(MpCalcPane *cp, const MpPalette *pal, const 
 bool         mp_calc_pane_receive(MpCalcPane *cp, const char *expr_utf8);
 bool         mp_calc_pane_insert_result(MpCalcPane *cp);
 bool         mp_calc_pane_eval_inline(MpCalcPane *cp, const char *expr_utf8, char *out_append, size_t cap);
+void         mp_calc_pane_reset(MpCalcPane *cp);
 void         mp_calc_pane_focus(MpCalcPane *cp);
 
 bool         mp_sheet_pane_register_class(HINSTANCE hinst);

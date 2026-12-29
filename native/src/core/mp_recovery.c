@@ -839,8 +839,9 @@ bool mp_recovery_compute_draft_title(const char *markdown, size_t len, MpBuf *ou
         /* Strip common leading list/task/quote/heading prefixes before cleaning */
         size_t p = ls;
         while (p < le && (s[p] == '#' || s[p] == '>' || s[p] == ' ' || s[p] == '\t')) p++;
-        if (p + 1 < le && (s[p] == '-' || s[p] == '*' || s[p] == '+') && (s[p + 1] == ' ' || s[p + 1] == '\t')) {
-            p += 2;
+        if (p < le && (s[p] == '-' || s[p] == '*' || s[p] == '+') &&
+            (p + 1 == le || s[p + 1] == ' ' || s[p + 1] == '\t')) {
+            p = (p + 1 < le) ? (p + 2) : le;
             while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
             if (p + 3 <= le && s[p] == '[' && (s[p + 1] == ' ' || s[p + 1] == 'x' || s[p + 1] == 'X') && s[p + 2] == ']') {
                 p += 3;
@@ -849,8 +850,9 @@ bool mp_recovery_compute_draft_title(const char *markdown, size_t len, MpBuf *ou
         } else {
             size_t d = p;
             while (d < le && s[d] >= '0' && s[d] <= '9') d++;
-            if (d > p && d + 1 < le && (s[d] == '.' || s[d] == ')') && (s[d + 1] == ' ' || s[d + 1] == '\t')) {
-                p = d + 2;
+            if (d > p && d < le && (s[d] == '.' || s[d] == ')') &&
+                (d + 1 == le || s[d + 1] == ' ' || s[d + 1] == '\t')) {
+                p = (d + 1 < le) ? (d + 2) : le;
                 while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
             }
         }

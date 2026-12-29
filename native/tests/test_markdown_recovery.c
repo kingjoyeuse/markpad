@@ -1163,6 +1163,14 @@ static void test_draft_title(void) {
     assert(mp_recovery_compute_draft_title(h3, strlen(h3), &dt));
     assert(strcmp(dt.data, "Release Checklist") == 0);
 
+    /* Empty list markers on line 1 skip cleanly to line 2 */
+    const char *empty_bullet = "- \nReal Title";
+    assert(mp_recovery_compute_draft_title(empty_bullet, strlen(empty_bullet), &dt));
+    assert(strcmp(dt.data, "Real Title") == 0);
+    const char *empty_num = "1. \nReal Title";
+    assert(mp_recovery_compute_draft_title(empty_num, strlen(empty_num), &dt));
+    assert(strcmp(dt.data, "Real Title") == 0);
+
     /* Task lists (unchecked, lowercase x, uppercase X) */
     const char *task1 = "- [ ] Ship native build\nDetails";
     assert(mp_recovery_compute_draft_title(task1, strlen(task1), &dt));

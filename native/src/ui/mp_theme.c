@@ -141,7 +141,6 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     f->ui_small            = make_font(ui_face,   small_px, FW_NORMAL,   false, false, false, false);
     f->ui_small_bold       = make_font(ui_face,   small_px, FW_SEMIBOLD, false, false, false, false);
     f->ui_tiny             = make_font(ui_face,   tiny_px,  FW_NORMAL,   false, false, false, false);
-    f->ui_tiny_italic      = make_font(ui_face,   tiny_px,  FW_NORMAL,   true,  false, false, false);
     f->body                = make_font(ui_face,   body_px,  FW_NORMAL,   false, false, false, false);
     f->body_bold           = make_font(ui_face,   body_px,  FW_BOLD,     false, false, false, false);
     f->body_italic         = make_font(ui_face,   body_px,  FW_NORMAL,   true,  false, false, false);
@@ -166,7 +165,7 @@ void mp_fonts_free(MpFonts *f) {
     HFONT *all[] = {
         &f->ui, &f->ui_bold, &f->ui_italic, &f->ui_underline, &f->ui_strike,
         &f->ui_bar, &f->ui_bar_bold, &f->ui_bar_italic,
-        &f->ui_small, &f->ui_small_bold, &f->ui_tiny, &f->ui_tiny_italic,
+        &f->ui_small, &f->ui_small_bold, &f->ui_tiny,
         &f->body, &f->body_bold, &f->body_italic,
         &f->body_bold_italic, &f->body_underline, &f->body_strike,
         &f->h1, &f->h2, &f->h3, &f->h4, &f->code, &f->code_bold,

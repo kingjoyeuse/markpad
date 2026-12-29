@@ -1316,14 +1316,17 @@ static void mp_window_new_document(MpWindow *w) {
     w->edit_gen++;
 
     mp_window_hide_banner(w);
+    if (w->calc_pane) mp_calc_pane_reset(w->calc_pane);
     mp_window_set_calc_open(w, false, false);
     mp_window_set_sheet_open(w, false, false);
     mp_editor_set_word_wrap(w->editor, true);
     mp_window_replace_workbook(w, mp_workbook_create());
     mp_editor_set_body(w->editor, "", 0, MP_MODE_FORMATTED);
 
-    if (mp_find_bar_is_open(w->find_bar)) {
+    if (w->find_bar && mp_find_bar_is_open(w->find_bar)) {
+        mp_find_bar_close(w->find_bar);
         mp_window_refresh_find(w, false);
+        mp_window_layout(w);
     }
     mp_window_update_title(w);
     mp_window_update_status(w, true);
@@ -2038,14 +2041,21 @@ static LRESULT CALLBACK popup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return TRUE;
             }
             break;
+        case WM_NCDESTROY:
+            if (pv) {
+                pv->hwnd = NULL;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void popup_destroy_window(MpPopupView *pv) {
     if (pv && pv->hwnd) {
-        DestroyWindow(pv->hwnd);
+        HWND h = pv->hwnd;
         pv->hwnd = NULL;
+        if (IsWindow(h)) DestroyWindow(h);
     }
 }
 
@@ -2140,6 +2150,7 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
                                     bool align_above, bool from_menubar, int top_idx,
                                     bool select_first) {
     if (!w || !w->hwnd || w->menu_active) return;
+    HWND self_hwnd = w->hwnd;
     w->menu_active = true;
 
     MpPopupView sub;
@@ -2154,9 +2165,11 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
     }
 
     if (!popup_create_window(root, x, y, anchor_top, anchor_bottom, align_above, NULL)) {
-        w->mb_open_idx = -1;
-        w->menu_active = false;
-        if (w->hwnd_menubar) InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+        if (IsWindow(self_hwnd)) {
+            w->mb_open_idx = -1;
+            w->menu_active = false;
+            if (w->hwnd_menubar) InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+        }
         return;
     }
 
@@ -2166,7 +2179,7 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
     bool allow_release_select = (GetKeyState(VK_LBUTTON) < 0);
 
     MSG msg;
-    while (!done && IsWindow(w->hwnd) && !g_app.quitting) {
+    while (!done && IsWindow(self_hwnd) && !g_app.quitting) {
         BOOL gm = GetMessageW(&msg, NULL, 0, 0);
         if (gm == 0) {
             PostQuitMessage((int)msg.wParam);
@@ -2174,7 +2187,7 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
         }
         if (gm < 0) break;
 
-        if (GetActiveWindow() != w->hwnd) {
+        if (GetActiveWindow() != self_hwnd) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             break;
@@ -2182,7 +2195,7 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
 
         if (msg.message == WM_CANCELMODE ||
             (msg.message == WM_ACTIVATEAPP && msg.wParam == FALSE) ||
-            (msg.message == WM_ACTIVATE && msg.hwnd == w->hwnd && LOWORD(msg.wParam) == WA_INACTIVE)) {
+            (msg.message == WM_ACTIVATE && msg.hwnd == self_hwnd && LOWORD(msg.wParam) == WA_INACTIVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             break;
@@ -2447,15 +2460,16 @@ static void mp_popup_track_internal(MpWindow *w, MpPopupView *root,
 
     popup_destroy_window(&sub);
     popup_destroy_window(root);
-    w->mb_open_idx = -1;
-    w->mb_hover = -1;
-    w->menu_active = false;
-    if (IsWindow(w->hwnd) && w->hwnd_menubar) {
-        InvalidateRect(w->hwnd_menubar, NULL, FALSE);
-    }
-
-    if (chosen_cmd != 0 && IsWindow(w->hwnd) && !g_app.quitting) {
-        mp_window_handle_command(w, chosen_cmd);
+    if (IsWindow(self_hwnd)) {
+        w->mb_open_idx = -1;
+        w->mb_hover = -1;
+        w->menu_active = false;
+        if (w->hwnd_menubar) {
+            InvalidateRect(w->hwnd_menubar, NULL, FALSE);
+        }
+        if (chosen_cmd != 0 && !g_app.quitting) {
+            mp_window_handle_command(w, chosen_cmd);
+        }
     }
 }
 
