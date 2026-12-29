@@ -1772,7 +1772,7 @@ static int editor_pad_x(const MpEditorView *ed) {
     if (ed->client_w > 0 && ed->client_w <= mp_os_scale(800, ed->dpi)) {
         return mp_os_scale(22, ed->dpi);
     }
-    return mp_os_scale(40, ed->dpi);
+    return mp_os_scale(38, ed->dpi);
 }
 
 static int editor_pad_y(const MpEditorView *ed) {
@@ -1782,7 +1782,7 @@ static int editor_pad_y(const MpEditorView *ed) {
     if (ed->client_w > 0 && ed->client_w <= mp_os_scale(800, ed->dpi)) {
         return mp_os_scale(20, ed->dpi);
     }
-    return mp_os_scale(24, ed->dpi);
+    return mp_os_scale(22, ed->dpi);
 }
 
 static int heading_single_line_h(const MpEditorView *ed, int level) {
@@ -1825,7 +1825,7 @@ static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
             } else {
                 body_lines = b->line_end - b->line_start + 1;
             }
-            int pad_y = mp_os_scale(14, ed->dpi);
+            int pad_y = mp_os_scale(15, ed->dpi);
             return pad_y * 2 + (int)body_lines * ch + mp_os_scale(8, ed->dpi);
         }
         case MP_VBLK_TABLE: {
@@ -2012,7 +2012,7 @@ static int editor_y_of_line(const MpEditorView *ed, size_t line_idx) {
         size_t rel = (b->fence_char != '\0' && line_idx > b->line_start)
                      ? (line_idx - b->line_start - 1)
                      : (line_idx - b->line_start);
-        return b->y_top + mp_os_scale(4, ed->dpi) + mp_os_scale(14, ed->dpi) + (int)rel * ed->raw_line_h;
+        return b->y_top + mp_os_scale(4, ed->dpi) + mp_os_scale(15, ed->dpi) + (int)rel * ed->raw_line_h;
     }
     return b->y_top;
 }
@@ -2411,8 +2411,8 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
             int ch_off = (line_h - ed->raw_line_h) / 2;
             if (ch_off < 0) ch_off = 0;
             RECT chip = { x, y + 1, x + chip_w, y + line_h - 3 };
-            mp_draw_round_rect(hdc, &chip, mp_os_scale(3, ed->dpi),
-                               ed->pal.surface_subtle, ed->pal.line);
+            mp_draw_round_rect(hdc, &chip, mp_os_scale(4, ed->dpi),
+                               ed->pal.chrome, ed->pal.line);
             paint_range_highlights(ed, hdc, rf, x + pad, y + 1, line_h - 4, tab_px,
                                    r->src_start, r->src_end);
             COLORREF code_col = (r->href_end > r->href_start) ? ed->pal.accent : ed->pal.text;
@@ -2641,11 +2641,11 @@ static void paint_code_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisBl
     int y = b->y_top - ed->scroll_y;
     int v_margin = mp_os_scale(4, ed->dpi);
     int pad_x = mp_os_scale(18, ed->dpi);
-    int pad_y = mp_os_scale(14, ed->dpi);
+    int pad_y = mp_os_scale(15, ed->dpi);
     int tab_px = ed->raw_char_w * 4;
 
     RECT box = { x_left, y + v_margin, x_left + content_w, y + b->height - v_margin };
-    mp_draw_round_rect(hdc, &box, mp_os_scale(6, ed->dpi),
+    mp_draw_round_rect(hdc, &box, mp_os_scale(5, ed->dpi),
                        ed->pal.chrome, ed->pal.line);
 
     /* Lex ONLY visible code block body via mp_lex_code */
@@ -3118,14 +3118,17 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                 break;
             }
             case MP_VBLK_BLOCKQUOTE: {
-                int bar_step = mp_os_scale(14, ed->dpi);
+                int bar_w = mp_os_scale(3, ed->dpi);
+                if (bar_w < 1) bar_w = 1;
+                int pad_l = mp_os_scale(18, ed->dpi);
+                int step  = bar_w + pad_l;
                 int depth = b->quote_depth > 4 ? 4 : b->quote_depth;
                 for (int d = 0; d < depth; d++) {
-                    int bx = x_left + d * bar_step + mp_os_scale(4, ed->dpi);
-                    RECT bar = { bx, y + 2, bx + mp_os_scale(3, ed->dpi), y + b->height - 2 };
+                    int bx = x_left + d * step;
+                    RECT bar = { bx, y + 2, bx + bar_w, y + b->height - 2 };
                     mp_fill_rect(hdc, &bar, ed->pal.accent);
                 }
-                int tx = x_left + depth * bar_step + mp_os_scale(8, ed->dpi);
+                int tx = x_left + depth * step;
                 paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
                                   tx, y + 2, ed->body_line_h, max_x, 0, ed->pal.muted, client_rc, true);
                 break;
@@ -5161,6 +5164,20 @@ bool mp_editor_switch_mode(MpEditorView *ed, MpEditorMode mode) {
     ed->layout_dirty = true;
     editor_ensure_layout(ed);
 
+    if (mode == MP_MODE_FORMATTED && ed->line_count > 0) {
+        size_t old_anchor = ed->anchor;
+        size_t old_caret  = ed->caret;
+        size_t c_line = editor_line_of_offset(ed, ed->caret);
+        size_t c_off  = editor_line_content_offset(ed, c_line);
+        if (ed->caret < c_off) ed->caret = c_off;
+        size_t a_line = editor_line_of_offset(ed, ed->anchor);
+        size_t a_off  = editor_line_content_offset(ed, a_line);
+        if (ed->anchor < a_off) ed->anchor = a_off;
+        if ((ed->anchor != old_anchor || ed->caret != old_caret) && ed->cbs.on_selection) {
+            ed->cbs.on_selection(ed->cbs.user_data);
+        }
+    }
+
     /* Restore scroll position smoothly to the same source line */
     int target_y = editor_y_of_line(ed, top_line) - editor_pad_y(ed);
     int max_sy = (ed->total_h > ed->client_h) ? (ed->total_h - ed->client_h) : 0;
@@ -5548,6 +5565,15 @@ char *mp_editor_get_selection_text(const MpEditorView *ed, size_t *out_len) {
     if (smax <= smin) {
         char *empty = mp_strdup("");
         return empty;
+    }
+    if (ed->mode == MP_MODE_FORMATTED) {
+        MpVisTextMap vm;
+        if (editor_build_visible_text(ed, smin, smax, false, &vm)) {
+            char *res = vm.text.data ? mp_buf_detach(&vm.text, out_len) : mp_strdup("");
+            vis_map_free(&vm);
+            return res;
+        }
+        vis_map_free(&vm);
     }
     char *s = mp_strdup_n(ed->text + smin, smax - smin);
     if (s && out_len) *out_len = smax - smin;
@@ -6266,17 +6292,476 @@ void mp_editor_set_find_highlights(MpEditorView *ed, const MpFindMatch *matches,
     editor_invalidate(ed);
 }
 
+typedef struct {
+    size_t open_s;
+    size_t open_e;
+    size_t close_s;
+    size_t close_e;
+    bool   is_live_cell;
+} MpInlineWrapper;
+
+typedef struct {
+    size_t start;
+    size_t end;
+} MpByteRange;
+
+static int cmp_byte_range(const void *a, const void *b) {
+    const MpByteRange *ra = (const MpByteRange *)a;
+    const MpByteRange *rb = (const MpByteRange *)b;
+    if (ra->start < rb->start) return -1;
+    if (ra->start > rb->start) return 1;
+    if (ra->end < rb->end) return -1;
+    if (ra->end > rb->end) return 1;
+    return 0;
+}
+
+static size_t collect_vis_inline_wrappers(const char *full_text, size_t base, size_t len,
+                                          MpInlineWrapper *out, size_t cap, int depth) {
+    size_t count = 0;
+    if (len == 0 || cap == 0 || depth > 8) return 0;
+
+    const char *s = full_text + base;
+    size_t i = 0;
+    while (i < len && count < cap) {
+        char c = s[i];
+
+        if (c == '\\' && i + 1 < len && strchr("\\`*_{}[]()#+-.!|<>~", s[i + 1]) != NULL) {
+            i += 2;
+            continue;
+        }
+
+        if (c == '`') {
+            size_t ticks = 1;
+            while (i + ticks < len && s[i + ticks] == '`') ticks++;
+            size_t close = (size_t)-1;
+            for (size_t j = i + ticks; j < len; j++) {
+                if (s[j] == '`') {
+                    size_t run = 1;
+                    while (j + run < len && s[j + run] == '`') run++;
+                    if (run == ticks) { close = j; break; }
+                    j += run - 1;
+                }
+            }
+            if (close != (size_t)-1) {
+                MpInlineWrapper *w = &out[count++];
+                w->open_s       = base + i;
+                w->open_e       = base + i + ticks;
+                w->close_s      = base + close;
+                w->close_e      = base + close + ticks;
+                w->is_live_cell = false;
+                i = close + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+
+        if (c == '[' || (c == '!' && i + 1 < len && s[i + 1] == '[')) {
+            bool is_img = (c == '!');
+            size_t lb = is_img ? (i + 2) : (i + 1);
+            size_t rb = lb;
+            int nest = 0;
+            bool ok_rb = false;
+            while (rb < len) {
+                if (s[rb] == '\\' && rb + 1 < len) { rb += 2; continue; }
+                if (s[rb] == '[') nest++;
+                else if (s[rb] == ']') {
+                    if (nest == 0) { ok_rb = true; break; }
+                    nest--;
+                }
+                rb++;
+            }
+            if (ok_rb && rb + 1 < len && s[rb + 1] == '(') {
+                size_t rp = rb + 2;
+                int pn = 0;
+                bool ok_rp = false;
+                while (rp < len) {
+                    if (s[rp] == '\\' && rp + 1 < len) { rp += 2; continue; }
+                    if (s[rp] == '(') pn++;
+                    else if (s[rp] == ')') {
+                        if (pn == 0) { ok_rp = true; break; }
+                        pn--;
+                    }
+                    rp++;
+                }
+                if (ok_rp) {
+                    if (!is_img) {
+                        size_t href_s = base + rb + 2;
+                        size_t href_e = base + rp;
+                        while (href_s < href_e && full_text[href_s] == ' ') href_s++;
+                        while (href_e > href_s && full_text[href_e - 1] == ' ') href_e--;
+                        bool is_live = mp_is_live_cell_link(full_text + href_s,
+                                                            href_e - href_s, NULL, NULL);
+                        MpInlineWrapper *w = &out[count++];
+                        w->open_s       = base + i;
+                        w->open_e       = base + lb;
+                        w->close_s      = base + rb;
+                        w->close_e      = base + rp + 1;
+                        w->is_live_cell = is_live;
+                        if (!is_live && rb > lb && count < cap) {
+                            count += collect_vis_inline_wrappers(full_text, base + lb, rb - lb,
+                                                                 out + count, cap - count, depth + 1);
+                        }
+                    }
+                    i = rp + 1;
+                    continue;
+                }
+            }
+        }
+
+        if (c == '<' && i + 3 < len && mp_ascii_ncasecmp(s + i, "<u>", 3) == 0) {
+            size_t close = (size_t)-1;
+            for (size_t j = i + 3; j + 4 <= len; j++) {
+                if (mp_ascii_ncasecmp(s + j, "</u>", 4) == 0) { close = j; break; }
+            }
+            if (close != (size_t)-1) {
+                MpInlineWrapper *w = &out[count++];
+                w->open_s       = base + i;
+                w->open_e       = base + i + 3;
+                w->close_s      = base + close;
+                w->close_e      = base + close + 4;
+                w->is_live_cell = false;
+                if (close > i + 3 && count < cap) {
+                    count += collect_vis_inline_wrappers(full_text, base + i + 3, close - (i + 3),
+                                                         out + count, cap - count, depth + 1);
+                }
+                i = close + 4;
+                continue;
+            }
+        }
+
+        if (c == '~' && i + 1 < len && s[i + 1] == '~') {
+            size_t close = (size_t)-1;
+            for (size_t j = i + 2; j + 1 < len; j++) {
+                if (s[j] == '~' && s[j + 1] == '~') { close = j; break; }
+            }
+            if (close != (size_t)-1 && close > i + 2) {
+                MpInlineWrapper *w = &out[count++];
+                w->open_s       = base + i;
+                w->open_e       = base + i + 2;
+                w->close_s      = base + close;
+                w->close_e      = base + close + 2;
+                w->is_live_cell = false;
+                if (count < cap) {
+                    count += collect_vis_inline_wrappers(full_text, base + i + 2, close - (i + 2),
+                                                         out + count, cap - count, depth + 1);
+                }
+                i = close + 2;
+                continue;
+            }
+        }
+
+        if ((c == '*' || c == '_') && i + 2 < len && s[i + 1] == c && s[i + 2] == c) {
+            size_t close = (size_t)-1;
+            for (size_t j = i + 3; j + 2 < len; j++) {
+                if (s[j] == c && s[j + 1] == c && s[j + 2] == c) { close = j; break; }
+            }
+            if (close != (size_t)-1 && close > i + 3) {
+                MpInlineWrapper *w = &out[count++];
+                w->open_s       = base + i;
+                w->open_e       = base + i + 3;
+                w->close_s      = base + close;
+                w->close_e      = base + close + 3;
+                w->is_live_cell = false;
+                if (count < cap) {
+                    count += collect_vis_inline_wrappers(full_text, base + i + 3, close - (i + 3),
+                                                         out + count, cap - count, depth + 1);
+                }
+                i = close + 3;
+                continue;
+            }
+        }
+
+        if ((c == '*' || c == '_') && i + 1 < len && s[i + 1] == c) {
+            bool ok_open = (c == '*') || (i == 0 || !isalnum((unsigned char)s[i - 1]));
+            if (ok_open && i + 2 < len && s[i + 2] != ' ' && s[i + 2] != '\t') {
+                size_t close = (size_t)-1;
+                for (size_t j = i + 2; j + 1 < len; j++) {
+                    if (s[j] == '\\' && j + 1 < len) { j++; continue; }
+                    if (s[j] == c && s[j + 1] == c && s[j - 1] != ' ' && s[j - 1] != '\t') {
+                        if (c == '*' || j + 2 >= len || !isalnum((unsigned char)s[j + 2])) {
+                            close = j;
+                            break;
+                        }
+                    }
+                }
+                if (close != (size_t)-1) {
+                    MpInlineWrapper *w = &out[count++];
+                    w->open_s       = base + i;
+                    w->open_e       = base + i + 2;
+                    w->close_s      = base + close;
+                    w->close_e      = base + close + 2;
+                    w->is_live_cell = false;
+                    if (count < cap) {
+                        count += collect_vis_inline_wrappers(full_text, base + i + 2, close - (i + 2),
+                                                             out + count, cap - count, depth + 1);
+                    }
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        if (c == '*' || c == '_') {
+            bool ok_open = (c == '*') || (i == 0 || !isalnum((unsigned char)s[i - 1]));
+            if (ok_open && i + 1 < len && s[i + 1] != ' ' && s[i + 1] != '\t' && s[i + 1] != c) {
+                size_t close = (size_t)-1;
+                for (size_t j = i + 1; j < len; j++) {
+                    if (s[j] == '\\' && j + 1 < len) { j++; continue; }
+                    if (s[j] == c && s[j - 1] != ' ' && s[j - 1] != '\t' &&
+                        (j + 1 >= len || s[j + 1] != c)) {
+                        if (c == '*' || j + 1 >= len || !isalnum((unsigned char)s[j + 1])) {
+                            close = j;
+                            break;
+                        }
+                    }
+                }
+                if (close != (size_t)-1) {
+                    MpInlineWrapper *w = &out[count++];
+                    w->open_s       = base + i;
+                    w->open_e       = base + i + 1;
+                    w->close_s      = base + close;
+                    w->close_e      = base + close + 1;
+                    w->is_live_cell = false;
+                    if (count < cap) {
+                        count += collect_vis_inline_wrappers(full_text, base + i + 1, close - (i + 1),
+                                                             out + count, cap - count, depth + 1);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+
+        i++;
+    }
+    return count;
+}
+
+static size_t collect_line_wrappers(const MpEditorView *ed, size_t line,
+                                    MpInlineWrapper *out, size_t cap) {
+    if (!ed || !ed->text || line >= ed->line_count) return 0;
+    if (editor_line_uses_inline_md(ed, line)) {
+        size_t c_off = editor_line_content_offset(ed, line);
+        size_t le    = editor_line_end_lf(ed, line);
+        if (le <= c_off) return 0;
+        return collect_vis_inline_wrappers(ed->text, c_off, le - c_off, out, cap, 0);
+    }
+    MpEditorView *mut = (MpEditorView *)ed;
+    if (mut->blocks_dirty) editor_rebuild_blocks(mut);
+    if (ed->block_count == 0) return 0;
+    size_t bi = editor_block_of_line(ed, line);
+    const MpVisBlock *b = &ed->blocks[bi];
+    if (b->kind == MP_VBLK_TABLE && line != b->line_start + 1 &&
+        b->table_cols > 0 && b->table_cols <= 32) {
+        size_t cell_s[32], cell_e[32];
+        size_t ls = ed->line_starts[line];
+        size_t le = editor_line_end_lf(ed, line);
+        size_t ncols = locate_table_row_cells(ed->text, ls, le, b->table_cols, cell_s, cell_e);
+        size_t total = 0;
+        for (size_t c = 0; c < ncols && total < cap; c++) {
+            if (cell_e[c] > cell_s[c]) {
+                total += collect_vis_inline_wrappers(ed->text, cell_s[c], cell_e[c] - cell_s[c],
+                                                     out + total, cap - total, 0);
+            }
+        }
+        return total;
+    }
+    return 0;
+}
+
+static bool push_strip_range(MpByteRange **arr, size_t *count, size_t *cap, size_t s, size_t e) {
+    if (e <= s) return true;
+    if (*count == *cap) {
+        size_t ncap = *cap ? (*cap * 2) : 16;
+        MpByteRange *p = (MpByteRange *)realloc(*arr, ncap * sizeof(MpByteRange));
+        if (!p) return false;
+        *arr = p;
+        *cap = ncap;
+    }
+    (*arr)[*count].start = s;
+    (*arr)[*count].end   = e;
+    (*count)++;
+    return true;
+}
+
+static void collect_line_orphan_strips(const MpEditorView *ed, size_t line,
+                                       const MpByteRange *matches, size_t match_count,
+                                       size_t *io_m_lo, size_t rep_len,
+                                       MpByteRange **strips, size_t *strip_count, size_t *strip_cap) {
+    size_t ls = ed->line_starts[line];
+    size_t le = editor_line_end_lf(ed, line);
+    while (*io_m_lo < match_count && matches[*io_m_lo].end <= ls) (*io_m_lo)++;
+    if (*io_m_lo >= match_count || matches[*io_m_lo].start >= le) return;
+
+    MpInlineWrapper wraps[128];
+    size_t nw = collect_line_wrappers(ed, line, wraps, 128);
+    for (size_t wi = 0; wi < nw; wi++) {
+        const MpInlineWrapper *w = &wraps[wi];
+        bool open_touched  = false;
+        bool close_touched = false;
+        bool empty_wrap    = false;
+
+        for (size_t mi = *io_m_lo; mi < match_count; mi++) {
+            size_t ms = matches[mi].start;
+            size_t me = matches[mi].end;
+            if (ms >= w->close_e) break;
+            if (me <= w->open_s) continue;
+            if (ms < w->open_e && me > w->open_s) open_touched = true;
+            if (ms < w->close_e && me > w->close_s) close_touched = true;
+            if (rep_len == 0 && !w->is_live_cell && ms == w->open_e && me == w->close_s) {
+                empty_wrap = true;
+            }
+        }
+
+        if (empty_wrap) {
+            push_strip_range(strips, strip_count, strip_cap, w->open_s, w->open_e);
+            push_strip_range(strips, strip_count, strip_cap, w->close_s, w->close_e);
+        } else {
+            if (close_touched && !open_touched) {
+                push_strip_range(strips, strip_count, strip_cap, w->open_s, w->open_e);
+            }
+            if (open_touched && !close_touched) {
+                push_strip_range(strips, strip_count, strip_cap, w->close_s, w->close_e);
+            }
+            if (open_touched) {
+                push_strip_range(strips, strip_count, strip_cap, w->open_s, w->open_e);
+            }
+            if (close_touched) {
+                push_strip_range(strips, strip_count, strip_cap, w->close_s, w->close_e);
+            }
+        }
+    }
+}
+
+static void collect_orphan_delim_strips(const MpEditorView *ed,
+                                        const MpByteRange *matches, size_t match_count,
+                                        size_t rep_len,
+                                        MpByteRange **out_strips, size_t *out_count) {
+    *out_strips = NULL;
+    *out_count  = 0;
+    if (!ed || ed->mode != MP_MODE_FORMATTED || !ed->text || match_count == 0) return;
+
+    MpByteRange *strips = NULL;
+    size_t count = 0, cap = 0;
+    size_t m_lo = 0;
+    bool has_last = false;
+    size_t last_line = 0;
+
+    for (size_t i = 0; i < match_count; i++) {
+        size_t l0 = editor_line_of_offset(ed, matches[i].start);
+        size_t l1 = editor_line_of_offset(ed, matches[i].end);
+        if (!has_last || l0 > last_line) {
+            collect_line_orphan_strips(ed, l0, matches, match_count, &m_lo, rep_len,
+                                       &strips, &count, &cap);
+            last_line = l0;
+            has_last = true;
+        }
+        if (l1 > last_line) {
+            collect_line_orphan_strips(ed, l1, matches, match_count, &m_lo, rep_len,
+                                       &strips, &count, &cap);
+            last_line = l1;
+        }
+    }
+
+    if (count > 1) {
+        qsort(strips, count, sizeof(MpByteRange), cmp_byte_range);
+        size_t w = 0;
+        for (size_t r = 0; r < count; r++) {
+            if (w > 0 && strips[r].start <= strips[w - 1].end) {
+                if (strips[r].end > strips[w - 1].end) strips[w - 1].end = strips[r].end;
+            } else {
+                strips[w++] = strips[r];
+            }
+        }
+        count = w;
+    }
+
+    *out_strips = strips;
+    *out_count  = count;
+}
+
+static void emit_merged_replacements(const char *src, size_t range_start, size_t range_end,
+                                     const MpByteRange *matches, size_t match_count,
+                                     const MpByteRange *strips, size_t strip_count,
+                                     const char *rep, size_t rep_len,
+                                     MpBuf *out, size_t *out_last_rep_end) {
+    size_t cursor = range_start;
+    size_t mi = 0, di = 0;
+    size_t last_rep_end = range_start;
+
+    while (mi < match_count || di < strip_count) {
+        while (di < strip_count && strips[di].end <= cursor) di++;
+        while (mi < match_count && matches[mi].end <= cursor) mi++;
+        if (mi >= match_count && di >= strip_count) break;
+
+        bool has_m = (mi < match_count);
+        bool has_d = (di < strip_count);
+        size_t m_s = has_m ? matches[mi].start : (size_t)-1;
+        size_t d_s = has_d ? ((strips[di].start > cursor) ? strips[di].start : cursor) : (size_t)-1;
+
+        if (has_m && (!has_d || m_s <= d_s)) {
+            if (m_s > cursor) mp_buf_push_bytes(out, src + cursor, m_s - cursor);
+            if (rep_len > 0) mp_buf_push_bytes(out, rep, rep_len);
+            last_rep_end = range_start + out->len;
+            cursor = matches[mi].end;
+            mi++;
+        } else {
+            if (d_s > cursor) mp_buf_push_bytes(out, src + cursor, d_s - cursor);
+            size_t skip_to = strips[di].end;
+            if (has_m && m_s < skip_to) skip_to = m_s;
+            if (skip_to > cursor) cursor = skip_to;
+            if (cursor >= strips[di].end) di++;
+        }
+    }
+
+    if (cursor < range_end) {
+        mp_buf_push_bytes(out, src + cursor, range_end - cursor);
+    }
+    if (out_last_rep_end) *out_last_rep_end = last_rep_end;
+}
+
 bool mp_editor_replace_range(MpEditorView *ed, size_t from, size_t to,
                              const char *replacement, size_t rep_len) {
     if (!ed) return false;
     if (!replacement) { replacement = ""; rep_len = 0; }
     size_t lf_from = editor_body_to_lf_offset(ed, from);
     size_t lf_to   = editor_body_to_lf_offset(ed, to);
+    if (lf_to < lf_from) { size_t tmp = lf_from; lf_from = lf_to; lf_to = tmp; }
     size_t lf_rep_len = 0;
     char *lf_rep = normalize_to_lf(replacement, rep_len, &lf_rep_len);
     if (!lf_rep) return false;
-    bool ok = editor_apply_edit(ed, lf_from, lf_to, lf_rep, lf_rep_len,
-                                lf_from + lf_rep_len, lf_from + lf_rep_len, true, false, true);
+
+    bool ok = false;
+    if (ed->mode == MP_MODE_FORMATTED && lf_to > lf_from) {
+        MpByteRange single = { lf_from, lf_to };
+        MpByteRange *strips = NULL;
+        size_t strip_count = 0;
+        collect_orphan_delim_strips(ed, &single, 1, lf_rep_len, &strips, &strip_count);
+        if (strip_count > 0) {
+            size_t min_pos = (strips[0].start < lf_from) ? strips[0].start : lf_from;
+            size_t max_pos = (strips[strip_count - 1].end > lf_to) ? strips[strip_count - 1].end : lf_to;
+            MpBuf merged;
+            mp_buf_init(&merged);
+            size_t caret_after = min_pos;
+            emit_merged_replacements(ed->text, min_pos, max_pos, &single, 1,
+                                     strips, strip_count, lf_rep, lf_rep_len,
+                                     &merged, &caret_after);
+            if (!merged.oom) {
+                ok = editor_apply_edit(ed, min_pos, max_pos,
+                                       merged.data ? merged.data : "", merged.len,
+                                       caret_after, caret_after, true, false, true);
+            }
+            mp_buf_free(&merged);
+            free(strips);
+            free(lf_rep);
+            return ok;
+        }
+        free(strips);
+    }
+
+    ok = editor_apply_edit(ed, lf_from, lf_to, lf_rep, lf_rep_len,
+                           lf_from + lf_rep_len, lf_from + lf_rep_len, true, false, true);
     free(lf_rep);
     return ok;
 }
@@ -6290,33 +6775,51 @@ size_t mp_editor_replace_all(MpEditorView *ed, const MpFindMatch *matches,
     char *lf_rep = normalize_to_lf(replacement, rep_len, &lf_rep_len);
     if (!lf_rep) return 0;
 
-    MpBuf out;
-    mp_buf_init(&out);
+    MpByteRange *m_ranges = (MpByteRange *)malloc(match_count * sizeof(MpByteRange));
+    if (!m_ranges) { free(lf_rep); return 0; }
+
     size_t cursor = 0;
     size_t replaced = 0;
-
     for (size_t i = 0; i < match_count; i++) {
         size_t s = editor_body_to_lf_offset(ed, matches[i].start);
         size_t e = editor_body_to_lf_offset(ed, matches[i].end);
         if (s < cursor || e < s || e > ed->len) continue;
-        if (s > cursor) mp_buf_push_bytes(&out, ed->text + cursor, s - cursor);
-        if (lf_rep_len > 0) mp_buf_push_bytes(&out, lf_rep, lf_rep_len);
+        m_ranges[replaced].start = s;
+        m_ranges[replaced].end   = e;
         cursor = e;
         replaced++;
     }
-    if (cursor < ed->len) {
-        mp_buf_push_bytes(&out, ed->text + cursor, ed->len - cursor);
+
+    if (replaced == 0) {
+        free(m_ranges);
+        free(lf_rep);
+        return 0;
     }
 
-    if (replaced > 0 && !out.oom) {
+    MpByteRange *strips = NULL;
+    size_t strip_count = 0;
+    if (ed->mode == MP_MODE_FORMATTED) {
+        collect_orphan_delim_strips(ed, m_ranges, replaced, lf_rep_len, &strips, &strip_count);
+    }
+
+    MpBuf out;
+    mp_buf_init(&out);
+    emit_merged_replacements(ed->text, 0, ed->len, m_ranges, replaced,
+                             strips, strip_count, lf_rep, lf_rep_len, &out, NULL);
+
+    if (!out.oom) {
         size_t final_pos = clamp_size(ed->caret, out.len);
         if (!editor_apply_edit(ed, 0, ed->len, out.data ? out.data : "", out.len,
                                final_pos, final_pos, true, false, false)) {
             replaced = 0;
         }
+    } else {
+        replaced = 0;
     }
 
     mp_buf_free(&out);
+    free(strips);
+    free(m_ranges);
     free(lf_rep);
     return replaced;
 }

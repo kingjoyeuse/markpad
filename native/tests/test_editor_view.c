@@ -524,8 +524,8 @@ static void test_markdown_input_rules_and_wysiwyg(MpEditorView *ed, TestCbState 
     RECT crc;
     GetClientRect(hwnd, &crc);
     UINT dpi = mp_os_get_dpi(hwnd);
-    int pad_x = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(40, dpi);
-    int pad_y = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(24, dpi);
+    int pad_x = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(38, dpi);
+    int pad_y = (crc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(22, dpi);
     int box_right = crc.right - pad_x;
     int box_top = pad_y + mp_os_scale(4, dpi);
     int copy_x = box_right - mp_os_scale(8, dpi) - mp_os_scale(12, dpi);
@@ -549,9 +549,9 @@ static void test_flush_left_margins_wide_window(MpEditorView *ed, const MpFonts 
     assert(mp_editor_set_body(ed, "- [ ] Wide flush-left check", 27, MP_MODE_FORMATTED));
     force_paint(hwnd);
 
-    /* pad_x MUST be 40dp (<= 48dp), NEVER centered at ~550dp! */
-    int pad_x_wide = mp_os_scale(40, dpi);
-    int pad_y_wide = mp_os_scale(24, dpi);
+    /* pad_x MUST be 38dp (<= 48dp), NEVER centered at ~550dp! */
+    int pad_x_wide = mp_os_scale(38, dpi);
+    int pad_y_wide = mp_os_scale(22, dpi);
     assert(pad_x_wide <= mp_os_scale(48, dpi));
 
     /* Clicking old centered X (~550dp) MUST NOT toggle the checkbox */
@@ -595,8 +595,8 @@ static void test_interactive_checkbox_zoom_wrap_and_unicode(MpEditorView *ed, co
     int body_lh = measure_test_body_lh(hwnd, fonts->body, dpi);
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int pad_x = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(40, dpi);
-    int pad_y = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(24, dpi);
+    int pad_x = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(22, dpi) : mp_os_scale(38, dpi);
+    int pad_y = (rc.right <= mp_os_scale(800, dpi)) ? mp_os_scale(20, dpi) : mp_os_scale(22, dpi);
     memset(cbs, 0, sizeof(*cbs));
 
     /* Word wrap toggle & Ctrl+Wheel zoom callback */
@@ -821,8 +821,8 @@ static void test_p0_1_heading_navigation_and_caret(MpEditorView *ed, const MpPal
     SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
     force_paint(hwnd);
     UINT dpi = mp_os_get_dpi(hwnd);
-    int tx = mp_os_scale(40, dpi) + mp_os_scale(10, dpi);
-    int ty = mp_os_scale(24, dpi) + mp_os_scale(14, dpi);
+    int tx = mp_os_scale(38, dpi) + mp_os_scale(10, dpi);
+    int ty = mp_os_scale(22, dpi) + mp_os_scale(14, dpi);
     SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(tx, ty));
     SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty));
     SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(tx, ty));
@@ -1034,6 +1034,223 @@ static void test_p1_4_and_p1_5_formatted_find_and_status(MpEditorView *ed) {
     assert(st.caret_col == 8);
 }
 
+static void test_p2_editor_polish(MpEditorView *ed) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    MpFindOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    MpFindResult res;
+    MpEditorStatus st;
+    char *sel = NULL;
+    char *body = NULL;
+    size_t slen = 0, rf = 0, rt = 0;
+
+    /* P2-A: mp_editor_get_selection_text projects through visible text in Formatted mode,
+     * and preserves raw Markdown verbatim in Raw mode. */
+    {
+        const char *live_expr = "[1815](#markpad-cell-c1) * 2";
+        assert(mp_editor_set_body(ed, live_expr, strlen(live_expr), MP_MODE_FORMATTED));
+        mp_editor_select_range(ed, 0, strlen(live_expr), false);
+        sel = mp_editor_get_selection_text(ed, &slen);
+        assert(sel && slen == 8 && strcmp(sel, "1815 * 2") == 0);
+        free(sel);
+
+        /* Starting inside live label byte 1 also returns clean visible text */
+        mp_editor_select_range(ed, 1, strlen(live_expr), false);
+        sel = mp_editor_get_selection_text(ed, &slen);
+        assert(sel && slen == 8 && strcmp(sel, "1815 * 2") == 0);
+        free(sel);
+
+        assert(mp_editor_switch_mode(ed, MP_MODE_RAW));
+        mp_editor_select_range(ed, 0, strlen(live_expr), false);
+        sel = mp_editor_get_selection_text(ed, &slen);
+        assert(sel && slen == strlen(live_expr) && strcmp(sel, live_expr) == 0);
+        free(sel);
+
+        const char *bold_expr = "**1250** * 2";
+        assert(mp_editor_set_body(ed, bold_expr, strlen(bold_expr), MP_MODE_FORMATTED));
+        mp_editor_select_range(ed, 0, strlen(bold_expr), false);
+        sel = mp_editor_get_selection_text(ed, &slen);
+        assert(sel && slen == 8 && strcmp(sel, "1250 * 2") == 0);
+        free(sel);
+
+        assert(mp_editor_switch_mode(ed, MP_MODE_RAW));
+        mp_editor_select_range(ed, 0, strlen(bold_expr), false);
+        sel = mp_editor_get_selection_text(ed, &slen);
+        assert(sel && slen == strlen(bold_expr) && strcmp(sel, bold_expr) == 0);
+        free(sel);
+    }
+
+    /* P2-B: Cross-delimiter Formatted Replace strips orphaned delimiters cleanly,
+     * while single-run replacements preserve their surrounding marks. */
+    {
+        /* Starts inside ** and ends outside: "**Launch** Notes" -> "Release Plan" */
+        assert(mp_editor_set_body(ed, "**Launch** Notes", 16, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        /* Single Undo cleanly restores original "**Launch** Notes" */
+        mp_editor_undo(ed);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "**Launch** Notes") == 0);
+        free(body);
+
+        /* Heading prefix preserved when stripping orphaned **: "# **Launch** Notes" -> "# Release Plan" */
+        assert(mp_editor_set_body(ed, "# **Launch** Notes", 18, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "# Release Plan") == 0);
+        free(body);
+
+        /* Starts outside and ends inside **: "Notes **Launch**" -> "Release Plan" */
+        assert(mp_editor_set_body(ed, "Notes **Launch**", 16, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Notes Launch", 12, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        /* Crosses <u>, ~~, `, and two wrappers (**Launch** *Notes*) cleanly */
+        assert(mp_editor_set_body(ed, "<u>Hello</u> world", 18, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Hello world", 11, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        assert(mp_editor_set_body(ed, "Notes ~~old~~", 13, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Notes old", 9, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        assert(mp_editor_set_body(ed, "`code` text", 11, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "code text", 9, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        assert(mp_editor_set_body(ed, "**Launch** *Notes*", 18, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan") == 0);
+        free(body);
+
+        /* Non-adjacent mid-run cross: "**Pre Launch** Notes" -> "Pre Release Plan" */
+        assert(mp_editor_set_body(ed, "**Pre Launch** Notes", 20, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Release Plan", 12));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Pre Release Plan") == 0);
+        free(body);
+
+        /* Single-run replacement preserves surrounding marks: "**Title**" -> "**Header**" */
+        assert(mp_editor_set_body(ed, "**Title**", 9, MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Title", 5, &opts, &res));
+        assert(res.count == 1);
+        assert(mp_editor_replace_range(ed, res.items[0].start, res.items[0].end, "Header", 6));
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "**Header**") == 0);
+        free(body);
+
+        /* Replace All across multiple cross-delimiter matches */
+        const char *all_doc = "**Launch** Notes and **Launch** Notes";
+        assert(mp_editor_set_body(ed, all_doc, strlen(all_doc), MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Launch Notes", 12, &opts, &res));
+        assert(res.count == 2);
+        assert(mp_editor_replace_all(ed, res.items, res.count, "Release Plan", 12) == 2);
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "Release Plan and Release Plan") == 0);
+        free(body);
+
+        /* Replace All single-run preserves marks */
+        const char *all_single = "**Title** and **Title**";
+        assert(mp_editor_set_body(ed, all_single, strlen(all_single), MP_MODE_FORMATTED));
+        mp_find_result_init(&res);
+        assert(mp_editor_find_matches(ed, "Title", 5, &opts, &res));
+        assert(res.count == 2);
+        assert(mp_editor_replace_all(ed, res.items, res.count, "Header", 6) == 2);
+        mp_find_result_free(&res);
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "**Header** and **Header**") == 0);
+        free(body);
+    }
+
+    /* P2-C: Raw -> Formatted mode switch immediately clamps caret & anchor >= c_off */
+    {
+        assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_RAW));
+        mp_editor_select_range(ed, 0, 0, false);
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 0 && rt == 0);
+
+        assert(mp_editor_switch_mode(ed, MP_MODE_FORMATTED));
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 2 && rt == 2);
+
+        /* Typing immediately keeps H1 intact! */
+        type_ascii(hwnd, "X");
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "# XHello") == 0);
+        free(body);
+        mp_editor_get_status(ed, &st);
+        assert(st.active_heading == 1);
+
+        /* Raw selection [0..7] on "# Hello" clamps anchor to 2 while keeping caret at 7 */
+        assert(mp_editor_set_body(ed, "# Hello", 7, MP_MODE_RAW));
+        mp_editor_select_range(ed, 0, 7, false);
+        assert(mp_editor_switch_mode(ed, MP_MODE_FORMATTED));
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 2 && rt == 7);
+        type_ascii(hwnd, "World");
+        body = mp_editor_get_body(ed, NULL);
+        assert(body && strcmp(body, "# World") == 0);
+        free(body);
+        mp_editor_get_status(ed, &st);
+        assert(st.active_heading == 1);
+
+        /* Task list raw col 0 -> Formatted clamps to c_off = 6 */
+        assert(mp_editor_set_body(ed, "- [ ] Task", 10, MP_MODE_RAW));
+        mp_editor_select_range(ed, 0, 0, false);
+        assert(mp_editor_switch_mode(ed, MP_MODE_FORMATTED));
+        mp_editor_get_selection_range(ed, &rf, &rt);
+        assert(rf == 6 && rt == 6);
+    }
+}
+
 static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
                                         const MpPalette *pal, const MpFonts *fonts) {
     const char *rich =
@@ -1144,6 +1361,7 @@ int main(void) {
     test_p1_2_inline_delimiters_and_combined_marks(ed, &pal);
     test_p1_3_heading_enter_at_start(ed);
     test_p1_4_and_p1_5_formatted_find_and_status(ed);
+    test_p2_editor_polish(ed);
     test_flush_left_margins_wide_window(ed, &fonts);
     test_live_links_and_callbacks(ed, &cbs_state);
     test_find_highlights_and_replace(ed);
