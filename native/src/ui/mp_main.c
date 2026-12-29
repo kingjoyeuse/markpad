@@ -2581,7 +2581,7 @@ static void mb_paint(MpWindow *w) {
     HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
     HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
-    COLORREF bg_col = g_app.pal.is_dark ? g_app.pal.chrome : RGB(0xFF, 0xFF, 0xFF);
+    COLORREF bg_col = g_app.pal.is_dark ? RGB(0x1F, 0x1F, 0x1F) : RGB(0xFF, 0xFF, 0xFF);
     mp_fill_rect(mem, &rc, bg_col);
     RECT bot = { 0, height - 1, width, height };
     mp_fill_rect(mem, &bot, g_app.pal.line);
@@ -2698,7 +2698,7 @@ static int mp_icon_stroke(UINT dpi) {
 
 static int tb_measure_mode_width(const MpWindow *w, bool show_hint, bool compact) {
     UINT dpi = w->dpi;
-    int base = mp_os_scale(show_hint ? 164 : (compact ? 94 : 102), dpi);
+    int base = mp_os_scale(show_hint ? 136 : (compact ? 86 : 94), dpi);
     if (!w->hwnd_toolbar) return base;
     HDC hdc = GetDC(w->hwnd_toolbar);
     if (!hdc) return base;
@@ -2708,7 +2708,7 @@ static int tb_measure_mode_width(const MpWindow *w, bool show_hint, bool compact
     const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
 
     SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
-    HGDIOBJ of = SelectObject(hdc, w->fonts.ui_bar_bold);
+    HGDIOBJ of = SelectObject(hdc, is_raw ? w->fonts.ui_bar_bold : w->fonts.ui_bold);
     GetTextExtentPoint32W(hdc, icon, (int)wcslen(icon), &s_icon);
     SelectObject(hdc, w->fonts.ui_bar);
     GetTextExtentPoint32W(hdc, lbl, (int)wcslen(lbl), &s_lbl);
@@ -2723,7 +2723,7 @@ static int tb_measure_mode_width(const MpWindow *w, bool show_hint, bool compact
     int gap = mp_os_scale(7, dpi);
     int total = pad_x * 2 + s_icon.cx + gap + s_lbl.cx;
     if (show_hint) {
-        total += mp_os_scale(10, dpi) + 1 + mp_os_scale(8, dpi) + s_key.cx;
+        total += mp_os_scale(8, dpi) + 1 + mp_os_scale(8, dpi) + s_key.cx;
     }
     return total > base ? total : base;
 }
@@ -2757,9 +2757,9 @@ static void tb_compute_layout(MpWindow *w, int width, int height) {
     int limit_x = pill_left - mp_os_scale(compact ? 6 : 10, dpi);
     int x = pad_x;
 
-    int block_w = mp_os_scale(compact ? 82 : (medium ? 99 : 125), dpi);
+    int block_w = mp_os_scale(compact ? 82 : (medium ? 99 : 120), dpi);
     int std_w   = mp_os_scale(compact ? 24 : (medium ? 27 : 30), dpi);
-    int html_w  = mp_os_scale(compact ? 34 : (medium ? 36 : 40), dpi);
+    int html_w  = mp_os_scale(compact ? 32 : (medium ? 34 : 36), dpi);
 
     static const struct { ToolbarItem id; bool sep_after; } ITEMS[] = {
         { TB_ITEM_BLOCK,     true  },
@@ -3152,7 +3152,8 @@ static void tb_paint(MpWindow *w) {
         const wchar_t *lbl  = is_raw ? L"Raw" : L"Formatted";
 
         SIZE s_icon = { 0, 0 }, s_lbl = { 0, 0 }, s_key = { 0, 0 };
-        HGDIOBJ of = SelectObject(mem, w->fonts.ui_bar_bold);
+        HFONT icon_f = is_raw ? w->fonts.ui_bar_bold : w->fonts.ui_bold;
+        HGDIOBJ of = SelectObject(mem, icon_f);
         GetTextExtentPoint32W(mem, icon, (int)wcslen(icon), &s_icon);
         SelectObject(mem, w->fonts.ui_bar);
         GetTextExtentPoint32W(mem, lbl, (int)wcslen(lbl), &s_lbl);
@@ -3168,7 +3169,7 @@ static void tb_paint(MpWindow *w) {
         int cx = r->left + ((r->right - r->left) - content_w) / 2;
         if (cx < r->left + mp_os_scale(6, dpi)) cx = r->left + mp_os_scale(6, dpi);
 
-        SelectObject(mem, w->fonts.ui_bar_bold);
+        SelectObject(mem, icon_f);
         SetTextColor(mem, g_app.pal.accent);
         RECT ir = { cx, r->top, cx + s_icon.cx + 2, r->bottom };
         DrawTextW(mem, icon, -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);

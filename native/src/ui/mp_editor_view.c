@@ -176,6 +176,9 @@ struct MpEditorView {
     int               raw_char_w;
     int               body_line_h;
     int               body_space_w;
+    int               h_line_h[4];
+    bool              has_active_ghost_table;
+    size_t            active_ghost_table_idx;
 
     /* Selection & remembered caret (LF byte offsets, preserved while unfocused!) */
     size_t            anchor;
@@ -791,6 +794,59 @@ static bool scan_hr_line(const char *s, size_t n) {
     return cnt >= 3;
 }
 
+static COLORREF editor_blend_color(COLORREF fg, COLORREF bg, int alpha_pct) {
+    int r = (GetRValue(fg) * alpha_pct + GetRValue(bg) * (100 - alpha_pct)) / 100;
+    int g = (GetGValue(fg) * alpha_pct + GetGValue(bg) * (100 - alpha_pct)) / 100;
+    int b = (GetBValue(fg) * alpha_pct + GetBValue(bg) * (100 - alpha_pct)) / 100;
+    return RGB(r, g, b);
+}
+
+static bool table_shows_ghosts(const MpEditorView *ed, size_t bi, const MpVisBlock *b) {
+    if (!ed || !b || b->kind != MP_VBLK_TABLE) return false;
+    if (ed->ghost_active && ed->ghost_block_idx == bi) return true;
+    if (!ed->focused) return false;
+    return (ed->caret >= b->src_start && ed->caret <= b->src_end);
+}
+
+static void editor_sync_table_ghost_layout(MpEditorView *ed) {
+    if (!ed || ed->mode != MP_MODE_FORMATTED) return;
+    if (ed->blocks_dirty) editor_rebuild_blocks(ed);
+    bool has = false;
+    size_t idx = 0;
+    for (size_t i = 0; i < ed->block_count; i++) {
+        if (table_shows_ghosts(ed, i, &ed->blocks[i])) {
+            has = true;
+            idx = i;
+            break;
+        }
+    }
+    if (has != ed->has_active_ghost_table || (has && idx != ed->active_ghost_table_idx)) {
+        ed->has_active_ghost_table = has;
+        ed->active_ghost_table_idx = idx;
+        ed->layout_dirty = true;
+        editor_ensure_layout(ed);
+    }
+}
+
+static bool scan_quote_prefix(const char *s, size_t n, int *out_depth, size_t *out_after) {
+    size_t p = 0;
+    int qd = 0;
+    while (p < n) {
+        size_t sp = 0;
+        while (p + sp < n && sp < 3 && s[p + sp] == ' ') sp++;
+        if (p + sp < n && s[p + sp] == '>') {
+            p += sp + 1;
+            qd++;
+            if (p < n && s[p] == ' ') p++;
+        } else {
+            break;
+        }
+    }
+    if (out_depth) *out_depth = qd;
+    if (out_after) *out_after = p;
+    return qd > 0;
+}
+
 static bool scan_table_delim(const char *s, size_t n) {
     if (n == 0) return false;
     size_t i = 0;
@@ -917,6 +973,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
     if (ed->line_count == 0) return;
 
     const char *s = ed->text ? ed->text : "";
+    int active_quote_depth = 0;
     size_t i = 0;
     while (i < ed->line_count) {
         size_t ls = ed->line_starts[i];
@@ -925,6 +982,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
         size_t llen = le - ls;
 
         if (line_is_blank_s(line, llen)) {
+            active_quote_depth = 0;
             MpVisBlock *b = push_vis_block(ed, MP_VBLK_BLANK);
             if (!b) return;
             b->line_start = i;
@@ -968,6 +1026,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
                  * keep visible as a paragraph until Enter inserts the closing fence. */
                 i = start_line;
             } else {
+                active_quote_depth = 0;
                 MpVisBlock *b = push_vis_block(ed, MP_VBLK_CODE);
                 if (!b) return;
                 b->line_start      = start_line;
@@ -991,6 +1050,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
         int hlevel = 0;
         size_t hrel = 0;
         if (scan_atx_heading(line, llen, &hlevel, &hrel)) {
+            active_quote_depth = 0;
             MpVisBlock *b = push_vis_block(ed, MP_VBLK_HEADING);
             if (!b) return;
             b->line_start     = i;
@@ -1005,6 +1065,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
 
         /* 3. Horizontal rule */
         if (scan_hr_line(line, llen)) {
+            active_quote_depth = 0;
             MpVisBlock *b = push_vis_block(ed, MP_VBLK_HR);
             if (!b) return;
             b->line_start     = i;
@@ -1016,38 +1077,62 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
             continue;
         }
 
-        /* 4. Markdown Table (header + delimiter + body rows) */
+        /* 4. Markdown Table (standalone, explicitly quoted "> | ...", or lazy blockquote continuation) */
         if (i + 1 < ed->line_count) {
+            int qd0 = 0, qd1 = 0;
+            size_t qp0 = 0, qp1 = 0;
+            scan_quote_prefix(line, llen, &qd0, &qp0);
+            const char *tline = line + qp0;
+            size_t tlen = llen - qp0;
+
             size_t nls = ed->line_starts[i + 1];
             size_t nle = editor_line_end_lf(ed, i + 1);
-            const char *nline = s + nls;
-            size_t nlen = nle - nls;
-            if (memchr(nline, '-', nlen) != NULL &&
-                (memchr(line, '|', llen) != NULL || memchr(nline, '|', nlen) != NULL) &&
+            const char *nraw = s + nls;
+            size_t nraw_len = nle - nls;
+            scan_quote_prefix(nraw, nraw_len, &qd1, &qp1);
+            const char *nline = nraw + qp1;
+            size_t nlen = nraw_len - qp1;
+
+            bool quote_ok = (qd0 == qd1) || (qd0 > 0 && qd1 == 0);
+            if (quote_ok &&
+                memchr(nline, '-', nlen) != NULL &&
+                (memchr(tline, '|', tlen) != NULL || memchr(nline, '|', nlen) != NULL) &&
                 scan_table_delim(nline, nlen)) {
-                size_t hcols = mp_md_count_table_cells(line, llen);
+                size_t hcols = mp_md_count_table_cells(tline, tlen);
                 size_t dcols = mp_md_count_table_cells(nline, nlen);
                 if (hcols > 0 && hcols == dcols) {
+                    int eff_qd = (qd0 > 0) ? qd0 : active_quote_depth;
                     size_t start_line = i;
                     size_t j = i + 2;
                     while (j < ed->line_count) {
                         size_t rls = ed->line_starts[j];
                         size_t rle = editor_line_end_lf(ed, j);
-                        if (line_is_blank_s(s + rls, rle - rls)) break;
-                        if (mp_is_fence_open(s + rls, rle - rls, NULL)) break;
-                        if (scan_hr_line(s + rls, rle - rls)) break;
-                        if (scan_atx_heading(s + rls, rle - rls, NULL, NULL)) break;
-                        if (memchr(s + rls, '|', rle - rls) == NULL) break;
+                        const char *rr = s + rls;
+                        size_t rrn = rle - rls;
+                        if (qd0 > 0) {
+                            int rqd = 0;
+                            size_t rqp = 0;
+                            scan_quote_prefix(rr, rrn, &rqd, &rqp);
+                            rr += rqp;
+                            rrn -= rqp;
+                        }
+                        if (line_is_blank_s(rr, rrn)) break;
+                        if (mp_is_fence_open(rr, rrn, NULL)) break;
+                        if (scan_hr_line(rr, rrn)) break;
+                        if (scan_atx_heading(rr, rrn, NULL, NULL)) break;
+                        if (memchr(rr, '|', rrn) == NULL) break;
                         j++;
                     }
                     MpVisBlock *b = push_vis_block(ed, MP_VBLK_TABLE);
                     if (!b) return;
-                    b->line_start = start_line;
-                    b->line_end   = j - 1;
-                    b->src_start  = ls;
-                    b->src_end    = editor_line_end_lf(ed, j - 1);
-                    b->table_cols = hcols;
-                    b->table_rows = 1 + (j - (start_line + 2));
+                    b->line_start  = start_line;
+                    b->line_end    = j - 1;
+                    b->src_start   = ls;
+                    b->src_end     = editor_line_end_lf(ed, j - 1);
+                    b->quote_depth = eff_qd;
+                    b->table_cols  = hcols;
+                    b->table_rows  = 1 + (j - (start_line + 2));
+                    active_quote_depth = eff_qd;
                     i = j;
                     continue;
                 }
@@ -1056,15 +1141,9 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
 
         /* 5. Blockquote line */
         {
-            size_t p = 0;
-            while (p < llen && p < 3 && line[p] == ' ') p++;
-            if (p < llen && line[p] == '>') {
-                int qd = 0;
-                while (p < llen && line[p] == '>') {
-                    qd++;
-                    p++;
-                    if (p < llen && line[p] == ' ') p++;
-                }
+            int qd = 0;
+            size_t qp = 0;
+            if (scan_quote_prefix(line, llen, &qd, &qp)) {
                 MpVisBlock *b = push_vis_block(ed, MP_VBLK_BLOCKQUOTE);
                 if (!b) return;
                 b->line_start     = i;
@@ -1072,7 +1151,8 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
                 b->src_start      = ls;
                 b->src_end        = le;
                 b->quote_depth    = qd;
-                b->content_offset = ls + p;
+                b->content_offset = ls + qp;
+                active_quote_depth = qd;
                 i++;
                 continue;
             }
@@ -1086,6 +1166,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
             bool checked = false;
             size_t cb_rel = 0, ct_rel = 0;
             if (scan_list_item(line, llen, &lk, &mk, &onum, &checked, &depth, &cb_rel, &ct_rel)) {
+                active_quote_depth = 0;
                 MpVisBlock *b = push_vis_block(ed, MP_VBLK_LIST_ITEM);
                 if (!b) return;
                 b->line_start      = i;
@@ -1106,6 +1187,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
 
         /* 7. 4-space indented code block (NOT tab-indented paragraphs!) */
         if (llen >= 4 && memcmp(line, "    ", 4) == 0) {
+            active_quote_depth = 0;
             size_t start_line = i;
             size_t j = i + 1;
             while (j < ed->line_count) {
@@ -1134,6 +1216,7 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
 
         /* 8. HTML block */
         if (scan_html_block_line(line, llen)) {
+            active_quote_depth = 0;
             size_t start_line = i;
             size_t j = i + 1;
             if (llen >= 4 && memcmp(line, "<!--", 4) == 0 && strstr(line, "-->") == NULL) {
@@ -1167,7 +1250,20 @@ static void editor_rebuild_blocks(MpEditorView *ed) {
             continue;
         }
 
-        /* 8. Paragraph line */
+        /* 9. Paragraph line (or lazy blockquote continuation if immediately following a blockquote) */
+        if (active_quote_depth > 0) {
+            MpVisBlock *b = push_vis_block(ed, MP_VBLK_BLOCKQUOTE);
+            if (!b) return;
+            b->line_start     = i;
+            b->line_end       = i;
+            b->src_start      = ls;
+            b->src_end        = le;
+            b->quote_depth    = active_quote_depth;
+            b->content_offset = ls;
+            i++;
+            continue;
+        }
+
         MpVisBlock *b = push_vis_block(ed, MP_VBLK_PARAGRAPH);
         if (!b) return;
         b->line_start     = i;
@@ -1752,7 +1848,11 @@ static void editor_refresh_metrics(MpEditorView *ed) {
     HDC hdc = GetDC(ed->hwnd);
     if (!hdc) return;
     ed->raw_line_h  = measure_font_height(hdc, ed->fonts->code, &ed->raw_char_w) + mp_os_scale(4, ed->dpi);
-    ed->body_line_h = measure_font_height(hdc, ed->fonts->body, NULL) + mp_os_scale(6, ed->dpi);
+    ed->body_line_h = measure_font_height(hdc, ed->fonts->body, NULL) + mp_os_scale(4, ed->dpi);
+    ed->h_line_h[0] = measure_font_height(hdc, ed->fonts->h1, NULL);
+    ed->h_line_h[1] = measure_font_height(hdc, ed->fonts->h2, NULL);
+    ed->h_line_h[2] = measure_font_height(hdc, ed->fonts->h3, NULL);
+    ed->h_line_h[3] = measure_font_height(hdc, ed->fonts->h4, NULL);
     if (ed->raw_line_h < 14) ed->raw_line_h = 14;
     if (ed->body_line_h < 16) ed->body_line_h = 16;
     if (ed->raw_char_w < 5) ed->raw_char_w = 8;
@@ -1786,6 +1886,9 @@ static int editor_pad_y(const MpEditorView *ed) {
 }
 
 static int heading_single_line_h(const MpEditorView *ed, int level) {
+    int idx = (level >= 1 && level <= 3) ? (level - 1) : 3;
+    int hh = ed->h_line_h[idx];
+    if (hh > 4) return hh + mp_os_scale(2, ed->dpi);
     int bh = ed->body_line_h;
     if (level == 1) return (bh * 18) / 10;
     if (level == 2) return (bh * 14) / 10;
@@ -1793,18 +1896,95 @@ static int heading_single_line_h(const MpEditorView *ed, int level) {
     return bh;
 }
 
-static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
+static void block_vertical_margins(const MpEditorView *ed, size_t bi, int *out_top, int *out_bot) {
+    int top_m = 0;
+    int bot_m = 0;
+    const MpVisBlock *b    = (bi < ed->block_count) ? &ed->blocks[bi] : NULL;
+    const MpVisBlock *prev = (bi > 0 && bi < ed->block_count) ? &ed->blocks[bi - 1] : NULL;
+    const MpVisBlock *next = (bi + 1 < ed->block_count) ? &ed->blocks[bi + 1] : NULL;
+    if (!b) {
+        if (out_top) *out_top = 0;
+        if (out_bot) *out_bot = 0;
+        return;
+    }
+
+    switch (b->kind) {
+        case MP_VBLK_HEADING:
+            if (bi > 0) {
+                if (b->heading_level == 1)      top_m = mp_os_scale(14, ed->dpi);
+                else if (b->heading_level == 2) top_m = mp_os_scale(14, ed->dpi);
+                else if (b->heading_level == 3) top_m = mp_os_scale(10, ed->dpi);
+                else                            top_m = mp_os_scale(11, ed->dpi);
+            }
+            if (b->heading_level == 1)      bot_m = mp_os_scale(10, ed->dpi);
+            else if (b->heading_level == 2) bot_m = mp_os_scale(8, ed->dpi);
+            else if (b->heading_level == 3) bot_m = mp_os_scale(6, ed->dpi);
+            else                            bot_m = mp_os_scale(9, ed->dpi);
+            break;
+
+        case MP_VBLK_PARAGRAPH:
+            if (prev) {
+                if (prev->kind == MP_VBLK_HEADING) top_m = mp_os_scale(8, ed->dpi);
+                else if (prev->kind == MP_VBLK_LIST_ITEM || prev->kind == MP_VBLK_BLOCKQUOTE ||
+                         prev->kind == MP_VBLK_TABLE) {
+                    top_m = mp_os_scale(8, ed->dpi);
+                }
+            }
+            bot_m = mp_os_scale(6, ed->dpi);
+            break;
+
+        case MP_VBLK_LIST_ITEM:
+            if (prev) {
+                if (prev->kind != MP_VBLK_LIST_ITEM) {
+                    top_m = mp_os_scale(4, ed->dpi);
+                } else if (prev->list_kind != b->list_kind) {
+                    top_m = mp_os_scale(10, ed->dpi);
+                } else if (prev->indent_depth != b->indent_depth) {
+                    top_m = mp_os_scale(4, ed->dpi);
+                }
+            }
+            bot_m = mp_os_scale(2, ed->dpi);
+            break;
+
+        case MP_VBLK_BLOCKQUOTE:
+            if (prev && prev->quote_depth == 0) {
+                top_m = mp_os_scale(10, ed->dpi);
+            }
+            if (next && next->quote_depth > 0) {
+                bot_m = (next->kind == MP_VBLK_TABLE) ? mp_os_scale(8, ed->dpi) : mp_os_scale(2, ed->dpi);
+            } else {
+                bot_m = mp_os_scale(8, ed->dpi);
+            }
+            break;
+
+        case MP_VBLK_TABLE:
+            top_m = (bi == 0) ? mp_os_scale(4, ed->dpi) : mp_os_scale(8, ed->dpi);
+            bot_m = mp_os_scale(10, ed->dpi);
+            break;
+
+        default:
+            break;
+    }
+
+    if (out_top) *out_top = top_m;
+    if (out_bot) *out_bot = bot_m;
+}
+
+static int estimate_block_height(const MpEditorView *ed, size_t bi, const MpVisBlock *b) {
     int bh = ed->body_line_h;
     int ch = ed->raw_line_h;
+    int top_m = 0, bot_m = 0;
+    block_vertical_margins(ed, bi, &top_m, &bot_m);
+
     switch (b->kind) {
         case MP_VBLK_BLANK:
             return bh / 2;
         case MP_VBLK_HEADING: {
             int hh = heading_single_line_h(ed, b->heading_level);
             int base_cw = (ed->raw_char_w > 0 ? ed->raw_char_w : 8);
-            int cw = (b->heading_level == 1) ? ((base_cw * 20) / 10)
-                   : (b->heading_level == 2) ? ((base_cw * 15) / 10)
-                   : (b->heading_level == 3) ? ((base_cw * 13) / 10) : base_cw;
+            int cw = (b->heading_level == 1) ? ((base_cw * 19) / 10)
+                   : (b->heading_level == 2) ? ((base_cw * 14) / 10)
+                   : (b->heading_level == 3) ? ((base_cw * 12) / 10) : base_cw;
             if (cw < 6) cw = 6;
             int avail = ed->client_w - editor_pad_x(ed) * 2;
             if (avail < 80) avail = 80;
@@ -1813,8 +1993,7 @@ static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
             size_t clen = (b->src_end > b->content_offset) ? (b->src_end - b->content_offset) : 0;
             size_t wlines = (clen == 0) ? 1 : ((clen + (size_t)cpl - 1) / (size_t)cpl);
             if (wlines > 16) wlines = 16;
-            int pad = (b->heading_level <= 2) ? mp_os_scale(14, ed->dpi) : mp_os_scale(8, ed->dpi);
-            return (int)wlines * hh + pad;
+            return top_m + (int)wlines * hh + bot_m;
         }
         case MP_VBLK_HR:
             return mp_os_scale(22, ed->dpi);
@@ -1830,8 +2009,8 @@ static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
         }
         case MP_VBLK_TABLE: {
             int row_h = bh + mp_os_scale(10, ed->dpi);
-            /* Real rows + 1 ghost add-row */
-            return (int)(b->table_rows + 1) * row_h + mp_os_scale(14, ed->dpi);
+            size_t extra_rows = table_shows_ghosts(ed, bi, b) ? 1u : 0u;
+            return top_m + (int)(b->table_rows + extra_rows) * row_h + 1 + bot_m;
         }
         case MP_VBLK_HTML: {
             size_t lines = b->line_end - b->line_start + 1;
@@ -1849,7 +2028,7 @@ static int estimate_block_height(const MpEditorView *ed, const MpVisBlock *b) {
             size_t clen = (b->src_end > b->content_offset) ? (b->src_end - b->content_offset) : 0;
             size_t wrap_lines = (clen == 0) ? 1 : ((clen + (size_t)chars_per_line - 1) / (size_t)chars_per_line);
             if (wrap_lines > 64) wrap_lines = 64;
-            return (int)wrap_lines * bh + mp_os_scale(4, ed->dpi);
+            return top_m + (int)wrap_lines * bh + bot_m;
         }
     }
 }
@@ -1940,10 +2119,15 @@ static void editor_ensure_layout(MpEditorView *ed) {
         }
     } else {
         if (ed->blocks_dirty) editor_rebuild_blocks(ed);
+        ed->has_active_ghost_table = false;
         int y = py;
         for (size_t i = 0; i < ed->block_count; i++) {
+            if (table_shows_ghosts(ed, i, &ed->blocks[i])) {
+                ed->has_active_ghost_table = true;
+                ed->active_ghost_table_idx = i;
+            }
             ed->blocks[i].y_top = y;
-            int bh = estimate_block_height(ed, &ed->blocks[i]);
+            int bh = estimate_block_height(ed, i, &ed->blocks[i]);
             ed->blocks[i].height = bh;
             if (y > INT_MAX / 2 - bh) { y = INT_MAX / 2; break; }
             y += bh;
@@ -2194,6 +2378,13 @@ static HFONT font_for_run(const MpFonts *f, int heading_level, const MpVisRun *r
     if (heading_level >= 4) return f->h4;
     bool b = (r->marks & MP_MARK_BOLD) != 0;
     bool it = (r->marks & MP_MARK_ITALIC) != 0;
+    if (heading_level == -1) {
+        /* Table header cell (th): font-weight 600 semibold unless explicitly bold/italic */
+        if (b && it) return f->body_bold_italic;
+        if (b)       return f->body_bold;
+        if (it)      return f->body_italic;
+        return f->body_semibold ? f->body_semibold : f->body_bold;
+    }
     if (b && it) return f->body_bold_italic;
     if (b)       return f->body_bold;
     if (it)      return f->body_italic;
@@ -2342,7 +2533,9 @@ static int paint_inline_runs(MpEditorView *ed, HDC hdc, size_t block_idx,
         HFONT f = (heading_level == 1) ? ed->fonts->h1
                 : (heading_level == 2) ? ed->fonts->h2
                 : (heading_level == 3) ? ed->fonts->h3
-                : (heading_level >= 4) ? ed->fonts->h4 : ed->fonts->body;
+                : (heading_level >= 4) ? ed->fonts->h4
+                : (heading_level == -1 && ed->fonts->body_semibold) ? ed->fonts->body_semibold
+                : ed->fonts->body;
         push_painted_run(ed, line_idx, src_start, src_end, y, line_h, x, x + 1, tab_px, f);
         if (ed->focused && ed->caret_visible && !ed->ghost_active &&
             eff_caret >= src_start && eff_caret <= src_end) {
@@ -2812,6 +3005,9 @@ static void paint_code_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisBl
 static size_t locate_table_row_cells(const char *s, size_t ls, size_t le,
                                      size_t max_cols, size_t *cell_s, size_t *cell_e) {
     size_t a = ls, b = le;
+    int qd = 0;
+    size_t qp = 0;
+    if (scan_quote_prefix(s + a, b - a, &qd, &qp)) a += qp;
     while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
     if (a < b && s[a] == '|') a++;
@@ -2844,20 +3040,59 @@ static size_t locate_table_row_cells(const char *s, size_t ls, size_t le,
 
 static void paint_table_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisBlock *b,
                               int x_left, int content_w, const RECT *client_rc) {
-    int y = b->y_top - ed->scroll_y + mp_os_scale(4, ed->dpi);
+    int top_m = 0, bot_m = 0;
+    block_vertical_margins(ed, bi, &top_m, &bot_m);
+    (void)bot_m;
+    int block_y = b->y_top - ed->scroll_y;
+    int y = block_y + top_m;
     int row_h = ed->body_line_h + mp_os_scale(10, ed->dpi);
     size_t cols = b->table_cols;
     if (cols == 0) return;
     if (cols > 32) cols = 32;
 
-    int ghost_col_w = mp_os_scale(28, ed->dpi);
-    int grid_w = content_w - ghost_col_w - mp_os_scale(4, ed->dpi);
+    bool show_ghosts = table_shows_ghosts(ed, bi, b);
+    int table_bot_est = y + (int)b->table_rows * row_h;
+
+    int tx_left = x_left;
+    int avail_w = content_w;
+    if (b->quote_depth > 0) {
+        int bar_w = mp_os_scale(3, ed->dpi);
+        if (bar_w < 1) bar_w = 1;
+        int pad_l = mp_os_scale(18, ed->dpi);
+        int step  = bar_w + pad_l;
+        int depth = b->quote_depth > 4 ? 4 : b->quote_depth;
+        for (int d = 0; d < depth; d++) {
+            int bx = x_left + d * step;
+            bool conn_up = (bi > 0 && ed->blocks[bi - 1].quote_depth >= d + 1);
+            bool conn_dn = (bi + 1 < ed->block_count && ed->blocks[bi + 1].quote_depth >= d + 1);
+            int bar_top = conn_up ? block_y : y;
+            int bar_bot = conn_dn ? (block_y + b->height)
+                                  : (show_ghosts ? (table_bot_est + row_h + 2) : (table_bot_est + 2));
+            if (bar_bot > bar_top) {
+                RECT bar = { bx, bar_top, bx + bar_w, bar_bot };
+                mp_fill_rect(hdc, &bar, ed->pal.accent);
+            }
+        }
+        tx_left = x_left + depth * step;
+        avail_w = content_w - depth * step;
+        if (avail_w < 80) avail_w = 80;
+    }
+    int ghost_col_w = show_ghosts ? mp_os_scale(32, ed->dpi) : 0;
+    int grid_w = show_ghosts ? (avail_w - ghost_col_w) : avail_w;
     if (grid_w < (int)cols * 48) grid_w = (int)cols * 48;
     int col_w = grid_w / (int)cols;
     int actual_w = col_w * (int)cols;
 
+    COLORREF cell_text_col = (b->quote_depth > 0) ? ed->pal.muted : ed->pal.text;
+    COLORREF ghost_idle_bg = editor_blend_color(ed->pal.accent_soft, ed->pal.bg, 24);
+    COLORREF ghost_act_bg  = editor_blend_color(ed->pal.accent_soft, ed->pal.bg, 80);
+    COLORREF ghost_border  = editor_blend_color(ed->pal.muted, ed->pal.bg, 55);
+    COLORREF ghost_plus    = editor_blend_color(ed->pal.muted, ed->pal.bg, 65);
+
     size_t cell_s[32], cell_e[32];
     size_t visual_row = 0;
+    int text_y_off = (row_h - ed->body_line_h) / 2;
+    if (text_y_off < 2) text_y_off = 2;
 
     for (size_t li = b->line_start; li <= b->line_end && li < ed->line_count; li++) {
         if (li == b->line_start + 1) continue; /* skip delimiter row */
@@ -2868,18 +3103,19 @@ static void paint_table_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisB
             size_t le = editor_line_end_lf(ed, li);
             locate_table_row_cells(ed->text, ls, le, cols, cell_s, cell_e);
 
-            for (size_t c = 0; c < cols; c++) {
-                RECT crc = { x_left + (int)c * col_w, ry,
-                             x_left + (int)(c + 1) * col_w, ry + row_h };
-                mp_fill_rect(hdc, &crc, is_header ? ed->pal.surface_subtle : ed->pal.bg);
-                mp_draw_rect_border(hdc, &crc, ed->pal.line);
+            /* Fill row background cleanly (1:1 origin/main: th uses pal.chrome, td uses pal.bg) */
+            RECT row_rc = { tx_left, ry, tx_left + actual_w, ry + row_h };
+            mp_fill_rect(hdc, &row_rc, is_header ? ed->pal.chrome : ed->pal.bg);
 
-                int pad = mp_os_scale(8, ed->dpi);
+            for (size_t c = 0; c < cols; c++) {
+                RECT crc = { tx_left + (int)c * col_w, ry,
+                             tx_left + (int)(c + 1) * col_w, ry + row_h };
+                int pad = mp_os_scale(9, ed->dpi);
                 RECT text_clip = { crc.left + pad, crc.top + 2, crc.right - pad, crc.bottom - 2 };
                 paint_inline_runs(ed, hdc, bi, cell_s[c], cell_e[c],
-                                  text_clip.left, ry + mp_os_scale(4, ed->dpi),
+                                  text_clip.left, ry + text_y_off,
                                   ed->body_line_h, text_clip.right,
-                                  is_header ? 4 : 0, ed->pal.text, &text_clip, false);
+                                  is_header ? -1 : 0, cell_text_col, &text_clip, false);
 
                 MpHitbox hb;
                 memset(&hb, 0, sizeof(hb));
@@ -2893,60 +3129,85 @@ static void paint_table_block(MpEditorView *ed, HDC hdc, size_t bi, const MpVisB
                 push_hitbox(ed, &hb);
             }
 
-            /* Ghost add-col cell on the right of each row */
-            RECT gc = { x_left + actual_w + 2, ry, x_left + actual_w + 2 + ghost_col_w, ry + row_h };
-            bool active_gc = (ed->ghost_active && ed->ghost_block_idx == bi &&
-                              ed->ghost_is_col && ed->ghost_row == visual_row);
-            mp_fill_rect(hdc, &gc, active_gc ? ed->pal.accent_soft : ed->pal.panel);
-            mp_draw_rect_border(hdc, &gc, active_gc ? ed->pal.accent : ed->pal.line);
-            if (visual_row == 0) {
-                usp_draw_utf8(hdc, ed->fonts->ui_small, gc.left + ghost_col_w / 3,
-                              ry + mp_os_scale(6, ed->dpi), &gc, ed->pal.muted, "+", 1, 16, NULL);
+            /* Subtle translucent dashed ghost add-col cell ONLY when this table is active */
+            if (show_ghosts) {
+                RECT gc = { tx_left + actual_w + 1, ry, tx_left + actual_w + 1 + ghost_col_w, ry + row_h + 1 };
+                bool active_gc = (ed->ghost_active && ed->ghost_block_idx == bi &&
+                                  ed->ghost_is_col && ed->ghost_row == visual_row);
+                draw_dashed_rect(hdc, &gc, active_gc ? ghost_act_bg : ghost_idle_bg,
+                                 active_gc ? ed->pal.accent : ghost_border);
+                if (!active_gc) {
+                    int pw = usp_measure_utf8_width(hdc, ed->fonts->body, "+", 1, 16);
+                    usp_draw_utf8(hdc, ed->fonts->body, gc.left + (ghost_col_w - pw) / 2,
+                                  ry + text_y_off, &gc, ghost_plus, "+", 1, 16, NULL);
+                } else if (ed->focused && ed->caret_visible) {
+                    RECT cur = { gc.left + mp_os_scale(8, ed->dpi), ry + 4,
+                                 gc.left + mp_os_scale(10, ed->dpi), ry + row_h - 4 };
+                    mp_fill_rect(hdc, &cur, ed->pal.accent);
+                }
+                MpHitbox ghb;
+                memset(&ghb, 0, sizeof(ghb));
+                ghb.kind      = MP_HIT_GHOST_COL;
+                ghb.rc        = gc;
+                ghb.block_idx = bi;
+                ghb.row       = visual_row;
+                ghb.col       = cols;
+                push_hitbox(ed, &ghb);
             }
-            if (active_gc && ed->focused && ed->caret_visible) {
-                RECT cur = { gc.left + mp_os_scale(6, ed->dpi), ry + 4,
-                             gc.left + mp_os_scale(8, ed->dpi), ry + row_h - 4 };
-                mp_fill_rect(hdc, &cur, ed->pal.accent);
-            }
-            MpHitbox ghb;
-            memset(&ghb, 0, sizeof(ghb));
-            ghb.kind      = MP_HIT_GHOST_COL;
-            ghb.rc        = gc;
-            ghb.block_idx = bi;
-            ghb.row       = visual_row;
-            ghb.col       = cols;
-            push_hitbox(ed, &ghb);
         }
         visual_row++;
     }
 
-    /* Ghost add-row at the bottom of the table (NEVER serialized unless user types!) */
-    int gy = y + (int)visual_row * row_h + 2;
-    if (gy + row_h >= 0 && gy <= client_rc->bottom) {
-        for (size_t c = 0; c < cols; c++) {
-            RECT grc = { x_left + (int)c * col_w, gy,
-                         x_left + (int)(c + 1) * col_w, gy + row_h };
-            bool active_gr = (ed->ghost_active && ed->ghost_block_idx == bi &&
-                              !ed->ghost_is_col && ed->ghost_col == c);
-            mp_fill_rect(hdc, &grc, active_gr ? ed->pal.accent_soft : ed->pal.panel);
-            mp_draw_rect_border(hdc, &grc, active_gr ? ed->pal.accent : ed->pal.line);
-            if (c == 0 && !active_gr) {
-                usp_draw_utf8(hdc, ed->fonts->ui_small, grc.left + mp_os_scale(8, ed->dpi),
-                              gy + mp_os_scale(6, ed->dpi), &grc, ed->pal.muted, "+ Add row", 9, 16, NULL);
+    /* Crisp 1px collapsed grid borders (border-collapse: collapse) */
+    if (visual_row > 0) {
+        int table_bot = y + (int)visual_row * row_h;
+        for (size_t r = 0; r <= visual_row; r++) {
+            int ly = y + (int)r * row_h;
+            if (ly >= 0 && ly <= client_rc->bottom) {
+                RECT hl = { tx_left, ly, tx_left + actual_w + 1, ly + 1 };
+                mp_fill_rect(hdc, &hl, ed->pal.line);
             }
-            if (active_gr && ed->focused && ed->caret_visible) {
-                RECT cur = { grc.left + mp_os_scale(8, ed->dpi), gy + 4,
-                             grc.left + mp_os_scale(10, ed->dpi), gy + row_h - 4 };
-                mp_fill_rect(hdc, &cur, ed->pal.accent);
+        }
+        int vt = (y < 0) ? 0 : y;
+        int vb = (table_bot + 1 > client_rc->bottom) ? client_rc->bottom : (table_bot + 1);
+        if (vb > vt) {
+            for (size_t c = 0; c <= cols; c++) {
+                int lx = tx_left + (int)c * col_w;
+                RECT vl = { lx, vt, lx + 1, vb };
+                mp_fill_rect(hdc, &vl, ed->pal.line);
             }
-            MpHitbox ghb;
-            memset(&ghb, 0, sizeof(ghb));
-            ghb.kind      = MP_HIT_GHOST_ROW;
-            ghb.rc        = grc;
-            ghb.block_idx = bi;
-            ghb.row       = visual_row;
-            ghb.col       = c;
-            push_hitbox(ed, &ghb);
+        }
+    }
+
+    /* Subtle translucent dashed ghost add-row ONLY when this table is active */
+    if (show_ghosts) {
+        int gy = y + (int)visual_row * row_h + 1;
+        if (gy + row_h >= 0 && gy <= client_rc->bottom) {
+            for (size_t c = 0; c < cols; c++) {
+                RECT grc = { tx_left + (int)c * col_w, gy,
+                             tx_left + (int)(c + 1) * col_w + 1, gy + row_h };
+                bool active_gr = (ed->ghost_active && ed->ghost_block_idx == bi &&
+                                  !ed->ghost_is_col && ed->ghost_col == c);
+                draw_dashed_rect(hdc, &grc, active_gr ? ghost_act_bg : ghost_idle_bg,
+                                 active_gr ? ed->pal.accent : ghost_border);
+                if (!active_gr) {
+                    int pw = usp_measure_utf8_width(hdc, ed->fonts->body, "+", 1, 16);
+                    usp_draw_utf8(hdc, ed->fonts->body, grc.left + (col_w - pw) / 2,
+                                  gy + text_y_off, &grc, ghost_plus, "+", 1, 16, NULL);
+                } else if (ed->focused && ed->caret_visible) {
+                    RECT cur = { grc.left + mp_os_scale(9, ed->dpi), gy + 4,
+                                 grc.left + mp_os_scale(11, ed->dpi), gy + row_h - 4 };
+                    mp_fill_rect(hdc, &cur, ed->pal.accent);
+                }
+                MpHitbox ghb;
+                memset(&ghb, 0, sizeof(ghb));
+                ghb.kind      = MP_HIT_GHOST_ROW;
+                ghb.rc        = grc;
+                ghb.block_idx = bi;
+                ghb.row       = visual_row;
+                ghb.col       = c;
+                push_hitbox(ed, &ghb);
+            }
         }
     }
 }
@@ -3101,23 +3362,18 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                 break;
             }
             case MP_VBLK_HEADING: {
+                int top_m = 0, bot_m = 0;
+                block_vertical_margins(ed, bi, &top_m, &bot_m);
+                (void)bot_m;
                 int lh = heading_single_line_h(ed, b->heading_level);
-                COLORREF col = (b->heading_level >= 5) ? ed->pal.muted : ed->pal.text;
-                int text_bottom = paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
-                                                    x_left, y + 4, lh, max_x, b->heading_level,
-                                                    col, client_rc, true);
-                if (b->heading_level == 2) {
-                    /* Crisp 1px H2 bottom hairline cleanly below H2 text */
-                    int rule_y = y + b->height - mp_os_scale(5, ed->dpi);
-                    int min_rule_y = text_bottom + mp_os_scale(3, ed->dpi);
-                    if (rule_y < min_rule_y) rule_y = min_rule_y;
-                    if (rule_y > y + b->height - 2) rule_y = y + b->height - 2;
-                    RECT rule = { x_left, rule_y, max_x, rule_y + 1 };
-                    mp_fill_rect(hdc, &rule, ed->pal.line);
-                }
+                paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
+                                  x_left, y + top_m, lh, max_x, b->heading_level,
+                                  ed->pal.text, client_rc, true);
                 break;
             }
             case MP_VBLK_BLOCKQUOTE: {
+                int top_m = 0, bot_m = 0;
+                block_vertical_margins(ed, bi, &top_m, &bot_m);
                 int bar_w = mp_os_scale(3, ed->dpi);
                 if (bar_w < 1) bar_w = 1;
                 int pad_l = mp_os_scale(18, ed->dpi);
@@ -3125,22 +3381,32 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                 int depth = b->quote_depth > 4 ? 4 : b->quote_depth;
                 for (int d = 0; d < depth; d++) {
                     int bx = x_left + d * step;
-                    RECT bar = { bx, y + 2, bx + bar_w, y + b->height - 2 };
-                    mp_fill_rect(hdc, &bar, ed->pal.accent);
+                    bool conn_up = (bi > 0 && ed->blocks[bi - 1].quote_depth >= d + 1);
+                    bool conn_dn = (bi + 1 < ed->block_count && ed->blocks[bi + 1].quote_depth >= d + 1);
+                    int bar_top = conn_up ? y : (y + top_m + 2);
+                    int bar_bot = conn_dn ? (y + b->height) : (y + b->height - bot_m);
+                    if (bar_bot > bar_top) {
+                        RECT bar = { bx, bar_top, bx + bar_w, bar_bot };
+                        mp_fill_rect(hdc, &bar, ed->pal.accent);
+                    }
                 }
                 int tx = x_left + depth * step;
                 paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
-                                  tx, y + 2, ed->body_line_h, max_x, 0, ed->pal.muted, client_rc, true);
+                                  tx, y + top_m, ed->body_line_h, max_x, 0, ed->pal.muted, client_rc, true);
                 break;
             }
             case MP_VBLK_LIST_ITEM: {
+                int top_m = 0, bot_m = 0;
+                block_vertical_margins(ed, bi, &top_m, &bot_m);
+                (void)bot_m;
+                int iy = y + top_m;
                 int indent_px = b->indent_depth * mp_os_scale(22, ed->dpi);
                 int mx = x_left + indent_px;
                 int tx = mx + mp_os_scale(22, ed->dpi);
 
                 if (b->list_kind == MP_LIST_TASK) {
-                    int sz = mp_os_scale(14, ed->dpi);
-                    int cy = y + (ed->body_line_h - sz) / 2 + 1;
+                    int sz = mp_os_scale(12, ed->dpi);
+                    int cy = iy + (ed->body_line_h - sz) / 2 + 1;
                     RECT cb = { mx + 2, cy, mx + 2 + sz, cy + sz };
                     paint_checkbox(hdc, &cb, b->task_checked, &ed->pal);
                     MpHitbox hb;
@@ -3161,20 +3427,35 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
                     while (tlen > 0) num_buf[n++] = tmp[--tlen];
                     num_buf[n++] = b->list_marker;
                     num_buf[n] = '\0';
-                    usp_draw_utf8(hdc, ed->fonts->body_bold, mx, y + 2, client_rc,
-                                  ed->pal.muted, num_buf, (size_t)n, tab_px, NULL);
-                    tx = mx + mp_os_scale(26, ed->dpi);
+                    int nw = usp_measure_utf8_width(hdc, ed->fonts->body, num_buf, (size_t)n, tab_px);
+                    int num_gap = mp_os_scale(5, ed->dpi);
+                    tx = mx + mp_os_scale(22, ed->dpi);
+                    int num_x = tx - num_gap - nw;
+                    if (num_x < mx) {
+                        num_x = mx;
+                        tx = num_x + nw + num_gap;
+                    }
+                    usp_draw_utf8(hdc, ed->fonts->body, num_x, iy + 2, client_rc,
+                                  ed->pal.text, num_buf, (size_t)n, tab_px, NULL);
                 } else {
-                    /* Bullet dot */
-                    int r = mp_os_scale(3, ed->dpi);
-                    int cy = y + ed->body_line_h / 2 + 1;
-                    RECT dot = { mx + mp_os_scale(6, ed->dpi), cy - r,
-                                 mx + mp_os_scale(6, ed->dpi) + r * 2, cy + r };
-                    mp_draw_round_rect(hdc, &dot, r, ed->pal.accent, ed->pal.accent);
+                    /* Crisp neutral bullet dot matching original Markpad (pal.text, never green) */
+                    int r = mp_os_scale(2, ed->dpi);
+                    if (r < 2) r = 2;
+                    int cy = iy + ed->body_line_h / 2 + 1;
+                    int cx = mx + mp_os_scale(8, ed->dpi);
+                    HBRUSH br = CreateSolidBrush(ed->pal.text);
+                    HPEN pn   = CreatePen(PS_SOLID, 1, ed->pal.text);
+                    HGDIOBJ ob = SelectObject(hdc, br);
+                    HGDIOBJ op = SelectObject(hdc, pn);
+                    Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+                    SelectObject(hdc, op);
+                    SelectObject(hdc, ob);
+                    DeleteObject(pn);
+                    DeleteObject(br);
                 }
 
                 paint_inline_runs(ed, hdc, bi, b->content_offset, b->src_end,
-                                  tx, y + 2, ed->body_line_h, max_x, 0,
+                                  tx, iy, ed->body_line_h, max_x, 0,
                                   ed->pal.text, client_rc, true);
                 break;
             }
@@ -3207,8 +3488,11 @@ static void editor_paint_formatted(MpEditorView *ed, HDC hdc, const RECT *client
             }
             case MP_VBLK_PARAGRAPH:
             default: {
+                int top_m = 0, bot_m = 0;
+                block_vertical_margins(ed, bi, &top_m, &bot_m);
+                (void)bot_m;
                 paint_inline_runs(ed, hdc, bi, b->src_start, b->src_end,
-                                  x_left, y + 2, ed->body_line_h, max_x, 0, ed->pal.text, client_rc, true);
+                                  x_left, y + top_m, ed->body_line_h, max_x, 0, ed->pal.text, client_rc, true);
                 break;
             }
         }
@@ -3784,10 +4068,19 @@ static bool editor_materialize_ghost_and_insert(MpEditorView *ed, const char *ut
 
     size_t cols = b->table_cols;
     if (!ed->ghost_is_col) {
-        /* Append a new Markdown table row after b->src_end */
+        /* Append a new Markdown table row after b->src_end (preserving explicit "> " prefix if used) */
         MpBuf row;
         mp_buf_init(&row);
         mp_buf_push_char(&row, '\n');
+        {
+            size_t fls = ed->line_starts[b->line_start];
+            size_t fle = editor_line_end_lf(ed, b->line_start);
+            int fqd = 0;
+            size_t fqp = 0;
+            if (scan_quote_prefix(ed->text + fls, fle - fls, &fqd, &fqp) && fqd > 0) {
+                for (int k = 0; k < fqd; k++) mp_buf_push_cstr(&row, "> ");
+            }
+        }
         mp_buf_push_char(&row, '|');
         size_t caret_rel = 0;
         for (size_t c = 0; c < cols; c++) {
@@ -3874,6 +4167,7 @@ static void editor_set_selection_internal(MpEditorView *ed, size_t anchor, size_
     if (!keep_pref_x) ed->preferred_x = -1;
     ed->ghost_active = false;
     ed->caret_visible = true;
+    editor_sync_table_ghost_layout(ed);
     if (ed->cbs.on_selection) ed->cbs.on_selection(ed->cbs.user_data);
     if (scroll) editor_ensure_caret_visible(ed, false);
     editor_invalidate(ed);
@@ -3979,19 +4273,49 @@ static void editor_handle_enter(MpEditorView *ed) {
             }
         }
 
-        /* 2b. Empty blockquote (> ) -> remove empty prefix and exit cleanly to Paragraph */
+        /* 2b. Blockquote (> text): empty exits one level (or exits to Paragraph);
+         * non-empty continues blockquote with matching > prefix depth (1:1 Tiptap parity)! */
         {
-            size_t bp = 0;
-            while (bp < llen && bp < 3 && line_s[bp] == ' ') bp++;
-            if (bp < llen && line_s[bp] == '>') {
-                size_t p = bp;
-                while (p < llen && line_s[p] == '>') {
-                    p++;
-                    if (p < llen && line_s[p] == ' ') p++;
-                }
-                if (line_is_blank_s(line_s + p, llen - p)) {
-                    editor_apply_edit(ed, ls, le, "", 0, ls, ls, true, false, false);
+            int qd = 0;
+            size_t qp = 0;
+            if (scan_quote_prefix(line_s, llen, &qd, &qp)) {
+                if (line_is_blank_s(line_s + qp, llen - qp)) {
+                    if (qd > 1) {
+                        MpBuf reduced;
+                        mp_buf_init(&reduced);
+                        for (int k = 0; k < qd - 1; k++) mp_buf_push_cstr(&reduced, "> ");
+                        editor_apply_edit(ed, ls, le, reduced.data ? reduced.data : "", reduced.len,
+                                          ls + reduced.len, ls + reduced.len, true, false, false);
+                        mp_buf_free(&reduced);
+                    } else {
+                        editor_apply_edit(ed, ls, le, "", 0, ls, ls, true, false, false);
+                    }
                     return;
+                }
+                if (smin >= ls + qp) {
+                    MpBuf cont;
+                    mp_buf_init(&cont);
+                    mp_buf_push_char(&cont, '\n');
+                    for (int k = 0; k < qd; k++) mp_buf_push_cstr(&cont, "> ");
+                    editor_apply_edit(ed, smin, smax, cont.data, cont.len,
+                                      smin + cont.len, smin + cont.len, true, false, false);
+                    mp_buf_free(&cont);
+                    return;
+                }
+            } else {
+                if (ed->blocks_dirty) editor_rebuild_blocks(ed);
+                if (ed->block_count > 0) {
+                    size_t bi = editor_block_of_line(ed, line);
+                    if (ed->blocks[bi].kind == MP_VBLK_BLOCKQUOTE && ed->blocks[bi].quote_depth > 0) {
+                        MpBuf cont;
+                        mp_buf_init(&cont);
+                        mp_buf_push_char(&cont, '\n');
+                        for (int k = 0; k < ed->blocks[bi].quote_depth; k++) mp_buf_push_cstr(&cont, "> ");
+                        editor_apply_edit(ed, smin, smax, cont.data, cont.len,
+                                          smin + cont.len, smin + cont.len, true, false, false);
+                        mp_buf_free(&cont);
+                        return;
+                    }
                 }
             }
         }
@@ -4496,6 +4820,7 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             ed->focused = true;
             ed->caret_visible = true;
             SetTimer(hwnd, MP_CARET_TIMER_ID, 530, NULL);
+            editor_sync_table_ghost_layout(ed);
             editor_invalidate(ed);
             return 0;
 
@@ -4504,6 +4829,7 @@ static LRESULT CALLBACK editor_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             ed->caret_visible = false;
             KillTimer(hwnd, MP_CARET_TIMER_ID);
             /* CRITICAL: NEVER clear ed->anchor / ed->caret on focus loss so sidebar inserts land accurately! */
+            editor_sync_table_ghost_layout(ed);
             editor_invalidate(ed);
             return 0;
 
@@ -5529,6 +5855,7 @@ void mp_editor_get_status(const MpEditorView *ed, MpEditorStatus *out) {
         if (ed->block_count > 0) {
             size_t bi = editor_block_of_line(ed, line);
             if (ed->blocks[bi].kind == MP_VBLK_TABLE) out->in_table = true;
+            if (ed->blocks[bi].quote_depth > 0) out->in_blockquote = true;
         }
     }
 
@@ -5597,6 +5924,7 @@ void mp_editor_select_range(MpEditorView *ed, size_t from, size_t to, bool scrol
     ed->caret  = lf_to;
     ed->preferred_x = -1;
     ed->ghost_active = false;
+    editor_sync_table_ghost_layout(ed);
     if (ed->cbs.on_selection) ed->cbs.on_selection(ed->cbs.user_data);
     editor_ensure_caret_visible(ed, scroll_to_center);
     editor_invalidate(ed);

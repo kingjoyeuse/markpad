@@ -8,24 +8,24 @@ void mp_theme_get_palette(MpThemePref pref, MpPalette *out) {
                 (pref == MP_THEME_SYSTEM && mp_os_system_prefers_dark());
     out->is_dark = dark;
     if (dark) {
-        /* Exact 1:1 match to Markpad src/styles.css Dark theme */
-        out->bg                = RGB(0x18, 0x1c, 0x1f);
-        out->chrome            = RGB(0x1f, 0x24, 0x28);
-        out->panel             = RGB(0x1d, 0x22, 0x26);
-        out->surface_subtle    = RGB(0x25, 0x2b, 0x30);
-        out->text              = RGB(0xe4, 0xea, 0xe9);
-        out->muted             = RGB(0x94, 0xa1, 0xa1);
-        out->line              = RGB(0x31, 0x38, 0x3d);
-        out->line_strong       = RGB(0x43, 0x4d, 0x54);
-        out->accent            = RGB(0x68, 0xca, 0xb2);
-        out->accent_soft       = RGB(0x22, 0x3b, 0x35);
-        out->hover             = RGB(0x2c, 0x33, 0x38);
-        out->selected          = RGB(0x2a, 0x4d, 0x42);
+        /* Exact 1:1 match to original Markpad (origin/main) Dark theme */
+        out->bg                = RGB(0x1b, 0x1e, 0x21);
+        out->chrome            = RGB(0x22, 0x26, 0x2a);
+        out->panel             = RGB(0x20, 0x24, 0x28);
+        out->surface_subtle    = RGB(0x22, 0x26, 0x2a);
+        out->text              = RGB(0xe0, 0xe6, 0xe5);
+        out->muted             = RGB(0x93, 0x9e, 0x9e);
+        out->line              = RGB(0x35, 0x3c, 0x40);
+        out->line_strong       = RGB(0x45, 0x4e, 0x54);
+        out->accent            = RGB(0x68, 0xc5, 0xad);
+        out->accent_soft       = RGB(0x27, 0x3e, 0x37);
+        out->hover             = RGB(0x32, 0x3a, 0x3e);
+        out->selected          = RGB(0x31, 0x54, 0x47);
         out->find_match        = RGB(0x58, 0x48, 0x1d);
         out->find_current      = RGB(0x9b, 0x6c, 0x19);
         out->find_current_ring = RGB(0xe9, 0xc4, 0x6a);
-        out->danger            = RGB(0xf2, 0x94, 0x94);
-        out->alert_bg          = RGB(0x22, 0x3b, 0x35);
+        out->danger            = RGB(0xf2, 0x98, 0x98);
+        out->alert_bg          = RGB(0x27, 0x3e, 0x37);
         out->syn_comment       = RGB(0x71, 0x8b, 0x83);
         out->syn_string        = RGB(0xe9, 0xc4, 0x6a);
         out->syn_keyword       = RGB(0xc7, 0x92, 0xea);
@@ -35,24 +35,24 @@ void mp_theme_get_palette(MpThemePref pref, MpPalette *out) {
         out->syn_tag           = RGB(0xd0, 0x9d, 0xe5);
         out->syn_attr          = RGB(0xf5, 0xa9, 0x7f);
     } else {
-        /* Exact 1:1 match to Markpad src/styles.css Light theme */
-        out->bg                = RGB(0xfc, 0xfc, 0xfa);
-        out->chrome            = RGB(0xf3, 0xf5, 0xf2);
-        out->panel             = RGB(0xf9, 0xfa, 0xf8);
-        out->surface_subtle    = RGB(0xee, 0xf2, 0xee);
-        out->text              = RGB(0x1f, 0x27, 0x26);
-        out->muted             = RGB(0x5d, 0x69, 0x68);
-        out->line              = RGB(0xdc, 0xe2, 0xdc);
+        /* Exact 1:1 match to original Markpad (origin/main) Light theme */
+        out->bg                = RGB(0xfd, 0xfd, 0xfb);
+        out->chrome            = RGB(0xf3, 0xf4, 0xf1);
+        out->panel             = RGB(0xfa, 0xfb, 0xf8);
+        out->surface_subtle    = RGB(0xf3, 0xf4, 0xf1);
+        out->text              = RGB(0x24, 0x2b, 0x2b);
+        out->muted             = RGB(0x6b, 0x75, 0x75);
+        out->line              = RGB(0xdd, 0xe2, 0xdd);
         out->line_strong       = RGB(0xc5, 0xcf, 0xc8);
-        out->accent            = RGB(0x14, 0x76, 0x64);
-        out->accent_soft       = RGB(0xe0, 0xf0, 0xea);
-        out->hover             = RGB(0xe7, 0xec, 0xe8);
-        out->selected          = RGB(0xcf, 0xe8, 0xde);
+        out->accent            = RGB(0x17, 0x7b, 0x68);
+        out->accent_soft       = RGB(0xe2, 0xf0, 0xe9);
+        out->hover             = RGB(0xe6, 0xeb, 0xe5);
+        out->selected          = RGB(0xd3, 0xe9, 0xe0);
         out->find_match        = RGB(0xf7, 0xe3, 0x9c);
         out->find_current      = RGB(0xee, 0xb3, 0x4b);
         out->find_current_ring = RGB(0xb8, 0x73, 0x14);
-        out->danger            = RGB(0xb8, 0x3a, 0x3a);
-        out->alert_bg          = RGB(0xe0, 0xf0, 0xea);
+        out->danger            = RGB(0xbd, 0x42, 0x42);
+        out->alert_bg          = RGB(0xe2, 0xf0, 0xe9);
         out->syn_comment       = RGB(0x7a, 0x8d, 0x84);
         out->syn_string        = RGB(0x99, 0x70, 0x11);
         out->syn_keyword       = RGB(0x8b, 0x4d, 0xae);
@@ -122,8 +122,8 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     int bar_px   = (int)((115u * dpi) / 960u);          /* 11px @ 96 DPI, 17px @ 144 DPI (exact 12px DirectWrite) */
     int small_px = (int)((105u * dpi + 480u) / 960u);   /* 11px @ 96 DPI, 16px @ 144 DPI (exact 11px DirectWrite) */
     int tiny_px  = mp_os_scale(10, dpi);                /* 10px @ 96 DPI, 15px @ 144 DPI (exact 10px DirectWrite) */
-    int body_px  = MulDiv(mp_os_scale(15, dpi), zoom_pct, 100);
-    int code_px  = MulDiv(mp_os_scale(13, dpi), zoom_pct, 100);
+    int body_px  = MulDiv((int)((136u * dpi + 480u) / 960u), zoom_pct, 100); /* 14px @ 96, 17px @ 120, 20px @ 144 */
+    int code_px  = MulDiv((int)((120u * dpi + 480u) / 960u), zoom_pct, 100); /* 12px @ 96, 15px @ 120, 18px @ 144 */
     if (bar_px < 9) bar_px = 9;
     if (small_px < 9) small_px = 9;
     if (tiny_px < 8) tiny_px = 8;
@@ -142,15 +142,16 @@ void mp_fonts_init(MpFonts *f, UINT dpi, int zoom_pct) {
     f->ui_small_bold       = make_font(ui_face,   small_px, FW_SEMIBOLD, false, false, false, false);
     f->ui_tiny             = make_font(ui_face,   tiny_px,  FW_NORMAL,   false, false, false, false);
     f->body                = make_font(ui_face,   body_px,  FW_NORMAL,   false, false, false, false);
+    f->body_semibold       = make_font(ui_face,   body_px,  FW_SEMIBOLD, false, false, false, false);
     f->body_bold           = make_font(ui_face,   body_px,  FW_BOLD,     false, false, false, false);
     f->body_italic         = make_font(ui_face,   body_px,  FW_NORMAL,   true,  false, false, false);
     f->body_bold_italic    = make_font(ui_face,   body_px,  FW_BOLD,     true,  false, false, false);
     f->body_underline      = make_font(ui_face,   body_px,  FW_NORMAL,   false, true,  false, false);
     f->body_strike         = make_font(ui_face,   body_px,  FW_NORMAL,   false, false, true,  false);
-    f->h1                  = make_font(ui_face,   MulDiv(body_px, 195, 100), FW_BOLD,     false, false, false, false);
-    f->h2                  = make_font(ui_face,   MulDiv(body_px, 145, 100), FW_SEMIBOLD, false, false, false, false);
-    f->h3                  = make_font(ui_face,   MulDiv(body_px, 116, 100), FW_SEMIBOLD, false, false, false, false);
-    f->h4                  = make_font(ui_face,   body_px,                   FW_SEMIBOLD, false, false, false, false);
+    f->h1                  = make_font(ui_face,   MulDiv(body_px, 190, 100), FW_BOLD,     false, false, false, false);
+    f->h2                  = make_font(ui_face,   MulDiv(body_px, 142, 100), FW_BOLD,     false, false, false, false);
+    f->h3                  = make_font(ui_face,   MulDiv(body_px, 115, 100), FW_BOLD,     false, false, false, false);
+    f->h4                  = make_font(ui_face,   body_px,                   FW_BOLD,     false, false, false, false);
     f->code                = make_font(mono_face, code_px,  FW_NORMAL,   false, false, false, true);
     f->code_bold           = make_font(mono_face, code_px,  FW_BOLD,     false, false, false, true);
     f->calc_result         = make_font(ui_face,   mp_os_scale(29, dpi), FW_NORMAL,   false, false, false, false);
@@ -166,7 +167,7 @@ void mp_fonts_free(MpFonts *f) {
         &f->ui, &f->ui_bold, &f->ui_italic, &f->ui_underline, &f->ui_strike,
         &f->ui_bar, &f->ui_bar_bold, &f->ui_bar_italic,
         &f->ui_small, &f->ui_small_bold, &f->ui_tiny,
-        &f->body, &f->body_bold, &f->body_italic,
+        &f->body, &f->body_semibold, &f->body_bold, &f->body_italic,
         &f->body_bold_italic, &f->body_underline, &f->body_strike,
         &f->h1, &f->h2, &f->h3, &f->h4, &f->code, &f->code_bold,
         &f->calc_result, &f->calc_result_compact,

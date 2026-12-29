@@ -86,7 +86,7 @@ static int measure_test_body_lh(HWND hwnd, HFONT body_font, UINT dpi) {
     GetTextMetricsW(hdc, &tm);
     SelectObject(hdc, old);
     ReleaseDC(hwnd, hdc);
-    int h = tm.tmHeight + tm.tmExternalLeading + mp_os_scale(6, dpi);
+    int h = tm.tmHeight + tm.tmExternalLeading + mp_os_scale(4, dpi);
     return h < 16 ? 16 : h;
 }
 
@@ -635,9 +635,11 @@ static void test_interactive_checkbox_zoom_wrap_and_unicode(MpEditorView *ed, co
     assert(strcmp(body, "- [ ] Ship native canvas") == 0);
     free(body);
 
-    /* Ghost table row NEVER serializes on click alone, materializes ONLY when typed into! */
+    /* Ghost table row ONLY appears when focused + caret inside table; NEVER serializes on click alone! */
     const char *tbl = "| A | B |\n| --- | --- |\n| 1 | 2 |";
     assert(mp_editor_set_body(ed, tbl, strlen(tbl), MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 2, 2, false); /* caret inside cell A */
     force_paint(hwnd);
     int row_h = body_lh + mp_os_scale(10, dpi);
     int ghost_x = pad_x + mp_os_scale(20, dpi);
@@ -653,6 +655,7 @@ static void test_interactive_checkbox_zoom_wrap_and_unicode(MpEditorView *ed, co
     body = mp_editor_get_body(ed, NULL);
     assert(strstr(body, "| X |  |") != NULL);
     free(body);
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
 }
 
 static void test_large_file_virtualization(MpEditorView *ed) {
@@ -1251,6 +1254,100 @@ static void test_p2_editor_polish(MpEditorView *ed) {
     }
 }
 
+static void test_parity_pass3_quotes_headings_lists_tables(MpEditorView *ed, const MpPalette *pal) {
+    HWND hwnd = mp_editor_hwnd(ed);
+    MpEditorStatus st;
+    char *body = NULL;
+
+    /* 1. Blockquote Enter continuation + double-Enter exit (1:1 Tiptap behavior) */
+    assert(mp_editor_set_body(ed, "> First quote line", 18, MP_MODE_FORMATTED));
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    mp_editor_select_range(ed, 18, 18, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> First quote line\n> ") == 0);
+    free(body);
+    type_ascii(hwnd, "Second");
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> First quote line\n> Second") == 0);
+    free(body);
+    /* Enter once -> new quote line; Enter again on empty quote line -> exits to Paragraph */
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> First quote line\n> Second\n") == 0);
+    free(body);
+
+    /* Nested blockquote Enter continues depth 2, empty Enter unwraps one level at a time */
+    assert(mp_editor_set_body(ed, "> > Deep", 8, MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 8, 8, false);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> > Deep\n> > ") == 0);
+    free(body);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> > Deep\n> ") == 0);
+    free(body);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+    body = mp_editor_get_body(ed, NULL);
+    assert(body && strcmp(body, "> > Deep\n") == 0);
+    free(body);
+
+    /* 2. Lazy blockquote continuation: table immediately following > quote stays inside blockquote! */
+    const char *q_tbl =
+        "> That's a quote\n"
+        "| column1 | Column 2 | column3 |\n"
+        "| --- | --- | --- |\n"
+        "| con | tents | of |\n"
+        "| this | table | amirite |";
+    assert(mp_editor_set_body(ed, q_tbl, strlen(q_tbl), MP_MODE_FORMATTED));
+    const char *cell_p = strstr(q_tbl, "tents");
+    assert(cell_p != NULL);
+    size_t cell_off = (size_t)(cell_p - q_tbl);
+    mp_editor_select_range(ed, cell_off, cell_off, false);
+    mp_editor_get_status(ed, &st);
+    assert(st.in_table == true);
+    assert(st.in_blockquote == true);
+
+    /* Blank line before table breaks blockquote cleanly */
+    const char *sep_tbl =
+        "> That's a quote\n\n"
+        "| column1 | Column 2 |\n"
+        "| --- | --- |\n"
+        "| a | b |";
+    assert(mp_editor_set_body(ed, sep_tbl, strlen(sep_tbl), MP_MODE_FORMATTED));
+    const char *sep_p = strstr(sep_tbl, "column1");
+    mp_editor_select_range(ed, (size_t)(sep_p - sep_tbl), (size_t)(sep_p - sep_tbl), false);
+    mp_editor_get_status(ed, &st);
+    assert(st.in_table == true);
+    assert(st.in_blockquote == false);
+
+    /* 3. Unfocused bullet list MUST NOT paint any green (pal.accent) bullet dots! */
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+    assert(mp_editor_set_body(ed, "- bullet one\n- bullet two", 25, MP_MODE_FORMATTED));
+    force_paint(hwnd);
+    assert(find_color_x_in_window(hwnd, pal->accent, 0, 140) < 0);
+
+    /* 4. H2 MUST NOT paint a horizontal <hr> hairline (pal.line) below heading! */
+    assert(mp_editor_set_body(ed, "## heading 2", 12, MP_MODE_FORMATTED));
+    force_paint(hwnd);
+    assert(find_color_x_in_window(hwnd, pal->line, 0, 140) < 0);
+
+    /* 5. Unfocused table hides ghost row/col so clicking below table does NOT materialize a row */
+    const char *tbl = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+    assert(mp_editor_set_body(ed, tbl, strlen(tbl), MP_MODE_FORMATTED));
+    mp_editor_select_range(ed, 2, 2, false);
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+    force_paint(hwnd);
+    /* Paint with unfocused table must not leave any ghost active */
+    SendMessageW(hwnd, WM_CHAR, (WPARAM)'Z', 0);
+    body = mp_editor_get_body(ed, NULL);
+    /* Typing inserts into cell A, NOT into a materialized 4th row */
+    assert(body && strstr(body, "| Z |  |") == NULL);
+    free(body);
+}
+
 static void test_500_iter_gdi_leak_gate(HWND host, HINSTANCE hinst,
                                         const MpPalette *pal, const MpFonts *fonts) {
     const char *rich =
@@ -1362,6 +1459,7 @@ int main(void) {
     test_p1_3_heading_enter_at_start(ed);
     test_p1_4_and_p1_5_formatted_find_and_status(ed);
     test_p2_editor_polish(ed);
+    test_parity_pass3_quotes_headings_lists_tables(ed, &pal);
     test_flush_left_margins_wide_window(ed, &fonts);
     test_live_links_and_callbacks(ed, &cbs_state);
     test_find_highlights_and_replace(ed);

@@ -113,6 +113,7 @@ typedef struct {
     HFONT ui_small_bold;
     HFONT ui_tiny;         /* 10dp: exact 10px Electron statusbar pills/state/size/dates/Ctrl+Tab */
     HFONT body;
+    HFONT body_semibold;   /* 600 weight: table headers (th) */
     HFONT body_bold;
     HFONT body_italic;
     HFONT body_bold_italic;
