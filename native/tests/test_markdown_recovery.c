@@ -1145,6 +1145,181 @@ static void test_gate1_regressions(void) {
     printf("  [PASS] test_gate1_regressions (20KB regex %.2f ms)\n", dt);
 }
 
+static void test_draft_title(void) {
+    MpBuf dt;
+    mp_buf_init(&dt);
+
+    /* Empty / NULL / whitespace-only inputs produce empty title */
+    assert(mp_recovery_compute_draft_title(NULL, 0, &dt) && dt.len == 0);
+    assert(mp_recovery_compute_draft_title("", 0, &dt) && dt.len == 0);
+    assert(mp_recovery_compute_draft_title("   \r\n\t\n  ", 9, &dt) && dt.len == 0);
+
+    /* Headings */
+    const char *h1 = "# Shopping List\nMilk\nEggs";
+    assert(mp_recovery_compute_draft_title(h1, strlen(h1), &dt));
+    assert(strcmp(dt.data, "Shopping List") == 0);
+
+    const char *h3 = "###   Release Checklist\r\n- Item 1\r\n";
+    assert(mp_recovery_compute_draft_title(h3, strlen(h3), &dt));
+    assert(strcmp(dt.data, "Release Checklist") == 0);
+
+    /* Task lists (unchecked, lowercase x, uppercase X) */
+    const char *task1 = "- [ ] Ship native build\nDetails";
+    assert(mp_recovery_compute_draft_title(task1, strlen(task1), &dt));
+    assert(strcmp(dt.data, "Ship native build") == 0);
+
+    const char *task2 = "- [x] Verify ASan clean\nMore";
+    assert(mp_recovery_compute_draft_title(task2, strlen(task2), &dt));
+    assert(strcmp(dt.data, "Verify ASan clean") == 0);
+
+    const char *task3 = "* [X] Archive build\nNotes";
+    assert(mp_recovery_compute_draft_title(task3, strlen(task3), &dt));
+    assert(strcmp(dt.data, "Archive build") == 0);
+
+    /* Numbered lists (dot and paren delimiters) */
+    const char *num1 = "1. First item";
+    assert(mp_recovery_compute_draft_title(num1, strlen(num1), &dt));
+    assert(strcmp(dt.data, "First item") == 0);
+
+    const char *num2 = "12) Twelfth item\nSecond line";
+    assert(mp_recovery_compute_draft_title(num2, strlen(num2), &dt));
+    assert(strcmp(dt.data, "Twelfth item") == 0);
+
+    /* Leading code fences (``` and ~~~) and horizontal rules (---, ***, ___) skipped */
+    const char *fence1 = "```js\nconst total = 42;\n```";
+    assert(mp_recovery_compute_draft_title(fence1, strlen(fence1), &dt));
+    assert(strcmp(dt.data, "const total = 42;") == 0);
+
+    const char *fence2 = "~~~\nTilde fence line\n~~~";
+    assert(mp_recovery_compute_draft_title(fence2, strlen(fence2), &dt));
+    assert(strcmp(dt.data, "Tilde fence line") == 0);
+
+    const char *hr_skip = "---\n* * *\n___\nActual Title Here\nBody";
+    assert(mp_recovery_compute_draft_title(hr_skip, strlen(hr_skip), &dt));
+    assert(strcmp(dt.data, "Actual Title Here") == 0);
+
+    /* Workbook comments and UTF-8 BOM stripped cleanly */
+    const char *wb_doc =
+        "\xEF\xBB\xBF<!-- markpad:workbook:v2:start -->\n"
+        "<!-- markpad:workbook:v2:data eyJ2ZXJzaW9uIjoyfQ== -->\n"
+        "<!-- markpad:workbook:v2:end -->\n\n"
+        "# Budget Notes\nRow 1\n";
+    assert(mp_recovery_compute_draft_title(wb_doc, strlen(wb_doc), &dt));
+    assert(strcmp(dt.data, "Budget Notes") == 0);
+
+    /* Exactly 42 codepoints -> NOT truncated (no ellipsis) */
+    const char *exact42 = "123456789012345678901234567890123456789012";
+    assert(strlen(exact42) == 42);
+    assert(mp_recovery_compute_draft_title(exact42, strlen(exact42), &dt));
+    assert(strcmp(dt.data, exact42) == 0);
+
+    /* >42-char ASCII truncation trims trailing space before appending U+2026 ellipsis */
+    const char *long_ascii = "This is a very long untitled draft heading that exceeds forty two chars";
+    assert(mp_recovery_compute_draft_title(long_ascii, strlen(long_ascii), &dt));
+    assert(strcmp(dt.data, "This is a very long untitled draft heading\xE2\x80\xA6") == 0);
+
+    /* >42-codepoint multibyte UTF-8 truncation never splits a codepoint and appends U+2026 */
+    MpBuf u8_in;
+    mp_buf_init(&u8_in);
+    for (int i = 0; i < 45; i++) {
+        assert(mp_buf_push_cstr(&u8_in, (i % 2 == 0) ? "\xC3\xA9" : "\xE4\xB8\xAD"));
+    }
+    assert(mp_recovery_compute_draft_title(u8_in.data, u8_in.len, &dt));
+    /* Expect exactly 42 multibyte chars + 1 ellipsis (U+2026, 3 bytes) = 43 codepoints */
+    {
+        size_t pos = 0, cps = 0;
+        uint32_t last_cp = 0;
+        while (pos < dt.len) {
+            last_cp = mp_utf8_next(dt.data, dt.len, &pos);
+            cps++;
+        }
+        assert(pos == dt.len);
+        assert(cps == 43);
+        assert(last_cp == 0x2026u);
+    }
+    mp_buf_free(&u8_in);
+    mp_buf_free(&dt);
+
+    /* mp_recovery_list populates draft_title cleanly (in-memory & reloaded from disk without "draftTitle" in JSON) */
+    wchar_t root[MP_RECOVERY_MAX_PATH];
+    make_temp_dir(L"dtitle", root);
+    char err[256];
+
+    MpRecoveryStore store;
+    assert(mp_recovery_init(&store, root, err, sizeof(err)));
+
+    MpRecoveryPatch p1;
+    memset(&p1, 0, sizeof(p1));
+    p1.name         = "Untitled";
+    p1.set_markdown = true;
+    p1.markdown     = "# Shopping List\nMilk\nEggs";
+    p1.markdown_len = strlen(p1.markdown);
+    p1.set_dirty    = true;
+    p1.dirty        = true;
+    MpRecoveryEntry e1;
+    assert(mp_recovery_create(&store, &p1, &e1, err, sizeof(err)));
+    char id1[40];
+    snprintf(id1, sizeof(id1), "%s", e1.meta.id);
+    assert(e1.meta.draft_title && strcmp(e1.meta.draft_title, "Shopping List") == 0);
+    mp_recovery_entry_free(&e1);
+
+    /* Update draft content -> draft_title updates immediately */
+    Sleep(20);
+    p1.markdown     = "- [ ] Ship native build\nDetails";
+    p1.markdown_len = strlen(p1.markdown);
+    assert(mp_recovery_update(&store, id1, &p1, &e1, err, sizeof(err)));
+    assert(e1.meta.draft_title && strcmp(e1.meta.draft_title, "Ship native build") == 0);
+    mp_recovery_entry_free(&e1);
+
+    MpRecoveryListItem *list = NULL;
+    size_t list_n = 0;
+    assert(mp_recovery_list(&store, &list, &list_n));
+    assert(list_n == 1);
+    assert(list[0].draft_title && strcmp(list[0].draft_title, "Ship native build") == 0);
+    mp_recovery_list_free(list, list_n);
+    mp_recovery_store_free(&store);
+
+    /* Plant a v1 JSON record on disk with NO "draftTitle" field and reload store */
+    const char *disk_uuid = "22222222-3333-4444-8555-666666666666";
+    {
+        wchar_t jp[MP_RECOVERY_MAX_PATH];
+        swprintf(jp, MP_RECOVERY_MAX_PATH, L"%ls\\22222222-3333-4444-8555-666666666666.json", root);
+        const char *disk_json =
+            "{\"version\":1,\"id\":\"22222222-3333-4444-8555-666666666666\","
+            "\"name\":\"Untitled\",\"path\":null,"
+            "\"markdown\":\"---\\n1. First reloaded item\\nMore text\","
+            "\"dirty\":true,\"mode\":\"formatted\","
+            "\"createdAt\":\"2026-01-01T00:00:00.000Z\","
+            "\"updatedAt\":\"2026-01-02T00:00:00.000Z\","
+            "\"closed\":true,\"diskFingerprint\":null}";
+        assert(strstr(disk_json, "draftTitle") == NULL);
+        write_raw_file(jp, disk_json, strlen(disk_json));
+    }
+
+    MpRecoveryStore reloaded;
+    assert(mp_recovery_init(&reloaded, root, err, sizeof(err)));
+    list = NULL;
+    list_n = 0;
+    assert(mp_recovery_list(&reloaded, &list, &list_n));
+    assert(list_n == 2);
+    bool saw_id1 = false, saw_disk = false;
+    for (size_t i = 0; i < list_n; i++) {
+        if (strcmp(list[i].id, id1) == 0) {
+            assert(list[i].draft_title && strcmp(list[i].draft_title, "Ship native build") == 0);
+            saw_id1 = true;
+        } else if (strcmp(list[i].id, disk_uuid) == 0) {
+            assert(list[i].draft_title && strcmp(list[i].draft_title, "First reloaded item") == 0);
+            saw_disk = true;
+        }
+    }
+    assert(saw_id1 && saw_disk);
+    mp_recovery_list_free(list, list_n);
+
+    mp_recovery_store_free(&reloaded);
+    remove_dir_recursive(root);
+    printf("  [PASS] test_draft_title\n");
+}
+
 int main(void) {
     printf("Running test_markdown_recovery...\n");
     test_fences_and_code_indent();
@@ -1153,6 +1328,7 @@ int main(void) {
     test_stats_find_and_html();
     test_profile_io_and_cli();
     test_recovery_store();
+    test_draft_title();
     test_gate1_regressions();
     printf("test_markdown_recovery: ALL PASSED\n");
     return 0;

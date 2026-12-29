@@ -73,8 +73,6 @@ struct MpCalcPane {
     WNDPROC             orig_edit_proc;
     HBRUSH              edit_brush;
     HFONT               expr_font;
-    HFONT               chip_font;
-    HFONT               key_font_compact;
 
     /* Vertical scroll state for compact cards */
     int                 scroll_y;
@@ -227,14 +225,6 @@ static void calc_free_local_fonts(MpCalcPane *cp) {
         DeleteObject(cp->expr_font);
         cp->expr_font = NULL;
     }
-    if (cp->chip_font) {
-        DeleteObject(cp->chip_font);
-        cp->chip_font = NULL;
-    }
-    if (cp->key_font_compact) {
-        DeleteObject(cp->key_font_compact);
-        cp->key_font_compact = NULL;
-    }
 }
 
 static void calc_rebuild_resources(MpCalcPane *cp) {
@@ -252,10 +242,6 @@ static void calc_rebuild_resources(MpCalcPane *cp) {
         lf.lfHeight = -mp_os_scale(13, dpi);
         lf.lfWeight = FW_NORMAL;
         cp->expr_font = CreateFontIndirectW(&lf);
-
-        lf.lfHeight = -mp_os_scale(11, dpi);
-        lf.lfWeight = FW_NORMAL;
-        cp->chip_font = CreateFontIndirectW(&lf);
     } else {
         memset(&lf, 0, sizeof(lf));
         lf.lfHeight         = -mp_os_scale(13, dpi);
@@ -267,11 +253,6 @@ static void calc_rebuild_resources(MpCalcPane *cp) {
         lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
         wcsncpy(lf.lfFaceName, L"Consolas", LF_FACESIZE - 1);
         cp->expr_font = CreateFontIndirectW(&lf);
-    }
-    if (cp->fonts.ui && GetObjectW(cp->fonts.ui, sizeof(lf), &lf) == sizeof(lf)) {
-        lf.lfHeight = -mp_os_scale(11, dpi);
-        lf.lfWeight = FW_NORMAL;
-        cp->key_font_compact = CreateFontIndirectW(&lf);
     }
 }
 
@@ -592,7 +573,7 @@ static void calc_build_chips(MpCalcPane *cp, UINT dpi) {
 
     HDC hdc = GetDC(cp->hwnd);
     if (!hdc) return;
-    HFONT cf = cp->chip_font ? cp->chip_font : cp->fonts.ui_small;
+    HFONT cf = cp->fonts.ui_tiny ? cp->fonts.ui_tiny : cp->fonts.ui_small;
     HGDIOBJ old_font = SelectObject(hdc, cf);
 
     /* Order: `ans` first (if present), then all user variables */
@@ -731,7 +712,7 @@ static void calc_layout(MpCalcPane *cp) {
                 if (GetTextMetricsW(hdc_m, &tm) && tm.tmHeight > 0) expr_font_h = tm.tmHeight;
                 SelectObject(hdc_m, of);
             }
-            HFONT kf = (compact && cp->key_font_compact) ? cp->key_font_compact : cp->fonts.ui;
+            HFONT kf = (compact && cp->fonts.ui_small) ? cp->fonts.ui_small : cp->fonts.ui;
             if (kf) {
                 HGDIOBJ of = SelectObject(hdc_m, kf);
                 TEXTMETRICW tm;
@@ -1099,7 +1080,7 @@ static void calc_paint(MpCalcPane *cp) {
 
     /* 4. Thin right-aligned error line (#calc-error) */
     if (!IsRectEmpty(&cp->rc_error_row) && calc_has_error(cp)) {
-        SelectObject(mem, cp->fonts.ui_small);
+        SelectObject(mem, cp->fonts.ui_tiny ? cp->fonts.ui_tiny : cp->fonts.ui_small);
         SetTextColor(mem, cp->pal.danger);
         wchar_t *we = calc_utf8_to_wide(cp->preview_error);
         if (we) {
@@ -1115,7 +1096,7 @@ static void calc_paint(MpCalcPane *cp) {
         int saved = SaveDC(mem);
         IntersectClipRect(mem, cp->rc_chips_strip.left, cp->rc_chips_strip.top,
                           cp->rc_chips_strip.right, cp->rc_chips_strip.bottom);
-        SelectObject(mem, cp->chip_font ? cp->chip_font : cp->fonts.ui_small);
+        SelectObject(mem, cp->fonts.ui_tiny ? cp->fonts.ui_tiny : cp->fonts.ui_small);
 
         for (int i = 0; i < cp->chip_count; i++) {
             const CalcChip *ch = &cp->chips[i];
@@ -1155,8 +1136,8 @@ static void calc_paint(MpCalcPane *cp) {
 
     /* 6. Exact Electron 5x4 Keypad (#calc-keys) */
     if (cp->keypad_visible) {
-        HFONT kf_norm = (cp->is_compact && cp->key_font_compact) ? cp->key_font_compact : cp->fonts.ui;
-        HFONT kf_eq   = cp->is_compact ? cp->fonts.ui_small_bold : cp->fonts.ui_bold;
+        HFONT kf_norm = (cp->is_compact && cp->fonts.ui_small) ? cp->fonts.ui_small : cp->fonts.ui;
+        HFONT kf_eq   = (cp->is_compact && cp->fonts.ui_small_bold) ? cp->fonts.ui_small_bold : cp->fonts.ui_bold;
         if (!kf_eq) kf_eq = cp->fonts.ui_bold;
 
         for (int i = 0; i < MP_CALC_KEY_COUNT; i++) {
@@ -1214,7 +1195,8 @@ static void calc_paint(MpCalcPane *cp) {
 
         mp_draw_round_rect(mem, &cp->rc_insert_btn, ctrl_rad, fill, bdr);
 
-        SelectObject(mem, cp->fonts.ui_small);
+        HFONT hf_lbl  = cp->fonts.ui_small ? cp->fonts.ui_small : cp->fonts.ui;
+        HFONT hf_hint = cp->fonts.ui_tiny  ? cp->fonts.ui_tiny  : hf_lbl;
         int pad_x = mp_os_scale(10, dpi);
         RECT ir = cp->rc_insert_btn;
         ir.left  += pad_x;
@@ -1223,11 +1205,14 @@ static void calc_paint(MpCalcPane *cp) {
             const wchar_t *left_lbl  = L"\x2190 Insert result";
             const wchar_t *right_lbl = L"Alt+Shift+\x2190";
             SIZE sz_l = { 0, 0 }, sz_r = { 0, 0 };
+            SelectObject(mem, hf_lbl);
             GetTextExtentPoint32W(mem, left_lbl, (int)wcslen(left_lbl), &sz_l);
+            SelectObject(mem, hf_hint);
             GetTextExtentPoint32W(mem, right_lbl, (int)wcslen(right_lbl), &sz_r);
             int avail_w = ir.right - ir.left;
             bool show_hint = (avail_w >= sz_l.cx + sz_r.cx + mp_os_scale(8, dpi));
 
+            SelectObject(mem, hf_lbl);
             SetTextColor(mem, txt);
             RECT lr = ir;
             if (show_hint) lr.right -= sz_r.cx + mp_os_scale(6, dpi);
@@ -1235,6 +1220,7 @@ static void calc_paint(MpCalcPane *cp) {
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             if (show_hint) {
+                SelectObject(mem, hf_hint);
                 SetTextColor(mem, cp->pal.muted);
                 DrawTextW(mem, right_lbl, -1, &ir,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);

@@ -1560,7 +1560,7 @@ static void sheet_autofit_col(MpSheetPane *sp, int32_t col) {
     HDC hdc = GetDC(sp->grid_hwnd);
     if (!hdc) return;
 
-    HGDIOBJ old_font = SelectObject(hdc, sp->fonts.sheet_bold);
+    HGDIOBJ old_font = SelectObject(hdc, sp->fonts.ui_tiny ? sp->fonts.ui_tiny : sp->fonts.sheet_cell);
     char cname[8];
     mp_column_name(col, cname);
     wchar_t *wcname = sheet_utf8_to_wide(cname);
@@ -2913,7 +2913,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
 
         wchar_t rnum[16];
         swprintf(rnum, 16, L"%d", (int)(r + 1));
-        SelectObject(mem, row_sel ? sp->fonts.sheet_bold : sp->fonts.sheet_cell);
+        SelectObject(mem, sp->fonts.ui_tiny ? sp->fonts.ui_tiny : sp->fonts.sheet_cell);
         SetTextColor(mem, row_sel ? sp->pal.accent : sp->pal.muted);
         RECT rht = { 2, y, rh_w - 2, y + rh };
         DrawTextW(mem, rnum, -1, &rht, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -3041,7 +3041,7 @@ static void sheet_grid_paint(MpSheetPane *sp) {
         mp_column_name(c, cname);
         wchar_t *wcn = sheet_utf8_to_wide(cname);
         if (wcn) {
-            SelectObject(mem, col_sel ? sp->fonts.sheet_bold : sp->fonts.sheet_cell);
+            SelectObject(mem, sp->fonts.ui_tiny ? sp->fonts.ui_tiny : sp->fonts.sheet_cell);
             SetTextColor(mem, col_sel ? sp->pal.accent : sp->pal.muted);
             DrawTextW(mem, wcn, -1, &chr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             free(wcn);
@@ -3164,9 +3164,7 @@ static void sheet_pane_paint(MpSheetPane *sp) {
                 }
 
                 if (!(sp->renaming_tab && strcmp(sp->wb->sheets[i]->id, sp->rename_sheet_id) == 0)) {
-                    HFONT tf = is_act ? (sp->fonts.ui_small_bold ? sp->fonts.ui_small_bold : sp->fonts.sheet_bold)
-                                      : sp->fonts.ui_small;
-                    SelectObject(mem, tf);
+                    SelectObject(mem, sp->fonts.ui_small ? sp->fonts.ui_small : sp->fonts.sheet_cell);
                     SetTextColor(mem, is_act ? sp->pal.accent : sp->pal.text);
                     wchar_t *wn = sheet_utf8_to_wide(sp->wb->sheets[i]->name);
                     if (wn) {
@@ -3220,7 +3218,7 @@ static void sheet_pane_paint(MpSheetPane *sp) {
         RECT si_top = { 1, sp->rc_selection_info.top, w - 1, sp->rc_selection_info.top + 1 };
         mp_fill_rect(mem, &si_top, sp->pal.line);
 
-        SelectObject(mem, sp->fonts.ui_small);
+        SelectObject(mem, sp->fonts.ui_tiny ? sp->fonts.ui_tiny : sp->fonts.ui_small);
         SetTextColor(mem, sp->pal.muted);
         RECT ir = sp->rc_selection_info;
         ir.left  += mp_os_scale(9, dpi);
@@ -3247,7 +3245,8 @@ static void sheet_pane_paint(MpSheetPane *sp) {
 
         mp_draw_round_rect(mem, &sp->rc_insert_btn, ctrl_rad, fill, bdr);
 
-        SelectObject(mem, sp->fonts.ui_small);
+        HFONT hf_lbl  = sp->fonts.ui_small ? sp->fonts.ui_small : sp->fonts.sheet_cell;
+        HFONT hf_hint = sp->fonts.ui_tiny  ? sp->fonts.ui_tiny  : hf_lbl;
         int pad_x = mp_os_scale(10, dpi);
         RECT br = sp->rc_insert_btn;
         br.left  += pad_x;
@@ -3260,10 +3259,13 @@ static void sheet_pane_paint(MpSheetPane *sp) {
             const wchar_t *right_lbl = is_multi ? L"Table" : L"Linked";
 
             SIZE sz_l = { 0, 0 }, sz_r = { 0, 0 };
+            SelectObject(mem, hf_lbl);
             GetTextExtentPoint32W(mem, left_lbl, (int)wcslen(left_lbl), &sz_l);
+            SelectObject(mem, hf_hint);
             GetTextExtentPoint32W(mem, right_lbl, (int)wcslen(right_lbl), &sz_r);
             bool show_right = ((br.right - br.left) >= sz_l.cx + sz_r.cx + mp_os_scale(8, dpi));
 
+            SelectObject(mem, hf_lbl);
             SetTextColor(mem, sp->pal.accent);
             RECT lr = br;
             if (show_right) lr.right -= sz_r.cx + mp_os_scale(6, dpi);
@@ -3271,6 +3273,7 @@ static void sheet_pane_paint(MpSheetPane *sp) {
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             if (show_right) {
+                SelectObject(mem, hf_hint);
                 SetTextColor(mem, sp->pal.muted);
                 DrawTextW(mem, right_lbl, -1, &br,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -4371,14 +4374,32 @@ static void sheet_rebuild_resources(MpSheetPane *sp) {
 
     sheet_free_local_fonts(sp);
     UINT dpi = sp->fonts.dpi ? sp->fonts.dpi : (sp->hwnd ? mp_os_get_dpi(sp->hwnd) : 96);
+    int badge_px   = (int)((105u * dpi + 480u) / 960u); /* 10.5dp -> exact 11px Consolas */
+    int formula_px = (int)((115u * dpi) / 960u);        /* 11.5dp -> exact 12px Consolas */
+    if (badge_px < 9) badge_px = 9;
+    if (formula_px < 9) formula_px = 9;
     LOGFONTW lf;
     if (sp->fonts.code && GetObjectW(sp->fonts.code, sizeof(lf), &lf) == sizeof(lf)) {
-        lf.lfHeight = -mp_os_scale(11, dpi);
-        lf.lfWeight = FW_SEMIBOLD;
+        lf.lfHeight = -badge_px;
+        lf.lfWeight = FW_NORMAL;
         sp->badge_font = CreateFontIndirectW(&lf);
 
-        lf.lfHeight = -mp_os_scale(12, dpi);
+        lf.lfHeight = -formula_px;
         lf.lfWeight = FW_NORMAL;
+        sp->formula_font = CreateFontIndirectW(&lf);
+    } else {
+        memset(&lf, 0, sizeof(lf));
+        lf.lfHeight         = -badge_px;
+        lf.lfWeight         = FW_NORMAL;
+        lf.lfCharSet        = DEFAULT_CHARSET;
+        lf.lfOutPrecision   = OUT_DEFAULT_PRECIS;
+        lf.lfClipPrecision  = CLIP_DEFAULT_PRECIS;
+        lf.lfQuality        = CLEARTYPE_QUALITY;
+        lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+        wcsncpy(lf.lfFaceName, L"Consolas", LF_FACESIZE - 1);
+        sp->badge_font = CreateFontIndirectW(&lf);
+
+        lf.lfHeight = -formula_px;
         sp->formula_font = CreateFontIndirectW(&lf);
     }
 }

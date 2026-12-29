@@ -776,8 +776,10 @@ static void test_structural_edits_autofit_and_undo(MpSheetPane *sp, MpWorkbook *
     int ch_h = mp_os_scale(24, dpi);
     int row_h = mp_os_scale(27, dpi);
     int rh_x = mp_os_scale(16, dpi);
-    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rh_x, ch_h + 6));
-    SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(rh_x, ch_h + 6));
+    int r0_cy = ch_h + row_h / 2;
+    int r2_cy = ch_h + row_h * 2 + row_h / 2;
+    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rh_x, r0_cy));
+    SendMessageW(grid, WM_LBUTTONUP, 0, MAKELPARAM(rh_x, r0_cy));
 
     BYTE saved_kb[256], ctrl_kb[256];
     GetKeyboardState(saved_kb);
@@ -785,12 +787,12 @@ static void test_structural_edits_autofit_and_undo(MpSheetPane *sp, MpWorkbook *
     ctrl_kb[VK_CONTROL] = 0x80;
     ctrl_kb[VK_LCONTROL] = 0x80;
     SetKeyboardState(ctrl_kb);
-    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON | MK_CONTROL, MAKELPARAM(rh_x, ch_h + row_h * 2 + 6));
-    SendMessageW(grid, WM_LBUTTONUP, MK_CONTROL, MAKELPARAM(rh_x, ch_h + row_h * 2 + 6));
+    SendMessageW(grid, WM_LBUTTONDOWN, MK_LBUTTON | MK_CONTROL, MAKELPARAM(rh_x, r2_cy));
+    SendMessageW(grid, WM_LBUTTONUP, MK_CONTROL, MAKELPARAM(rh_x, r2_cy));
     SetKeyboardState(saved_kb);
 
     /* Right-clicking inside selected Row 3 header must PRESERVE the 2-row multi-header selection */
-    SendMessageW(grid, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(rh_x, ch_h + row_h * 2 + 6));
+    SendMessageW(grid, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(rh_x, r2_cy));
     mp_buf_clear(&spec);
     assert(mp_sheet_pane_get_selection_spec(sp, &spec, &is_tbl));
     assert(is_tbl);
@@ -921,6 +923,51 @@ static void test_compact_layout_and_gdi_leak_gate(HWND host, HINSTANCE hinst,
     int compact_col_hdr_h = mp_os_scale(20, dpi);
     int default_row_h = mp_os_scale(27, dpi);
     assert(gclient_h - compact_col_hdr_h >= default_row_h);
+
+    /* Verify Spreadsheet UI fonts are exact 1:1 fixed-DPI & zoom-invariant (100% vs 200% zoom) */
+    {
+        MpFonts fonts_200;
+        mp_fonts_init(&fonts_200, dpi, 200);
+        int expected_bar   = (int)((115u * dpi) / 960u);
+        int expected_small = (int)((105u * dpi + 480u) / 960u);
+        int expected_tiny  = mp_os_scale(10, dpi);
+        if (expected_bar < 9) expected_bar = 9;
+        if (expected_small < 9) expected_small = 9;
+        if (expected_tiny < 8) expected_tiny = 8;
+
+        HFONT ff100 = (HFONT)SendMessageW(fedit, WM_GETFONT, 0, 0);
+        LOGFONTW lf100;
+        memset(&lf100, 0, sizeof(lf100));
+        assert(ff100 != NULL && GetObjectW(ff100, sizeof(lf100), &lf100) == sizeof(lf100));
+        assert(abs(lf100.lfHeight) == expected_bar);
+
+        mp_sheet_pane_set_theme(sp, light_pal, &fonts_200);
+        force_paint_pane(sp);
+        HFONT ff200 = (HFONT)SendMessageW(fedit, WM_GETFONT, 0, 0);
+        LOGFONTW lf200;
+        memset(&lf200, 0, sizeof(lf200));
+        assert(ff200 != NULL && GetObjectW(ff200, sizeof(lf200), &lf200) == sizeof(lf200));
+        assert(abs(lf200.lfHeight) == abs(lf100.lfHeight));
+
+        HWND cedit = find_cell_edit(grid);
+        HWND redit = find_rename_edit(pane);
+        HFONT cf = (HFONT)SendMessageW(cedit, WM_GETFONT, 0, 0);
+        HFONT rf = (HFONT)SendMessageW(redit, WM_GETFONT, 0, 0);
+        LOGFONTW lfc, lfr, lft;
+        memset(&lfc, 0, sizeof(lfc));
+        memset(&lfr, 0, sizeof(lfr));
+        memset(&lft, 0, sizeof(lft));
+        assert(cf != NULL && GetObjectW(cf, sizeof(lfc), &lfc) == sizeof(lfc));
+        assert(rf != NULL && GetObjectW(rf, sizeof(lfr), &lfr) == sizeof(lfr));
+        assert(fonts->ui_tiny != NULL && GetObjectW(fonts->ui_tiny, sizeof(lft), &lft) == sizeof(lft));
+        assert(abs(lfc.lfHeight) == expected_bar);
+        assert(abs(lfr.lfHeight) == expected_small);
+        assert(abs(lft.lfHeight) == expected_tiny);
+
+        mp_sheet_pane_set_theme(sp, dark_pal, fonts);
+        force_paint_pane(sp);
+        mp_fonts_free(&fonts_200);
+    }
 
     /* Establish steady-state baseline at 420x320 */
     MoveWindow(pane, 0, 0, 420, 320, TRUE);
