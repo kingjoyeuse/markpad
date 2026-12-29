@@ -6,12 +6,27 @@ Verifies:
      zero libwinpthread, zero Direct2D/DirectWrite static imports, zero WebView2/Electron).
   3. Zero Win7+/Win8+/Win10+-only kernel32/user32/gdi32 static symbol imports on WinXP builds.
 """
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-OBJDUMP = r"C:\dev\TDM-GCC-64\bin\objdump.exe"
+
+def find_objdump() -> str:
+    env = os.environ.get("MP_OBJDUMP")
+    if env and Path(env).is_file():
+        return env
+    found = shutil.which("objdump")
+    if found:
+        return found
+    default_tdm = r"C:\dev\TDM-GCC-64\bin\objdump.exe"
+    if Path(default_tdm).is_file():
+        return default_tdm
+    raise FileNotFoundError(
+        "objdump not found in MP_OBJDUMP, on PATH, or at C:\\dev\\TDM-GCC-64\\bin\\objdump.exe"
+    )
 
 ALLOWED_XP_DLLS = {
     "kernel32.dll",
@@ -66,7 +81,7 @@ FORBIDDEN_XP_SYMBOLS = {
 
 
 def inspect_pe(exe_path: Path, max_major: int, max_minor: int, check_xp_syms: bool) -> list[str]:
-    proc = subprocess.run([OBJDUMP, "-p", str(exe_path)], capture_output=True, text=True, check=True)
+    proc = subprocess.run([find_objdump(), "-p", str(exe_path)], capture_output=True, text=True, check=True)
     text = proc.stdout
     errors: list[str] = []
 
